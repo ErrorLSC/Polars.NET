@@ -37,6 +37,12 @@ internal sealed partial class ExpressionBinder
                 NumberFormatInfo symbols = CultureInfo.GetCultureInfo(culture).NumberFormat;
                 return Mapped(e, text, number, node, (in block, scratch, memo, wanted) => TextBlocks.NumbersParsed(block, number, styles, symbols, scratch, memo, wanted), OwnDigits(number));
             }
+            case ScalarExpr.Function { func: ScalarFunction.ParsedDecimal { styles: var styles, culture: var culture }, args: [var text, var guard], returnType: LogicalType.Arrow { arrowType: Decimal128Type parsed } } when IsText(text) && IsTrue(guard):
+            {
+                int texts = Bind(text, node);
+                NumberFormatInfo symbols = CultureInfo.GetCultureInfo(culture).NumberFormat;
+                return texts == None ? None : Failing(e, parsed, [texts], true, true, OwnDigits(parsed), node, (target, active, shown) => new ParsedDecimalStep(target, texts, parsed, styles, symbols, active!, shown));
+            }
             case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading: TextReading.Time { formats: var formats, styles: var styles, culture: var named } }, args: [var text], returnType: LogicalType.Arrow { arrowType: var time } } when IsText(text):
             {
                 string[] exact = [.. formats];

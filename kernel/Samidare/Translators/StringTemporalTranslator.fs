@@ -114,6 +114,15 @@ module internal StringTemporalTranslator =
             | Some n -> ScalarExpr.Conditional(atLeastZero n, n, int32 0)
         ScalarExpr.Function(ScalarFunction.Slice, [ text; offset; count ], LogicalTypes.String)
 
+    /// Where a text was found, or -1 where it was not; null where one of `operands`, the texts and the numbers the search is given, is (.NET throws).
+    let private orAbsent (operands: ScalarExpr list) (found: ScalarExpr) : ScalarExpr =
+        let absent = int32 -1
+        let missing = operands |> List.filter (function ScalarExpr.Literal(LiteralValue.Null _) -> true | ScalarExpr.Literal _ -> false | _ -> true) |> List.map (fun e -> ScalarExpr.Unary(UnaryOp.IsNull, e))
+        let otherwise =
+            if missing.IsEmpty then absent
+            else ScalarExpr.Conditional(missing |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b)), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32), absent)
+        ScalarExpr.Function(ScalarFunction.FillNull, [ found; otherwise ], LogicalTypes.Int32)
+
     /// The count of Take, TakeLast or Skip: less than none is none (the engine counts a negative one from the other end).
     let internal elementCount (count: ScalarExpr) : ScalarExpr =
         if isNotNegative count then count
@@ -384,7 +393,7 @@ module internal StringTemporalTranslator =
                 | _ ->
                     let findExpr = ScalarExpr.Function(ScalarFunction.StrFind, [ t; p; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Int64)
                     let castedExpr = tryTranslateCast typeof<int> findExpr |> Option.defaultValue findExpr
-                    ScalarExpr.Function(ScalarFunction.FillNull, [ castedExpr; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32)
+                    orAbsent [ t; p ] castedExpr
 
             match rest with
             | [] ->
@@ -417,7 +426,7 @@ module internal StringTemporalTranslator =
                     let findExpr = ScalarExpr.Function(ScalarFunction.StrFind, [ target; pattern; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Int64)
                     let casted = tryTranslateCast typeof<int> findExpr |> Option.defaultValue findExpr
                     let fullIndex = ScalarExpr.Binary(BinaryOp.Add, start, casted)
-                    Some(ScalarExpr.Function(ScalarFunction.FillNull, [ fullIndex; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32))
+                    Some(orAbsent [ t; p; start; if countExpr.IsSome then length ] fullIndex)
                 | _ -> None
             | compExpr :: _ ->
                 match targetS (), eval ctx arg, tryEvaluateCaseRule compExpr with
@@ -439,14 +448,14 @@ module internal StringTemporalTranslator =
                 let length e = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ e ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
                 let found = ScalarExpr.Function(ScalarFunction.StrFind, [ reversed t; reversed p; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Int64)
                 let last = ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Binary(BinaryOp.Subtract, length t, length p), found)
-                Some(ScalarExpr.Function(ScalarFunction.FillNull, [ ScalarExpr.Cast(last, LogicalTypes.Int32, false); ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32))
+                Some(orAbsent [ t; p ] (ScalarExpr.Cast(last, LogicalTypes.Int32, false)))
             | _ -> None
 
         // --- IndexOfAny ---
         | "IndexOfAny", anyOfExpr :: rest ->
             match tryExtractCharSet anyOfExpr with
             | Some chars when chars.Length = 0 ->
-                Some(ScalarExpr.Literal(LiteralValue.Int32 -1))
+                targetS () |> Option.map (fun t -> orAbsent [ t ] (ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32)))
             | Some chars ->
                 let regexPat = buildCharClassRegex chars
                 let patExpr = ScalarExpr.Literal(LiteralValue.String regexPat)
@@ -457,7 +466,7 @@ module internal StringTemporalTranslator =
                     |> Option.map (fun t ->
                         let findExpr = ScalarExpr.Function(ScalarFunction.StrFind, [ t; patExpr; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Int64)
                         let casted = tryTranslateCast typeof<int> findExpr |> Option.defaultValue findExpr
-                        ScalarExpr.Function(ScalarFunction.FillNull, [ casted; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32))
+                        orAbsent [ t ] casted)
 
                 | [ startExpr ] ->
                     match targetS (), eval ctx startExpr with
@@ -467,7 +476,7 @@ module internal StringTemporalTranslator =
                         let findExpr = ScalarExpr.Function(ScalarFunction.StrFind, [ sliced; patExpr; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Int64)
                         let casted = tryTranslateCast typeof<int> findExpr |> Option.defaultValue findExpr
                         let fullIdx = ScalarExpr.Binary(BinaryOp.Add, startInt, casted)
-                        Some(ScalarExpr.Function(ScalarFunction.FillNull, [ fullIdx; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32))
+                        Some(orAbsent [ t; startInt ] fullIdx)
                     | _ -> None
 
                 | [ startExpr; countExpr ] ->
@@ -479,7 +488,7 @@ module internal StringTemporalTranslator =
                         let findExpr = ScalarExpr.Function(ScalarFunction.StrFind, [ sliced; patExpr; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Int64)
                         let casted = tryTranslateCast typeof<int> findExpr |> Option.defaultValue findExpr
                         let fullIdx = ScalarExpr.Binary(BinaryOp.Add, startInt, casted)
-                        Some(ScalarExpr.Function(ScalarFunction.FillNull, [ fullIdx; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32))
+                        Some(orAbsent [ t; startInt; countInt ] fullIdx)
                     | _ -> None
                 | _ -> None
             | None -> None

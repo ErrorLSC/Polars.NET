@@ -53,10 +53,30 @@ public sealed class TextFunctionTests
         Same(s_numbers, static x => (float?)Convert.ToSingle(x.Text, s_plain));
     }
 
-    /// <summary>A decimal(38, 18) holds no more than 18 places and 20 digits before them: a number beyond is null, as every text that is no value of its type.</summary>
+    /// <summary>A number .NET reads and a decimal(38, 18) does not hold fails the query by name, on the rows that are reached; a text that is none is null.</summary>
     [Fact]
-    public void ADecimalBeyondTheType_IsNull() =>
-        Assert.Equal([null, null, 0.123456789012345678m], ((string[])["0.1234567890123456789", "100000000000000000000", "0.123456789012345678"]).AsQuery().Select(static x => (decimal?)decimal.Parse(x, s_plain)).ToList());
+    public void ADecimalBeyondTheType_Fails()
+    {
+        foreach (string beyond in (string[])["0.1234567890123456789", "100000000000000000000"])
+        {
+            string[] texts = ["0.123456789012345678", "x", beyond];
+            string told = Assert.Throws<OverflowException>(() => texts.AsQuery().Select(static x => (decimal?)decimal.Parse(x, s_plain)).ToList()).Message;
+            Assert.StartsWith($"The text '{beyond}' is a number Decimal128(38, 18) does not hold exactly: at most 20 digits before the point and 18 behind it", told);
+            Assert.Equal([0.123456789012345678m, null, -1], texts.AsQuery().Select(static x => x.Length > 20 || x.StartsWith("100") ? -1 : (decimal?)decimal.Parse(x, s_plain)).ToList());
+            Assert.Equal([0.123456789012345678m], texts.AsQuery().Where(static x => x.EndsWith("678") && decimal.Parse(x, s_plain) > 0).Select(static x => decimal.Parse(x, s_plain)).ToList());
+        }
+    }
+
+    /// <summary>-1 is for a text that was searched.</summary>
+    [Fact]
+    public void AMissingText_IsNotSearched()
+    {
+        Piece[] rows = [new("a;b", 'b', 1, ";", 0), new(null, 'b', 1, ";", 0), new("ab", 'z', 1, null, 0)];
+        Assert.Equal([(1, 1, 2, 1, 1), (null, null, null, null, null), (null, null, -1, -1, null)], rows.AsQuery().Select(static x => new
+        {
+            A = (int?)x.Text!.IndexOf(x.Parting!), B = (int?)x.Text!.LastIndexOf(x.Parting!), C = (int?)x.Text!.IndexOf(x.Letter, 1), D = (int?)x.Text!.IndexOfAny(new[] { ';', '?' }), E = (int?)x.Text!.IndexOf(x.Parting!, StringComparison.OrdinalIgnoreCase),
+        }).ToList().Select(static x => (x.A, x.B, x.C, x.D, x.E)));
+    }
 
     [Fact]
     public void IntegersAreRead_InTheDigitsOfABase()

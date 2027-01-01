@@ -603,10 +603,14 @@ type ScalarFunction =
     | HashValues
     | StrToInteger of targetType: LogicalType
     | StrToDecimal
-    /// `[text]`, or `[text; base]` (an integer) for TextReading.Digits: the value of the return type (an integer, a Float32, a Float64, a decimal, a
+    /// `[text]`, or `[text; base]` (an integer) for TextReading.Digits: the value of the return type (an integer, a Float32, a Float64, a
     /// date, a time of day, a date-time without a zone) .NET's own method reads of it; null where that throws, where the value is beyond what
-    /// the type holds (a decimal of more than its digits and places), and for null. Of the managed engine's plans alone.
+    /// the type holds, and for null. Of the managed engine's plans alone.
     | ParsedText of reading: TextReading
+    /// `[text; guard]`: the decimal .NET's decimal.Parse(text, styles, culture) reads, as the function's decimal type; null where that throws, for null, and on every
+    /// row whose guard is not true. On a guarded row a number .NET reads and the type does not hold (more places, or digits before them) fails the query with
+    /// `QueryErrorKind.Overflow`. See SEMANTICS.md, Guards. It has an effect, as AssertCount. Of the managed engine's plans alone.
+    | ParsedDecimal of styles: System.Globalization.NumberStyles * culture: string
 
     // --- Temporal ---
     | DtYear
@@ -1054,6 +1058,7 @@ type ScalarFunction =
         | ScalarFunction.StrToInteger _ -> "str_to_integer"
         | ScalarFunction.StrToDecimal -> "str_to_decimal"
         | ScalarFunction.ParsedText _ -> "parsed_text"
+        | ScalarFunction.ParsedDecimal _ -> "parsed_decimal"
         | ScalarFunction.DtYear -> "dt_year"
         | ScalarFunction.DtMonth -> "dt_month"
         | ScalarFunction.DtDay -> "dt_day"

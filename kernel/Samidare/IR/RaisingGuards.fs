@@ -4,7 +4,7 @@ namespace Kaminari.Samidare.IR
 /// right of AND / OR, the untaken branch of CASE and the later arguments of COALESCE (SQL as Spark evaluates it, C#'s
 /// `&&`, `||`, `?:`, `??`) runs this once, right after binding and before the optimizer (which may reorder conjuncts):
 /// it conjoins into each `CheckedNarrow` / `CheckedRescale` / `CheckedCast` / `CheckedDivide` / `RequireListed` / `RequirePresent` /
-/// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` / `SeriesCount` / `JsonRead` guard the conditions under which the node
+/// `AssertCount` / `MapOf` / `MapOfEntries` / `VectorDistance` / `SeriesCount` / `JsonRead` / `ParsedDecimal` guard the conditions under which the node
 /// is reached.
 /// Running it twice repeats conditions, which changes nothing but the plan's size.
 module RaisingGuards =
@@ -23,6 +23,7 @@ module RaisingGuards =
         | ScalarFunction.RequireListed _
         | ScalarFunction.JsonRead _
         | ScalarFunction.JsonReadAll _
+        | ScalarFunction.ParsedDecimal _
         | ScalarFunction.RequirePresent _ -> true
         | _ -> false
 
@@ -61,6 +62,8 @@ module RaisingGuards =
         | ScalarExpr.Function((ScalarFunction.CheckedNarrow | ScalarFunction.CheckedRescale | ScalarFunction.CheckedCast), [ value; _ ], t) when t <> LogicalType.Unknown ->
             ScalarExpr.Cast(disarmed value, t, false)
         | ScalarExpr.Function(ScalarFunction.RequireListed _, [ value; _ ], _) -> disarmed value
+        // (ParsedText gives null where it fails.)
+        | ScalarExpr.Function(ScalarFunction.ParsedDecimal(styles, culture), [ text; _ ], t) -> ScalarExpr.Function(ScalarFunction.ParsedText(TextReading.Number(styles, culture)), [ disarmed text ], t)
         | ScalarExpr.Function(ScalarFunction.RequirePresent _, value :: _, _) -> disarmed value
         | ScalarExpr.Function(ScalarFunction.AssertCount _, [ _; value; _ ], _) -> disarmed value
         // (Of more numbers than there are it fails still: where the condition is evaluated it does so too.)

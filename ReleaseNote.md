@@ -97,6 +97,9 @@ The options of the writers were put in order; code that writes files with `Kamin
 
 ### Changed
 
+* `IndexOf`, `LastIndexOf` and `IndexOfAny` of a text that is null, or for one that is, give null. They gave -1, as for a text that was searched and has it not. .NET throws there; `(int?)x.Note.IndexOf("a")` receives the null.
+* `Math.Max(a, b)` and `Math.Min(a, b)` with a null on either side (the missing side of a left join) give null. One in the first place was passed over.
+* `First(predicate)`, `Last(predicate)`, `Single` and `SingleOrDefault` of a list column are computed by the engine. Where .NET throws for a row (no such item, or several), the row is null, as with `First()`; the whole query failed.
 * `SelectMany` over an array of a row's values (`x => new[] { new { M = "Q1", V = x.Q1 }, new { M = "Q2", V = x.Q2 } }`) gives its rows as LINQ to Objects does: those made of one row one behind the other. They came column by column. The items may now be computed (`x.Q1 * 2`), be values alone, have several members that differ, and be made of a whole group (`g => new[] { g.Count(), g.Max(x => x.V) }`), of the matches of a `GroupJoin` and of subqueries.
 * `Sum()` of an `int[]` or `long[]` member (a list column) throws `OverflowException` where the total leaves its type, as .NET's `Sum` does and as a group's `Sum` did already. It wrapped around.
 * An index below 0 into a list column (`x.Items[i]` with a negative `i`) gives null, as an index past the list does. It counted from the end.
@@ -107,6 +110,7 @@ The options of the writers were put in order; code that writes files with `Kamin
 
 ### Fixed
 
+* A query that writes or reads numbers and dates as text kept its plan by the name of the current culture: two cultures of one name with settings of their own (a clone with another decimal point) got each other's texts.
 * `SelectMany` over an array of objects with a constant member (`Month = "January", Sales = x.Jan`) gives that constant. It gave the name of the column read beside it (`Jan`).
 * `TextInfo.ToTitleCase` gives .NET's text: a word all in capitals stays (`HELLO`; it became `Hello`). A culture with capitals of its own (Turkish, Azerbaijani, Lithuanian, Dutch) runs in .NET.
 * `Except` of two list columns could give the items left in another order than the first list has them. They keep it, as in LINQ to Objects.

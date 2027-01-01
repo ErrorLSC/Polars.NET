@@ -177,6 +177,19 @@ internal sealed unsafe class DigitsStep(int target, int source, IntegerType type
     }
 }
 
+/// <summary>The strings of a register read as decimals by .NET's <c>decimal.Parse</c>, null where it throws: one that is a number <paramref name="type"/> does not hold fails the query.</summary>
+internal sealed unsafe class ParsedDecimalStep(int target, int source, Decimal128Type type, NumberStyles styles, NumberFormatInfo symbols, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [source];
+
+    public override bool TakesSelection => true;
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => TextBlocks.DecimalsParsed(worker.Registers[source], type, styles, symbols, worker.Scratch, out failed, worker.Memo(this), worker.Wanted);
+
+    protected override string Failure(Worker worker, int row) =>
+        $"The text '{Text(worker, source, 0, row)}' is a number {LogicalType.NewArrow(type).Display} does not hold exactly: at most {type.Precision - type.Scale} digits before the point and {type.Scale} behind it (double.Parse takes one of any size, rounded)";
+}
+
 /// <summary>The strings of a register read as integers in the digits of another's base (<see cref="TextBlocks.OfBase"/>), null where one is none.</summary>
 internal sealed class OfBaseStep(int target, int texts, int bases, IntegerType type) : Step
 {

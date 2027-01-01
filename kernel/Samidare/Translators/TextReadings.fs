@@ -59,7 +59,11 @@ module internal TextReadings =
     /// a culture with settings of its own.
     let translate (eval: Expression -> ScalarExpr option) (m: MethodInfo) (args: Expression list) : ScalarExpr option =
         let parsed (reading: TextReading) (operands: ScalarExpr list) (t: Type) =
-            LogicalTypes.tryOfClrType t |> Option.map (fun target -> ScalarExpr.Function(ScalarFunction.ParsedText reading, operands, target))
+            LogicalTypes.tryOfClrType t
+            |> Option.map (fun target ->
+                match reading with
+                | TextReading.Number(styles, culture) when t = typeof<decimal> -> ScalarExpr.Function(ScalarFunction.ParsedDecimal(styles, culture), operands @ [ ScalarExprOps.unguarded ], target)
+                | _ -> ScalarExpr.Function(ScalarFunction.ParsedText reading, operands, target))
         match targetOf m args, args with
         | Some t, [ text; numberBase ] when m.DeclaringType = typeof<Convert> && numberBase.Type = typeof<int> ->
             Option.map2 (fun text numberBase -> [ text; numberBase ]) (eval text) (eval numberBase) |> Option.bind (fun operands -> parsed TextReading.Digits operands t)

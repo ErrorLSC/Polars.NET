@@ -208,8 +208,9 @@ is in. Where the target has no value for one (a date whose midnight a count of n
 seconds on a day no date counts), a strict `Cast` fails the query and another gives null: such a value never wraps.
 
 **Text read by .NET's methods.** `ParsedText` is what `T.Parse`, `T.ParseExact` and `Convert.ToT` read of a text by the styles, the formats and the culture the
-call names (none: the thread's when the query is compiled): `1,234.5` and ` 12 ` are numbers there, which no `Cast` takes. Null where .NET throws, and where the type holds no such
-value (a decimal of more than 18 places or of more than 20 digits before them). Styles or a format that are none of .NET's fail the query, as they fail every row there. `TextReading.Digits` is `Convert.ToInt32(text, base)`: `FFFFFFFF` in base 16 is -1. LINQ emits it for
+call names (none: the thread's when the query is compiled): `1,234.5` and ` 12 ` are numbers there, which no `Cast` takes. Null where .NET throws. `ParsedDecimal`
+(`[text; guard]`) is the same of a decimal; a number .NET reads and the type does not hold (more than 18 places or 20 digits before them) fails the query (`QueryErrorKind.Overflow`): nothing is
+lost without a word. Styles or a format that are none of .NET's fail the query, as they fail every row there. `TextReading.Digits` is `Convert.ToInt32(text, base)`: `FFFFFFFF` in base 16 is -1. LINQ emits it for
 the managed engine alone.
 
 **Enums.** `EnumConvert` is resolved by how the enum is stored (`EnumResolution`): an `Enum`, the names of its members, or
@@ -346,6 +347,7 @@ The flag is always explicit. A backend never chooses it.
 
 - a member or method called on a null string;
 - an index out of range (`ListGet`, `SeriesGet`);
+- a text searched that is null, or what is searched for in it (`IndexOf`, `LastIndexOf`, `IndexOfAny`: -1 says that a text was searched and has it not);
 - a key a map lacks (`MapGet`), and every map function of a null map (`MapGet`, `MapContainsKey`, `MapLen`, `MapKeys`,
   `MapValues`);
 - a failed parse (`StrToDate`, `StrToInteger`: digits behind a sign or none, of the base it is given, without white space;

@@ -41,6 +41,17 @@ public class LinqBclTranslationFixesTests
         AssertSame(r => r.Text.IndexOf("o", r.Id), Native);
     }
 
+    /// <summary>-1 is for a text that was searched: one that is null is not.</summary>
+    [Fact]
+    public void IndexOf_Of_A_Null_Is_Null()
+    {
+        using var df = DataFrame.FromRows([new Note("a;b", ";"), new Note(null, ";"), new Note("ab", null), new Note("ab", ";")]);
+        var found = df.AsQueryable<Note>().Select(n => new { A = (int?)n.Text.IndexOf(n.Part), B = (int?)n.Text.LastIndexOf(n.Part), C = (int?)n.Text.IndexOfAny(new[] { ';' }) }).ToArray();
+        Assert.Equal([(1, 1, 1), (null, null, null), (null, null, -1), (-1, -1, -1)], found.Select(f => (f.A, f.B, f.C)));
+    }
+
+    private record Note(string Text, string Part);
+
     [Fact]
     public void Texts_Are_Tested_For_A_Normalization_Form()
     {

@@ -85,6 +85,38 @@ internal static unsafe partial class TextBlocks
     };
 
     /// <summary>
+    /// The same of decimals, with the strings named that are a number .NET's <c>decimal.Parse</c> reads and <paramref name="type"/> does not hold (<paramref name="failed"/>; null: none): in
+    /// the rows of the strings, which are null as well.
+    /// </summary>
+    public static ColumnBlock DecimalsParsed(in ColumnBlock texts, Decimal128Type type, NumberStyles styles, NumberFormatInfo symbols, BlockScratch scratch, out ulong* failed, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default)
+    {
+        failed = null;
+        ColumnBlock numbers = BlockKernels.Flatten(NumbersParsed(texts, type, styles, symbols, scratch, memo, wanted), StorageType.Int128, scratch);
+        if (numbers.Valid == null) return numbers;
+        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
+        OfUnits<decimal, AnyDecimal> parser = new(new(styles, symbols));
+        for (int w = 0; w < Masks.Words(flat.Length); w++)
+        {
+            // Texts that gave no number.
+            ulong none = ~numbers.Valid[w] & (flat.Valid == null ? ulong.MaxValue : flat.Valid[w]) & (wanted.IsEmpty ? ulong.MaxValue : wanted[w]);
+            for (; none != 0; none &= none - 1)
+            {
+                int row = (w << 6) + BitOperations.TrailingZeroCount(none);
+                if (row >= flat.Length) break;
+                if (!parser.TryRead(flat.Bytes(row), out _)) continue;
+                if (failed == null) failed = Bits(flat.Length, scratch);
+                failed[w] |= 1UL << (row & 63);
+            }
+        }
+        return numbers;
+    }
+
+    private readonly struct AnyDecimal(NumberStyles styles, NumberFormatInfo symbols) : IParser<decimal>
+    {
+        public bool TryParse(ReadOnlySpan<char> text, out decimal value) => decimal.TryParse(text, styles, symbols, out value);
+    }
+
+    /// <summary>
     /// What .NET reads of each string as a date (Date32), a time of day (Time64 in nanoseconds) or a date-time (a timestamp in microseconds, finer parts dropped): by
     /// <c>ParseExact(text, formats, culture, styles)</c>, or by <c>Parse(text, culture, styles)</c> where there are no formats. Null where it throws.
     /// </summary>
