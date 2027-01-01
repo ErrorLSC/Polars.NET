@@ -79,6 +79,12 @@ internal sealed class DataFileSkipping
         return true;
     }
 
+    /// <summary>Whether <paramref name="file"/>'s partition may hold a row the filter keeps, by its partition values alone (a delete file's metrics are not of the table's rows).</summary>
+    public bool MightMatchPartition(ContentFile file) => MightMatch(file with
+    {
+        Content = FileContent.Data, ColumnSizes = [], ValueCounts = [], NullValueCounts = [], NanValueCounts = [], LowerBounds = [], UpperBounds = [],
+    });
+
     /// <summary>
     /// Whether the files of <paramref name="manifest"/> may hold a row the filter keeps, by the summaries of its
     /// partition fields (the least and greatest value, whether one is null or NaN) as ranges of their sources.

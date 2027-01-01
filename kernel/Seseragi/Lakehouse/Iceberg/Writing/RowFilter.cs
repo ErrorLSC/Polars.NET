@@ -28,8 +28,5 @@ internal sealed class RowFilter
         negation is not null && DataFileSkipping.Create(m, m.CurrentSchema, negation) is { } leaves ? new RowFilter(leaves) : null;
 
     /// <summary>Whether the file's partition (of its spec) holds no row the filter leaves, by its partition values alone.</summary>
-    public bool TakesPartitionOf(ContentFile file) => _leaves is null || !_leaves.MightMatch(file with
-    {
-        Content = FileContent.Data, ColumnSizes = [], ValueCounts = [], NullValueCounts = [], NanValueCounts = [], LowerBounds = [], UpperBounds = [],
-    });
+    public bool TakesPartitionOf(ContentFile file) => _leaves is null || !_leaves.MightMatchPartition(file);
 }

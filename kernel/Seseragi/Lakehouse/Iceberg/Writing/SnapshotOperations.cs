@@ -263,10 +263,6 @@ internal sealed class RowDelta : SnapshotOperation
     private static Func<ContentFile, bool> DeletesConflict(TableMetadata m, ScalarExpr? filter)
     {
         DataFileSkipping? skipping = filter is null ? null : DataFileSkipping.Create(m, m.CurrentSchema, filter);
-        if (skipping is null) return static _ => true;
-        return d => skipping.MightMatch(d with
-        {
-            Content = FileContent.Data, ColumnSizes = [], ValueCounts = [], NullValueCounts = [], NanValueCounts = [], LowerBounds = [], UpperBounds = [],
-        });
+        return skipping is null ? static _ => true : skipping.MightMatchPartition;
     }
 }

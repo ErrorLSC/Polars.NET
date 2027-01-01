@@ -10,6 +10,7 @@ using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Sazanami.Concurrency;
 using S = Kaminari.Seseragi.Files.Avro.AvroSchema;
 
@@ -464,26 +465,7 @@ internal static class ManifestWriter
             ArrowFieldIds.With(new Field("key", ArrowType(m.Key), false), m.KeyId),
             ArrowFieldIds.With(new Field("value", ArrowType(m.Value), !m.ValueRequired), m.ValueId),
         ]), false)),
-        IcebergPrimitive p => p.Kind switch
-        {
-            PrimitiveKind.Boolean => BooleanType.Default,
-            PrimitiveKind.Int => Int32Type.Default,
-            PrimitiveKind.Long => Int64Type.Default,
-            PrimitiveKind.Float => FloatType.Default,
-            PrimitiveKind.Double => DoubleType.Default,
-            PrimitiveKind.Date => Date32Type.Default,
-            PrimitiveKind.Time => new Time64Type(TimeUnit.Microsecond),
-            PrimitiveKind.Timestamp => new TimestampType(TimeUnit.Microsecond, (string?)null),
-            PrimitiveKind.TimestampTz => new TimestampType(TimeUnit.Microsecond, "UTC"),
-            PrimitiveKind.TimestampNs => new TimestampType(TimeUnit.Nanosecond, (string?)null),
-            PrimitiveKind.TimestampTzNs => new TimestampType(TimeUnit.Nanosecond, "UTC"),
-            PrimitiveKind.String => StringType.Default,
-            PrimitiveKind.Binary => BinaryType.Default,
-            PrimitiveKind.Fixed => new FixedSizeBinaryType(p.Length),
-            PrimitiveKind.Uuid => new FixedSizeBinaryType(16),
-            PrimitiveKind.Decimal => new Decimal128Type(p.Precision, p.Scale),
-            _ => throw new IcebergException($"No manifest holds values of type {p}."),
-        },
+        IcebergPrimitive { Kind: not (PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography or PrimitiveKind.Unknown) } p => IcebergArrow.Plain(p),
         _ => throw new IcebergException($"No manifest holds values of type {type}."),
     };
 

@@ -219,7 +219,7 @@ internal static class CherryPick
         foreach (ManifestFile manifest in await ManifestReader.ReadListAsync(files, locations.Relative(list), async, cancellationToken).ConfigureAwait(false))
         {
             if (manifest.Content != ManifestContent.Data || manifest.AddedSnapshotId != s.SnapshotId || manifest is { AddedFiles: 0, DeletedFiles: 0 }) continue;
-            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, m, async, cancellationToken)
+            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, locations.Relative(manifest), m, async, cancellationToken)
                          .ConfigureAwait(false))
             {
                 if (f.SnapshotId != s.SnapshotId) continue;

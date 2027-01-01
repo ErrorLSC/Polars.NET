@@ -122,7 +122,7 @@ internal static class RewriteManifests
         List<ManifestEntry> entries = [];
         foreach (ManifestFile manifest in chosen)
         {
-            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, m, async, cancellationToken).ConfigureAwait(false))
+            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, locations.Relative(manifest), m, async, cancellationToken).ConfigureAwait(false))
             {
                 if (f.Status == EntryStatus.Deleted) continue;
                 entries.Add(new ManifestEntry(EntryStatus.Existing, f.SnapshotId ?? manifest.AddedSnapshotId ?? snapshotId, f.DataSequenceNumber, f.FileSequenceNumber,

@@ -1,5 +1,6 @@
 using System.Text;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Storage;
@@ -98,6 +99,9 @@ internal sealed class TableLocations
         return Under(plain, root) ? plain[(root == "/" ? 1 : root.Length + 1)..]
             : throw new IcebergException($"The file '{location}' lies outside {Root}, where this table's files are written.");
     }
+
+    /// <summary>A manifest as a store rooted at <see cref="Root"/> names it (<see cref="Relative(string)"/>), to read its entries.</summary>
+    public ManifestFile Relative(ManifestFile manifest) => manifest with { Path = Relative(manifest.Path) };
 
     /// <summary>A name's directories of entropy: 20 bits of its murmur3 hash (UTF-8), as <c>0101/0110/1001/10110001</c>.</summary>
     internal static string Hash(string name)

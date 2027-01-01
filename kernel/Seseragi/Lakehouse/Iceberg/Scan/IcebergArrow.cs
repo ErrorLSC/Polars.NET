@@ -49,26 +49,29 @@ internal static class IcebergArrow
                 metadata[GeoArrowWkb.MetadataKey] = IcebergGeo.ExtensionMetadata(p);
                 return BinaryType.Default;
         }
-        return p.Kind switch
-        {
-            PrimitiveKind.Boolean => BooleanType.Default,
-            PrimitiveKind.Int => Int32Type.Default,
-            PrimitiveKind.Long => Int64Type.Default,
-            PrimitiveKind.Float => FloatType.Default,
-            PrimitiveKind.Double => DoubleType.Default,
-            PrimitiveKind.Decimal => new Decimal128Type(p.Precision, p.Scale),
-            PrimitiveKind.Date => Date32Type.Default,
-            PrimitiveKind.Time => new Time64Type(TimeUnit.Microsecond),
-            PrimitiveKind.Timestamp => new TimestampType(TimeUnit.Microsecond, (string?)null),
-            PrimitiveKind.TimestampTz => new TimestampType(TimeUnit.Microsecond, "UTC"),
-            PrimitiveKind.TimestampNs => new TimestampType(TimeUnit.Nanosecond, (string?)null),
-            PrimitiveKind.TimestampTzNs => new TimestampType(TimeUnit.Nanosecond, "UTC"),
-            PrimitiveKind.String => StringType.Default,
-            PrimitiveKind.Binary => BinaryType.Default,
-            PrimitiveKind.Uuid => new FixedSizeBinaryType(16),
-            PrimitiveKind.Fixed => new FixedSizeBinaryType(p.Length),
-            PrimitiveKind.Unknown => NullType.Default,
-            _ => throw new IcebergException($"Unknown Iceberg type {p}."),
-        };
+        return Plain(p);
     }
+
+    /// <summary>The Arrow type of a primitive type that needs no extension metadata.</summary>
+    internal static IArrowType Plain(IcebergPrimitive p) => p.Kind switch
+    {
+        PrimitiveKind.Boolean => BooleanType.Default,
+        PrimitiveKind.Int => Int32Type.Default,
+        PrimitiveKind.Long => Int64Type.Default,
+        PrimitiveKind.Float => FloatType.Default,
+        PrimitiveKind.Double => DoubleType.Default,
+        PrimitiveKind.Decimal => new Decimal128Type(p.Precision, p.Scale),
+        PrimitiveKind.Date => Date32Type.Default,
+        PrimitiveKind.Time => new Time64Type(TimeUnit.Microsecond),
+        PrimitiveKind.Timestamp => new TimestampType(TimeUnit.Microsecond, (string?)null),
+        PrimitiveKind.TimestampTz => new TimestampType(TimeUnit.Microsecond, "UTC"),
+        PrimitiveKind.TimestampNs => new TimestampType(TimeUnit.Nanosecond, (string?)null),
+        PrimitiveKind.TimestampTzNs => new TimestampType(TimeUnit.Nanosecond, "UTC"),
+        PrimitiveKind.String => StringType.Default,
+        PrimitiveKind.Binary => BinaryType.Default,
+        PrimitiveKind.Uuid => new FixedSizeBinaryType(16),
+        PrimitiveKind.Fixed => new FixedSizeBinaryType(p.Length),
+        PrimitiveKind.Unknown => NullType.Default,
+        _ => throw new IcebergException($"Unknown Iceberg type {p}."),
+    };
 }

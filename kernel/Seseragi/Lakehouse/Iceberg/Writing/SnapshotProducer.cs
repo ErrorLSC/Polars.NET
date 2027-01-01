@@ -220,7 +220,7 @@ internal static class SnapshotProducer
             if (!data && removedPaths is null && removed.Count > 0 && now.FormatVersion >= 3) removedPaths = [.. removed.Select(static f => f.FilePath)];
             Func<ContentFile, bool>? removes = data ? change.Removes : Dangling(change.RemovesDeletes, removedPaths);
             List<ContentFile> live = removes is null ? [] :
-                [.. (await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, now, async, cancellationToken).ConfigureAwait(false)).Where(static e => e.Status != EntryStatus.Deleted)];
+                [.. (await ManifestReader.ReadEntriesAsync(files, locations.Relative(manifest), now, async, cancellationToken).ConfigureAwait(false)).Where(static e => e.Status != EntryStatus.Deleted)];
             List<ContentFile> gone = removes is null ? [] : [.. live.Where(removes)];
             if (gone.Count == 0)
             {
