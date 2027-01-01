@@ -465,6 +465,8 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
   order; keys are equal as the items of `ListUnique` are.
 - `ListGroupBy` takes a list and one of keys likewise, and gives the items of equal keys together: a list of lists, one for each key, in
   the order of its first item, its items in the order they had. A null key is a key. A list without items gives one without lists.
+- `ListSelect` takes a list and one of numbers (Int64) and gives the items of these numbers, from 1, in the order of the numbers and as often as
+  they are there: a null item for a number that names none (0, one below it, one past the list) and for a null one. Null where either list is null.
 - `ListIntersection`, `ListUnion` and `ListDifference` give the items of the first list that the second holds too, those
   of the first and then those of the second it does not hold, and those of the first the second does not hold: each
   once, in the order of its first place. Null where either list is null.
@@ -485,9 +487,11 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
 
 SQL's `list_has_any` is whether the `ListIntersection` has an item, `list_has_all(a, b)` whether the `ListDifference` of `b`
 and `a` has none: a null item is an item, equal to a null one, in both as in `list_intersect` and `list_distinct`.
+`list_where` is the `ListSelect` of the places where the mask is true, `list_resize` one of the numbers up to the size (or the head of the list with
+the value behind it, that often); `list_grade_up` numbers the items (`ListZip`) and sorts them with their numbers, in the order of `list_sort`.
 `list_append` and `list_prepend` are a `ListConcat` with a list of the one item, null too; of a null list the item alone.
 
-The Polars backend refuses `ListZip`, `ListUniqueBy`, `ListGroupBy`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition` and `MapOfEntries`.
+The Polars backend refuses `ListZip`, `ListUniqueBy`, `ListGroupBy`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition`, `ListSelect` and `MapOfEntries`.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 

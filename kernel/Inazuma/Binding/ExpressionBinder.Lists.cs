@@ -211,6 +211,13 @@ internal sealed partial class ExpressionBinder
                 return f.func.IsListUniqueBy ? Made(e, some, [lists, keys], target => new ListUniqueByStep(target, lists, keys))
                     : Made(e, new ListType(new Field("item", some, true)), [lists, keys], target => new ListGroupByStep(target, lists, keys));
             }
+            case ScalarExpr.Function { func.IsListSelect: true, args: [var whole, var named] }:
+            {
+                int lists = Bind(whole, node), numbers = Bind(named, node);
+                if (lists == None || numbers == None) return None;
+                if (ItemOf(TypeOf(lists)) is null || ItemOf(TypeOf(numbers)) is not (Int64Type or NullType)) return null;
+                return Made(e, OfAnySize(TypeOf(lists)), [lists, numbers], target => new ListSelectStep(target, lists, numbers));
+            }
             case ScalarExpr.Function { func: { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true }, args: [var one, var other] } f:
             {
                 int first = Bind(one, node), second = Bind(other, node);

@@ -585,11 +585,6 @@ module internal ListTranslator =
         | Some(element, items) -> eval ctx (Expression.NewArrayInit(element, [ for item in items -> Expression.Constant(item, element) :> Expression ]))
         | None -> eval ctx list |> Option.map (asElements (unwrapSpanOrArray list).Type)
 
-    /// What `body` makes of a value it reads as `Column ""`, and of nothing else: however often it does, the value is written once.
-    let internal once (value: ScalarExpr) (body: ScalarExpr) : ScalarExpr =
-        let only = ScalarExpr.Function(ScalarFunction.ListOf, [ value ], LogicalTypes.ListOfUnknown)
-        ScalarExpr.Function(ScalarFunction.ListGet, [ ScalarExpr.Function(ScalarFunction.ListEval, [ only; body ], LogicalTypes.ListOfUnknown); ScalarExpr.Literal(LiteralValue.Int64 0L) ], LogicalType.Unknown)
-
     let rec internal translateListInvocation
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -670,7 +665,7 @@ module internal ListTranslator =
             let zipped (list: ScalarExpr) = sideBySide [ ScalarExprOps.FoldItem, list; ScalarExprOps.FoldNumber, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], LogicalTypes.ListOfUnknown) ]
             match list with
             | ScalarExpr.Column _ -> zipped list
-            | _ -> once list (zipped (ScalarExpr.Column ""))
+            | _ -> ScalarExprOps.once list (zipped (ScalarExpr.Column ""))
         let ofItem (lam: LambdaExpression) =
             eval (TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)) lam.Body |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
         // How many items there are before the first for which `test` of the predicate's answer is not true. A predicate that may fail is asked of no item

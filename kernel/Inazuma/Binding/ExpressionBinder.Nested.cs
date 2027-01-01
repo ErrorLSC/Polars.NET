@@ -114,7 +114,7 @@ internal sealed partial class ExpressionBinder
     private bool LooksNested(ScalarExpr e) => e switch
     {
         ScalarExpr.Function { func: { IsMapOf: true } or { IsMapKeys: true } or { IsMapValues: true } or { IsAsStruct: true } or { IsListOf: true } or { IsListEval: true } or { IsListFilter: true }
-            or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true } or { IsListUniqueBy: true } or { IsListGroupBy: true }
+            or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true } or { IsListUniqueBy: true } or { IsListGroupBy: true } or { IsListSelect: true }
             or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsListIndices: true } or { IsListFlatten: true } or { IsMapOfEntries: true } } => true,
         // (A list made of one that is bound in a list of its own, to be read more than once.)
         ScalarExpr.Function { func.IsListGet: true, args: [ScalarExpr.Function { func.IsListEval: true, args: [_, ScalarExpr.Function { func.IsListHead: true }] }, _] } => true,
@@ -140,7 +140,7 @@ internal sealed partial class ExpressionBinder
         ScalarExpr.Function { func: { IsMapKeys: true } or { IsMapValues: true }, args: [var whole] } f =>
             Read(whole) is MapType map ? new ListType(f.func.IsMapKeys ? map.KeyField.DataType : map.ValueField.DataType) : null,
         // A list made of a list's items is of the list's type.
-        ScalarExpr.Function { func: { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true } or { IsListUniqueBy: true }
+        ScalarExpr.Function { func: { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true } or { IsListUniqueBy: true } or { IsListSelect: true }
             or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true }, args: { IsEmpty: false } args } => Read(args.Head),
         _ => null,
     };

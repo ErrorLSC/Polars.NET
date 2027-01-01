@@ -35,6 +35,7 @@ module internal ListOperators =
     let private it = ScalarExpr.Column ""
     let private fieldOf (name: string) (whole: ScalarExpr) = ScalarExpr.Function(ScalarFunction.StructFieldByName, [ whole; ScalarExpr.Literal(LiteralValue.String name) ], LogicalType.Unknown)
     let private part (name: string) = fieldOf name it
+    let private once = ScalarExprOps.once
     let private record (fields: (string * ScalarExpr) list) = ScalarExpr.Function(ScalarFunction.AsStruct, [ for name, value in fields -> ScalarExpr.Alias(value, name) ], LogicalType.Unknown)
     let private each (body: ScalarExpr) (list: ScalarExpr) = listed ScalarFunction.ListEval [ list; body ]
     let private where (test: ScalarExpr) (list: ScalarExpr) = listed ScalarFunction.ListFilter [ list; test ]

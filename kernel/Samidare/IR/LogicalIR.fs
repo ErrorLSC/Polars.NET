@@ -772,6 +772,9 @@ type ScalarFunction =
     /// `[list; item]`: the number, from 1 (Int64), of the first item equal to the value, as `ListContains` compares and a null
     /// equal to a null item; null where the list has none, and for a null list.
     | ListPosition
+    /// `[list; numbers]`, the numbers a list of Int64: the items of the first that these numbers name, counted from 1 as `ListPosition` has them, in the order
+    /// of the numbers, one as often as it is named. A number that names no item (or is null) gives a null item. Null where either list is.
+    | ListSelect
     /// `[first; second; guard]` over two lists of Float32 or two of Float64 items, the vectors: what the metric says of
     /// them, of the items' type. Null where either is null, and on every row whose guard is not true (false or null). On a
     /// guarded row two vectors of different lengths, or one with a null item, fail the query with
@@ -1146,6 +1149,7 @@ type ScalarFunction =
         | ScalarFunction.ListMode greatest -> if greatest then "list_mode_greatest" else "list_mode"
         | ScalarFunction.ListFlatten -> "list_flatten"
         | ScalarFunction.ListPosition -> "list_position"
+        | ScalarFunction.ListSelect -> "list_select"
         | ScalarFunction.VectorDistance VectorMetric.Euclidean -> "vector_distance"
         | ScalarFunction.VectorDistance VectorMetric.CosineSimilarity -> "vector_cosine_similarity"
         | ScalarFunction.VectorDistance VectorMetric.InnerProduct -> "vector_inner_product"
@@ -1381,6 +1385,7 @@ type ScalarFunction =
         | "list_mode_greatest" -> ScalarFunction.ListMode true
         | "list_flatten" -> ScalarFunction.ListFlatten
         | "list_position" -> ScalarFunction.ListPosition
+        | "list_select" -> ScalarFunction.ListSelect
         | "vector_distance" -> ScalarFunction.VectorDistance VectorMetric.Euclidean
         | "vector_cosine_similarity" -> ScalarFunction.VectorDistance VectorMetric.CosineSimilarity
         | "vector_inner_product" -> ScalarFunction.VectorDistance VectorMetric.InnerProduct

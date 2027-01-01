@@ -71,11 +71,11 @@ internal static unsafe partial class ListBlocks
         }
     }
 
-    // The lists whose row i has the items numbered taken[offsets[i]] to taken[offsets[i + 1]] of the items of `lists`, of which `count` are taken in all.
-    private static ColumnBlock Made(in ColumnBlock lists, int* offsets, int* taken, int count, ulong* valid, BlockScratch scratch)
+    // The lists whose row i has the items numbered taken[offsets[i]] to taken[offsets[i + 1]] of the items of `lists`, of which `count` are taken in all (`nullRows`: -1 is a null item).
+    private static ColumnBlock Made(in ColumnBlock lists, int* offsets, int* taken, int count, ulong* valid, BlockScratch scratch, bool nullRows = false)
     {
         ColumnBlock* items = scratch.RentPointer<ColumnBlock>(1);
-        *items = BlockKernels.Take(lists.Items, taken, count, nullRows: false, scratch);
+        *items = BlockKernels.Take(lists.Items, taken, count, nullRows, scratch);
         return new ColumnBlock { Storage = StorageType.List, Values = offsets, Valid = valid, Length = lists.Length, Entries = items };
     }
 
@@ -251,6 +251,35 @@ internal static unsafe partial class ListBlocks
         }
         made[length] = total;
         return Made(lists, made, taken, total, lists.Valid, scratch);
+    }
+
+    /// <summary>
+    /// The items of each list that <paramref name="numbers"/> names, a list of 64-bit integers for each row, counted from 1: in the order of the numbers, a null
+    /// item for a number the list has no item of, or a null one. Null where either list is null.
+    /// </summary>
+    public static ColumnBlock Select(in ColumnBlock lists, in ColumnBlock numbers, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null) return lists;
+        if (numbers.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        ColumnBlock places = BlockKernels.Flatten(numbers.Items, StorageType.Int64, scratch);
+        int* offsets = (int*)lists.Values, named = (int*)numbers.Values, made = scratch.RentPointer<int>(length + 1);
+        int first = length == 0 ? 0 : offsets[0], firstNumber = length == 0 ? 0 : named[0], total = 0;
+        int* taken = scratch.RentPointer<int>(Math.Max(1, places.Length));
+        Span<ulong> valid = scratch.RentMask(length);
+        valid.Clear();
+        for (int i = 0; i < length; i++)
+        {
+            made[i] = total;
+            if (!IsValid(lists, i) || !IsValid(numbers, i)) continue;
+            valid[i >> 6] |= 1UL << (i & 63);
+            if (!Has(wanted, i)) continue;
+            int start = offsets[i] - first, items = offsets[i + 1] - offsets[i];
+            for (int k = named[i] - firstNumber; k < named[i + 1] - firstNumber; k++)
+                taken[total++] = IsValid(places, k) && ((long*)places.Values)[k] is var number && number >= 1 && number <= items ? start + (int)number - 1 : -1;
+        }
+        made[length] = total;
+        fixed (ulong* bits = valid) return Made(lists, made, taken, total, bits, scratch, nullRows: true); // scratch: native memory, whose address holds
     }
 
     /// <summary>

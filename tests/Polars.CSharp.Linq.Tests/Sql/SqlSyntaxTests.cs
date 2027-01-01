@@ -229,7 +229,7 @@ public class SqlSyntaxTests
     [InlineData("SELECT string_agg(o, ',') FROM t", "string_agg() joins texts, not values of type INTEGER")]
     [InlineData("SELECT string_agg(s, s) FROM t", "The separator of string_agg() must be text written as a literal")]
     [InlineData("SELECT string_agg(s, ',') OVER (ORDER BY o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", "string_agg() over the rows up to each row, or over a frame, is not supported")]
-    [InlineData("SELECT array_to_string(a, ',') FROM arrays", "array_to_string() joins a list of texts, not INTEGER[]")]
+    [InlineData("SELECT array_to_string([a], ',') FROM arrays", "array_to_string() joins texts, and INTEGER[] has none")]
     [InlineData("SELECT strpos(o, 'a') FROM t", "Argument 1 of strpos() is text, not a value of type INTEGER")]
     [InlineData("SELECT s.zz FROM structs", "The struct has no field zz")]
     [InlineData("SELECT s['A'] FROM structs", "The struct has no field A")]

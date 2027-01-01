@@ -348,6 +348,11 @@ module ScalarExprOps =
     let foldPart (part: string) (t: LogicalType) : ScalarExpr =
         ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column ""; ScalarExpr.Literal(LiteralValue.String part) ], t)
 
+    /// What `body` makes of a value it reads as `Column ""`, and of nothing else: however often it does, the value is written once.
+    let once (value: ScalarExpr) (body: ScalarExpr) : ScalarExpr =
+        let only = ScalarExpr.Function(ScalarFunction.ListOf, [ value ], LogicalTypes.ListOfUnknown)
+        ScalarExpr.Function(ScalarFunction.ListGet, [ ScalarExpr.Function(ScalarFunction.ListEval, [ only; body ], LogicalTypes.ListOfUnknown); ScalarExpr.Literal(LiteralValue.Int64 0L) ], LogicalType.Unknown)
+
     /// Recursively collects all physical column names referenced within a scalar expression.
     let rec collectColumns (expr: ScalarExpr) : Set<string> =
         match expr with

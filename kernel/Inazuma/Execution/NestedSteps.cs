@@ -197,6 +197,12 @@ internal sealed class ListGroupByStep(int target, int lists, int keys) : NestedS
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.GroupBy(first, second, wanted, scratch);
 }
 
+/// <summary>The items of each list that the numbers in the list of the same row name, from 1.</summary>
+internal sealed class ListSelectStep(int target, int lists, int numbers) : NestedStep2(target, lists, numbers)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Select(first, second, wanted, scratch);
+}
+
 /// <summary>The items two lists share, have together, or the first has alone, each once.</summary>
 internal sealed class ListSetStep(int target, int first, int second, ListBlocks.SetKind kind) : NestedStep2(target, first, second)
 {
@@ -262,7 +268,7 @@ internal sealed class ListIndicesStep(int target, int counts, ActiveRows active)
         Span<ulong> failed = worker.Scratch.RentMask(worker.Length);
         failed.Clear();
         failed[past >> 6] |= 1UL << (past & 63);
-        worker.Fail(failed, static _ => new NotSupportedException($"The lists of range or generate_series have more than {Most} numbers in one block of rows. In FROM no list is made of them: FROM t, range(t.n) r(i)."));
+        worker.Fail(failed, static _ => new NotSupportedException($"The lists of range, generate_series or list_resize have more than {Most} items in one block of rows. In FROM no list is made of them: FROM t, range(t.n) r(i)."));
     }
 }
 
