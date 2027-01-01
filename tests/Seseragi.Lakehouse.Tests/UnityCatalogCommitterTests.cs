@@ -132,6 +132,16 @@ public class UnityCatalogCommitterTests
         Assert.Equal(sent[0].Body, sent[1].Body);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.RequestTimeout)]
+    public void AThrottledCommit_IsNoRefusal_AndIsSentAgain(HttpStatusCode status)
+    {
+        int posts = 0;
+        var (committer, _) = Committer(_ => ++posts == 1 ? (status, "{}") : (HttpStatusCode.OK, LoadResponse));
+        Assert.Equal(CatalogCommitOutcome.Ratified, Ratify(committer, Commit(2)));
+    }
+
     [Fact]
     public void TwoLostAnswers_LeaveTheOutcomeUnknown()
     {

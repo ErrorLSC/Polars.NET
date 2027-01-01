@@ -130,8 +130,9 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
 
     /// <inheritdoc/>
     /// <remarks>
-    /// A request whose answer is lost (a broken connection, a server error) is sent again as it was: the catalog takes
-    /// the same commit twice as once. When that does not settle it either, the outcome is unknown.
+    /// A request whose answer is lost (a broken connection, a server error) or that was not worked on (408, 429) is sent
+    /// again as it was: the catalog takes the same commit twice as once. When that does not settle it either, the outcome
+    /// is unknown.
     /// </remarks>
     public async ValueTask<CatalogCommitOutcome> RatifyAsync(CatalogCommit commit, bool async, CancellationToken cancellationToken)
     {
@@ -152,7 +153,7 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
             {
                 return CatalogCommitOutcome.Conflict;
             }
-            catch (CatalogException e) when (attempt == 0 && e.StatusCode is { } status && (int)status is >= 400 and < 500)
+            catch (CatalogException e) when (attempt == 0 && e.StatusCode is { } status && (int)status is >= 400 and < 500 and not (408 or 429))
             {
                 throw new CatalogCommitRejectedException(
                     $"Unity Catalog refused the commit of version {commit.Version} of {catalogName}.{schemaName}.{tableName}: {e.Message}", e);

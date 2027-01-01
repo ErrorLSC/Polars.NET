@@ -34,6 +34,6 @@ commits the catalog ratifies.
   some commits that break its own rules, and refuses the table's later ones.
 * **A commit has four ends**: ratified, a conflict (another writer's version), refused, or unknown. Unknown is an exception of its own,
   since the files written must then be kept.
-* **A commit without an answer is sent again as it was**: the catalog takes the same commit twice as once.
+* **A commit without an answer, or one the catalog was too busy for, is sent again as it was**: the catalog takes the same commit twice as once.
 * **Requests follow Delta Spark's**: the same updates, in the same form.
 * **A table on local storage has no credentials** (`CredentialKind.None`); anywhere else an answer without usable ones is an error.
