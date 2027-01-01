@@ -119,7 +119,7 @@ internal sealed partial record S3Settings(
             reason = $"the setting '{unserved}' is not supported by the managed S3 client";
             return null;
         }
-        string[] flags = ["skip_signature", "imdsv1_fallback", "unsigned_payload"];
+        string[] flags = ["skip_signature", "imdsv1_fallback", "unsigned_payload", "virtual_hosted_style_request"];
         foreach (string flag in flags)
         {
             if (config.TryGetValue(flag, out string? text) && ConfigValues.Bool(text) is null)

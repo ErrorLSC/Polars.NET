@@ -199,6 +199,17 @@ public class S3ClientTests
         Assert.Contains("unsigned_payload", reason);
     }
 
+    [Fact]
+    public void Virtual_hosting_that_is_no_boolean_is_refused_not_taken_for_false()
+    {
+        Dictionary<string, string> keys = new()
+        {
+            ["aws_region"] = "r", ["aws_access_key_id"] = "id", ["aws_secret_access_key"] = "s", ["aws_virtual_hosted_style_request"] = "ture",
+        };
+        Assert.Null(S3Settings.Resolve("bucket", keys, NoEnvironment, null, out string? reason));
+        Assert.Equal("the setting 'virtual_hosted_style_request' is not a boolean", reason);
+    }
+
     private static S3Settings? Resolve(Dictionary<string, string> options, Dictionary<string, string>? environment = null, string? configFile = null) =>
         S3Settings.Resolve("bucket", options, environment ?? NoEnvironment, configFile, out _);
 
