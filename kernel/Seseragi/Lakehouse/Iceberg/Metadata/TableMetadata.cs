@@ -6,6 +6,12 @@ internal enum TransformKind { Identity, Bucket, Truncate, Year, Month, Day, Hour
 /// <summary>A partition or sort transform: its kind, its parameter (a bucket's count, a truncation's width), and its text as stored.</summary>
 internal readonly record struct Transform(TransformKind Kind, int Parameter, string Text)
 {
+    /// <summary>Whether it is year, month, day or hour.</summary>
+    public bool IsTime => Kind is TransformKind.Year or TransformKind.Month or TransformKind.Day or TransformKind.Hour;
+
+    /// <summary>Whether two transforms give the same values: one kind and parameter (of kinds not known, one text).</summary>
+    public bool Same(Transform other) => Kind == other.Kind && Parameter == other.Parameter && (Kind != TransformKind.Unknown || Text == other.Text);
+
     public override string ToString() => Text;
 }
 

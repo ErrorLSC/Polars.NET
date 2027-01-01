@@ -86,11 +86,11 @@ public sealed class IcebergNewTableTests
     [Fact]
     public void A_name_or_a_transform_twice_is_refused()
     {
-        Assert.Contains("Two partition fields are named 'p'",
+        Assert.Contains("has a partition field 'p' already",
             Assert.Throws<IcebergException>(() => NewTables.Spec(Table, [new("id", "bucket[4]", "p"), new("s", "bucket[4]", "p")])).Message);
-        Assert.Contains("partitioned twice by bucket[4]",
+        Assert.Contains("partitioned by bucket[4] of 'id' already (the partition field 'p')",
             Assert.Throws<IcebergException>(() => NewTables.Spec(Table, [new("id", "bucket[4]", "p"), new("id", "bucket[4]", "q")])).Message);
-        Assert.Contains("partitioned by day already",
+        Assert.Contains("partitioned by day in the same change",
             Assert.Throws<IcebergException>(() => NewTables.Spec(Table, [new("ts", "day", "ts_d"), new("ts", "hour", "ts_h")])).Message);
         // Other parameters, and void fields, are fields of their own.
         Assert.Equal(3, NewTables.Spec(Table, [new("id", "bucket[4]", "p"), new("id", "bucket[8]", "q"), new("id", "void", "r")]).Fields.Count);

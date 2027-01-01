@@ -111,35 +111,10 @@ internal static partial class TableEditor
                             + "(it is then the value of every row the table has), or add it optional.");
             // Java's ids: the column's, then those inside its type (a struct's fields before their types).
             int id = ++_lastColumnId;
-            var field = new IcebergField(id, name, add.Required, Fresh(type), add.Doc, value, value);
+            var field = new IcebergField(id, name, add.Required, FieldIds.Assign(type, ref _lastColumnId, optional: true), add.Doc, value, value);
             List<IcebergField> fields = [.. container.Fields];
             fields.Insert(at, field);
             SetContainer(parent, new IcebergStruct(fields));
-        }
-
-        /// <summary>A type with fresh field ids (a struct's fields numbered before their types are entered), every nested field optional.</summary>
-        private IcebergType Fresh(IcebergType type)
-        {
-            switch (type)
-            {
-                case IcebergStruct s:
-                {
-                    int[] ids = [.. s.Fields.Select(_ => ++_lastColumnId)];
-                    return new IcebergStruct([.. s.Fields.Select((f, i) => new IcebergField(ids[i], f.Name, false, Fresh(f.Type), f.Doc))]);
-                }
-                case IcebergList l:
-                {
-                    int element = ++_lastColumnId;
-                    return new IcebergList(element, false, Fresh(l.Element));
-                }
-                case IcebergMap map:
-                {
-                    int key = ++_lastColumnId, value = ++_lastColumnId;
-                    return new IcebergMap(key, Fresh(map.Key), value, false, Fresh(map.Value));
-                }
-                default:
-                    return type;
-            }
         }
 
         private void RenameColumn(string path, string newName)
@@ -278,22 +253,15 @@ internal static partial class TableEditor
 
         private void AddPartitionField(string column, Transform transform, string? name)
         {
-            IcebergField source = NewTables.Find(new IcebergSchema(0, _schema, []), column)
-                ?? throw Error($"The partition source column '{column}' is not a column of the table (nor a field of one of its structs).");
             if (transform.Kind is TransformKind.Unknown or TransformKind.Void)
                 throw Error($"'{transform.Text}' is not a partition transform to add: use identity, bucket[N], truncate[W], year, month, day or hour.");
-            if (source.Type is not IcebergPrimitive primitive || !NewTables.Applies(transform.Kind, primitive.Kind))
-                throw Error($"The transform {transform.Text} does not apply to the column '{column}' of type {source.Type}.");
-            if (_spec.FirstOrDefault(p => p.SourceId == source.Id && Same(p.Transform, transform)) is { } twin)
-                throw Error($"The table is partitioned by {transform.Text} of '{column}' already (the partition field '{twin.Name}').");
             name ??= DefaultName(column, transform);
-            if (string.IsNullOrWhiteSpace(name)) throw Error($"The partition field of '{column}' has no name.");
-            if (_spec.Any(p => p.Name == name)) throw Error($"The table has a partition field '{name}' already; give the new one another name.");
-            // A name may be a column's only for the identity of that column (readers would not tell them apart).
-            if (NewTables.Find(new IcebergSchema(0, _schema, []), name) is { } named && !(named.Id == source.Id && transform.Kind == TransformKind.Identity))
-                throw Error($"The partition field '{name}' would be named as a column of the table; give it another name.");
+            // What these edits added so far: one added and dropped again does not count, nor one dropped and added back.
+            HashSet<int> before = [.. m.Spec(m.DefaultSpecId).Fields.Select(static p => p.FieldId)];
+            IcebergField source = PartitionFields.Check(new IcebergSchema(0, _schema, []), _spec, [.. _spec.Where(p => !before.Contains(p.FieldId))],
+                column, transform, name, $"The table {table} was not changed: ");
             // Java's recycling: a transform of the column some spec of the table had keeps that field's id.
-            int id = m.Specs.SelectMany(static s => s.Fields).FirstOrDefault(p => p.SourceId == source.Id && Same(p.Transform, transform))?.FieldId
+            int id = m.Specs.SelectMany(static s => s.Fields).FirstOrDefault(p => p.SourceId == source.Id && p.Transform.Same(transform))?.FieldId
                      ?? ++_lastPartitionId;
             _spec.Add(new PartitionField([source.Id], id, name, transform));
         }
@@ -315,8 +283,6 @@ internal static partial class TableEditor
             TransformKind.Truncate => $"{column}_trunc_{t.Parameter.ToString(CultureInfo.InvariantCulture)}",
             _ => $"{column}_{t.Kind.ToString().ToLowerInvariant()}",
         };
-
-        private static bool Same(Transform a, Transform b) => a.Kind == b.Kind && (a.Kind is not (TransformKind.Bucket or TransformKind.Truncate) || a.Parameter == b.Parameter);
 
         // ------------------------------------------------------------------ properties
 
@@ -414,7 +380,7 @@ internal static partial class TableEditor
 
         private static bool SameFields(IReadOnlyList<PartitionField> a, IReadOnlyList<PartitionField> b) =>
             a.Count == b.Count && a.Zip(b).All(static p => p.First.FieldId == p.Second.FieldId && p.First.Name == p.Second.Name
-                && p.First.SourceIds.SequenceEqual(p.Second.SourceIds) && p.First.Transform.Text == p.Second.Transform.Text);
+                && p.First.SourceIds.SequenceEqual(p.Second.SourceIds) && p.First.Transform.Same(p.Second.Transform));
 
         // ------------------------------------------------------------------ paths
 

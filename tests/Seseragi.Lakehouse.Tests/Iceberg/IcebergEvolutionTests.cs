@@ -222,9 +222,9 @@ public sealed class IcebergEvolutionTests
         TableMetadata m = Table([new IcebergSchema(0, new IcebergStruct([.. Columns.Fields, new(13, "ts", false, IcebergPrimitive.Timestamp)]), [])]) with { LastColumnId = 13 };
         TableChange change = Apply(m, new TableEdit.AddPartitionField("id", MetadataParser.ParseTransform("bucket[4]")),
             new TableEdit.AddPartitionField("ts", MetadataParser.ParseTransform("day"), "day"), new TableEdit.AddPartitionField("part", MetadataParser.ParseTransform("truncate[2]")),
-            new TableEdit.AddPartitionField("ts", MetadataParser.ParseTransform("hour")))!;
+            new TableEdit.AddPartitionField("ts", MetadataParser.ParseTransform("identity"), "ts"))!;
         PartitionSpec spec = change.Updates.OfType<TableUpdate.AddSpec>().Single().Spec;
-        Assert.Equal([(1000, "part"), (1001, "id_bucket_4"), (1002, "day"), (1003, "part_trunc_2"), (1004, "ts_hour")], spec.Fields.Select(static f => (f.FieldId, f.Name)));
+        Assert.Equal([(1000, "part"), (1001, "id_bucket_4"), (1002, "day"), (1003, "part_trunc_2"), (1004, "ts")], spec.Fields.Select(static f => (f.FieldId, f.Name)));
         Assert.Equal(1, spec.SpecId);
         Assert.Equal<TableRequirement>([new DefaultSpecRequirement(0), new LastPartitionIdRequirement(1000)], change.Requirements);
 
@@ -248,7 +248,21 @@ public sealed class IcebergEvolutionTests
         Assert.Contains("named as a column of the table", Refused(m, new TableEdit.AddPartitionField("id", MetadataParser.ParseTransform("bucket[2]"), "s")));
         Assert.Contains("does not apply to the column 'part'", Refused(m, new TableEdit.AddPartitionField("part", MetadataParser.ParseTransform("day"))));
         Assert.Contains("not a column of the table", Refused(m, new TableEdit.AddPartitionField("nope", MetadataParser.ParseTransform("identity"))));
+        Assert.Contains("is not a partition transform to add", Refused(m, new TableEdit.AddPartitionField("id", MetadataParser.ParseTransform("void"))));
         Assert.Contains("no field 'nope'; its fields are 'part'", Refused(m, new TableEdit.DropPartitionField("nope")));
+    }
+
+    [Fact]
+    public void A_second_time_transform_of_a_column_is_added_by_a_later_change_only()
+    {
+        // As Java 1.12 does: two in one update conflict, one beside a field the table has does not.
+        TableMetadata m = Table([new IcebergSchema(0, new IcebergStruct([new(1, "ts", false, IcebergPrimitive.Timestamp)]), [])], specs: [new PartitionSpec(0, [Field(1, 1000, "ts_day", "day")])]);
+        TableEdit.AddPartitionField hour = new("ts", MetadataParser.ParseTransform("hour")), month = new("ts", MetadataParser.ParseTransform("month"));
+
+        Assert.Equal(["ts_day", "ts_hour"], Apply(m, hour)!.Updates.OfType<TableUpdate.AddSpec>().Single().Spec.Fields.Select(static f => f.Name));
+        Assert.Contains("partitioned by hour in the same change; a second time transform (month) of it is redundant", Refused(m, hour, month));
+        // One dropped again is no second one.
+        Assert.Equal(["ts_day", "ts_month"], Apply(m, hour, new TableEdit.DropPartitionField("ts_hour"), month)!.Updates.OfType<TableUpdate.AddSpec>().Single().Spec.Fields.Select(static f => f.Name));
     }
 
     [Fact]

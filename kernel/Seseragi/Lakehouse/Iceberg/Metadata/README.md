@@ -24,6 +24,7 @@ properties, read from JSON. It knows no other folder of the Iceberg kernel. The 
 |---|---|
 | `TableMetadata.cs` | `TableMetadata` and its parts: `PartitionSpec`, `PartitionField`, `Transform`, `SortOrder`, `Snapshot`, `SnapshotRef`, the logs, `StatisticsFile`. |
 | `IcebergTypes.cs` | The types: `IcebergPrimitive`, `IcebergStruct`, `IcebergList`, `IcebergMap`; `IcebergField`, `IcebergSchema`. |
+| `FieldIds.cs` | `FieldIds`: new field ids for a type, of a new table or of a column added. |
 | `MetadataParser.cs` | `MetadataParser`: metadata JSON of every format version, type names, transforms. |
 | `MetadataFiles.cs` | `MetadataFiles`: the current metadata file of a table at a path (by the version hint, then the listing), GZIP files. |
 | `MetadataTables.cs` | `MetadataTables`: `snapshots`, `refs` and `history`, as Spark's metadata tables have them, as Arrow batches. |

@@ -49,6 +49,7 @@ entries of data files; and the commit that makes them the table's.
 | `PositionDeleteFiles.cs` | `PositionDeleteFiles`, `DeletedRows`, `DeletedRowsByFile`: position delete files, and which data file one is of. |
 | `DeletionVectorFiles.cs` | `DeletionVectorFiles`: deletion vectors in Puffin files. |
 | `NewTables.cs` | `NewTables`, `NewPartitionField`: ids, partition spec, format version and properties of a new table; whether a table that is there is the one defined; which transforms apply to which types. |
+| `PartitionFields.cs` | `PartitionFields`: whether a spec can take a partition field, of a new table and of one that is there. |
 | `SortOrders.cs` | `SortOrders`, `NewSortField`: sort orders checked, compared, numbered; whether this kernel sorts by one. |
 | `FormatVersionTypes.cs` | `FormatVersionTypes`: types and defaults a format version lacks, refused. |
 | `TableLocations.cs` | `TableLocations`: where new files go, the root of the storage that holds them. |

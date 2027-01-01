@@ -52,7 +52,7 @@ internal static class SortOrders
 
     /// <summary>Whether two orders sort alike: the same fields (sources, transforms, directions, null orders) in the same order; ids aside.</summary>
     public static bool Same(IReadOnlyList<SortField> a, IReadOnlyList<SortField> b) =>
-        a.Count == b.Count && a.Zip(b).All(static p => p.First.SourceIds.SequenceEqual(p.Second.SourceIds) && p.First.Transform.Text == p.Second.Transform.Text
+        a.Count == b.Count && a.Zip(b).All(static p => p.First.SourceIds.SequenceEqual(p.Second.SourceIds) && p.First.Transform.Same(p.Second.Transform)
             && p.First.Descending == p.Second.Descending && p.First.NullsFirst == p.Second.NullsFirst);
 
     /// <summary>

@@ -55,7 +55,7 @@ internal static class UniformSchema
     public static bool SamePartitioning(PartitionSpec a, PartitionSpec b) =>
         a.Fields.Count == b.Fields.Count
         && a.Fields.Zip(b.Fields).All(p => p.First.SourceIds.SequenceEqual(p.Second.SourceIds) && p.First.Name == p.Second.Name
-                                           && p.First.Transform.Text == p.Second.Transform.Text);
+                                           && p.First.Transform.Same(p.Second.Transform));
 
     /// <summary>
     /// The default name mapping of a schema (Iceberg's <c>MappingUtil.create</c>, the table property
