@@ -97,8 +97,6 @@ internal enum TableFileFormat
 /// </summary>
 internal static class ManifestReader
 {
-    private const string IdKey = ArrowFieldIds.MetadataKey;
-
     /// <summary>The manifests a manifest list holds.</summary>
     /// <exception cref="IcebergException">The file is missing or not a manifest list.</exception>
     public static IReadOnlyList<ManifestFile> ReadList(IFileSystem fileSystem, string path) =>

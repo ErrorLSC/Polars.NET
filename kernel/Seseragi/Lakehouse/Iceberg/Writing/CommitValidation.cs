@@ -16,11 +16,6 @@ internal static class CommitValidation
     /// nor did it add delete files that may apply to rows the change is for (<see cref="SnapshotChange.ConflictsWithDeletes"/>),
     /// nor a deletion vector for a data file the change adds one for (<see cref="SnapshotChange.VectorsFor"/>).
     /// </summary>
-    public static void Validate(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests,
-        string name) =>
-        DualMode.Sync(ValidateAsync(files, locations, now, change, manifests, name, async: false, default));
-
-    /// <inheritdoc cref="Validate"/>
     public static async ValueTask ValidateAsync(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests, string name, bool async, CancellationToken cancellationToken)
     {
         if (change.ConflictsWith is null && change.Required is null && change.MustExist is null && change.ConflictsWithDeletes is null && change.VectorsFor is null) return;

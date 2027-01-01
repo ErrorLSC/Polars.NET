@@ -145,7 +145,6 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
     /// <summary>The snapshot this change adds, or null.</summary>
     public Snapshot? Added => Updates.OfType<TableUpdate.AddSnapshot>().LastOrDefault()?.Snapshot;
 
-    /// <summary>The snapshots this change removes.</summary>
     /// <summary>The table's properties as this change leaves <paramref name="before"/> (its sets and removals in order).</summary>
     public IReadOnlyDictionary<string, string> PropertiesAfter(IReadOnlyDictionary<string, string> before)
     {
@@ -161,10 +160,8 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
         return after;
     }
 
+    /// <summary>The snapshots this change removes.</summary>
     public IEnumerable<long> RemovedSnapshots => Updates.OfType<TableUpdate.RemoveSnapshots>().SelectMany(static r => r.SnapshotIds);
-
-    /// <summary>The refs this change removes.</summary>
-    public IEnumerable<string> RemovedRefs => Updates.OfType<TableUpdate.RemoveRef>().Select(static r => r.Name);
 
     /// <summary>
     /// The refs as this change leaves those it sets or removes, in the order it first names them: each one's last

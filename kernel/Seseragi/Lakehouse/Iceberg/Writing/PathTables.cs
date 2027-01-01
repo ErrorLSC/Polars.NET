@@ -57,10 +57,6 @@ internal static class PathTables
     public static string MetadataPath(int version) => $"metadata/v{version}.metadata.json";
 
     /// <summary>Names version <paramref name="version"/> in the hint (readers that find it lagging follow the versions after it).</summary>
-    public static void WriteHint(IWritableFileSystem fileSystem, int version) =>
-        DualMode.Sync(WriteHintAsync(fileSystem, version, async: false, default));
-
-    /// <inheritdoc cref="WriteHint"/>
     public static async ValueTask WriteHintAsync(IWritableFileSystem fileSystem, int version, bool async, CancellationToken cancellationToken) =>
         await fileSystem.OverwriteAsync("metadata/version-hint.text", Encoding.ASCII.GetBytes(version.ToString(System.Globalization.CultureInfo.InvariantCulture)),
             async, cancellationToken).ConfigureAwait(false);

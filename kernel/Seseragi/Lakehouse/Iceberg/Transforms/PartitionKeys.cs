@@ -112,10 +112,6 @@ internal sealed class PartitionKeys
         }
     }
 
-    /// <summary>The Arrow fields of the key columns (named apart from any column).</summary>
-    public Field[] KeyFields(IReadOnlyList<IArrowArray> keys) =>
-        [.. keys.Select((k, i) => new Field($"__iceberg_partition_{i}", k.Data.DataType, true))];
-
     /// <summary>The partition values of a row of the key columns, as the manifests hold them.</summary>
     public object?[] Values(IReadOnlyList<IArrowArray> keys, int row)
     {
