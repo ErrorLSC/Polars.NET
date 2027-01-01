@@ -12,6 +12,7 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 | The table over a side's key columns (flat blocks, which must outlive it) | `new JoinTable(keys, columns, length, threads)` |
 | For each row of a block how many rows of the table have its key, and where | `JoinTable.Find`, with a `JoinTable.Memory` per thread |
 | The rows of the table that some row found, from a byte per key found | `JoinTable.Marked` |
+| Which values one column of the keys has, to leave out rows by it alone: a bit for each number between the least and the greatest | `JoinTable.MarksOf` → `KeyMarks.Keep`, `Values`, `Distinct` |
 | Whether no key has two rows, the rows that have a key at all, the distinct keys | `IsUnique`, `Rows`, `Distinct` |
 | The rows of each key that has several, key by key (to put them in an order of your own) | `JoinTable.KeysWithSeveralRows`, by `KeyChunks` |
 | For each row of a block the one row of its key whose value (a time, say) is nearest to its own: an as-of join, with keys or without | `NearestRows`, with a `NearestRule` |

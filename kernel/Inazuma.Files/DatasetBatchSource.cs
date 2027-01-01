@@ -198,6 +198,8 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
 
         public bool Asks => test.Asks;
 
+        public bool ComesFirst => test.ComesFirst;
+
         public void Keep(ReadOnlySpan<IArrowArray> columns, int length, Span<ulong> keep)
         {
             if (conversions is null)

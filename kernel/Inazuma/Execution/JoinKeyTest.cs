@@ -16,7 +16,8 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="types">Their types in the source.</param>
 /// <param name="judgedAfter">The rows asked about before it is judged whether asking pays.</param>
 /// <param name="offAbove">The share of them that passed above which no more are asked about.</param>
-internal sealed unsafe class JoinKeyTest(SharedRows rows, string[] columns, IArrowType[] types, long judgedAfter = JoinKeyTest.JudgedAfter, double offAbove = JoinKeyTest.OffAbove) : IRowTest
+/// <param name="part">Of a key of several columns the one whose values alone are asked for (<see cref="JoinTable.MarksOf"/>, which has them), <paramref name="columns"/> then being that; -1: the whole key.</param>
+internal sealed unsafe class JoinKeyTest(SharedRows rows, string[] columns, IArrowType[] types, long judgedAfter = JoinKeyTest.JudgedAfter, double offAbove = JoinKeyTest.OffAbove, int part = -1) : IRowTest
 {
     /// <summary>The rows looked for side by side (whole mask words): what a search touches of them stays in the cache.</summary>
     private const int Step = 4096;
@@ -38,6 +39,9 @@ internal sealed unsafe class JoinKeyTest(SharedRows rows, string[] columns, IArr
     public IReadOnlyList<IArrowType> Types => types;
 
     public bool Asks => !_off;
+
+    /// <summary>Set for the one of a source's tests that is to leave the fewest rows, where those are few: what the others and the filter ask of is then read of these alone.</summary>
+    public bool ComesFirst { get; set; }
 
     /// <summary>The rows asked about, and those that passed.</summary>
     public (long Asked, long Passed) Counts => (Volatile.Read(ref _asked), Volatile.Read(ref _passed));
@@ -83,6 +87,13 @@ internal sealed unsafe class JoinKeyTest(SharedRows rows, string[] columns, IArr
             int before = Masks.Count(wanted);
             if (before == 0) continue;
             each.Reset();
+            if (part >= 0)
+            {
+                table.MarksOf(part)!.Keep(BlockKernels.Flatten(blocks.Block(0, start, some, each), StorageTypes.Of(types[0]), each), wanted);
+                passed += Masks.Count(wanted);
+                asked += before;
+                continue;
+            }
             for (int c = 0; c < keys.Length; c++) keys[c] = blocks.Block(c, start, some, each);
             table.Find(keys, some, before == some ? default : wanted, ref memory, each, firsts, counts);
             passed += JoinMasks.Matched(counts, some, found);

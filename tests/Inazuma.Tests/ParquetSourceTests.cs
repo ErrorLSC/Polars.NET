@@ -121,10 +121,11 @@ public sealed class ParquetSourceTests : IDisposable
         Row[] few = [.. Enumerable.Range(0, 400).Select(i => Tables.Random(random, 0.05) with { I = i, L = i == 9 ? null : random.Next(6000), T = i == 11 ? null : $"key {random.Next(6000)}" })];
         Row[] many = [.. Enumerable.Range(0, 9000).Select(i => Tables.Random(random, 0) with { I = i, L = 1000 + i % 4500 * 2 })]; // more keys than are asked for one by one, with gaps
         Row[] quarter = [.. Enumerable.Range(0, 1500).Select(i => Tables.Random(random, 0) with { I = i, L = random.Next(6000) })]; // keys asked for one by one, of a quarter of the rows
-        List<RecordBatch> batches = Batches(rows), fewBatches = Batches(few), manyBatches = Batches(many), quarterBatches = Batches(quarter);
+        Row[] sixth = [.. Enumerable.Range(0, 5000).Select(i => rows[6 * i] with { L = i % 3 == 0 ? rows[6 * i].L : 10_000 + i })]; // of a key's columns one has every sixth of the values, too many to be asked for one by one
+        List<RecordBatch> batches = Batches(rows), fewBatches = Batches(few), manyBatches = Batches(many), quarterBatches = Batches(quarter), sixthBatches = Batches(sixth);
         try
         {
-            MemoryBatchSource memory = new("rows", batches[0].Schema, batches), small = new("few", fewBatches[0].Schema, fewBatches), large = new("many", manyBatches[0].Schema, manyBatches), listed = new("quarter", quarterBatches[0].Schema, quarterBatches);
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches), small = new("few", fewBatches[0].Schema, fewBatches), large = new("many", manyBatches[0].Schema, manyBatches), listed = new("quarter", quarterBatches[0].Schema, quarterBatches), marked = new("sixth", sixthBatches[0].Schema, sixthBatches);
             ParquetBatchSource files = Write($"joined-{pageIndex}", batches, 3, new ParquetWriteOptions { RowGroupRows = 4000, DataPageRows = 700, PageIndex = pageIndex });
             EngineOptions told = new(BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: 0) { KeyRows = 0 }, untold = told with { KeyTestRows = long.MaxValue };
             LogicalPlan Join(JoinKind kind, bool nullsEqual, int right, params string[] keys) => JoinOf(Scan(), kind, nullsEqual, right, keys);
@@ -135,6 +136,8 @@ public sealed class ParquetSourceTests : IDisposable
             [
                 // (The values of one are asked for one by one: of a quarter of the rows, of which the whole key is then asked.)
                 ("two keys", Join(JoinKind.Inner, false, 3, "L", "S"), 1),
+                // (The values of one are marked: that one is asked first, then the whole key of the rows it leaves.)
+                ("two keys, one of few of the values", Join(JoinKind.Inner, false, 4, "L", "I"), 2),
                 ("a string key", Join(JoinKind.Semi, false, 1, "T"), 1),
                 ("a string key, nulls equal", Join(JoinKind.Inner, true, 1, "T"), 1),
                 ("a key and nulls equal", Join(JoinKind.Semi, true, 1, "L"), 1),
@@ -151,7 +154,7 @@ public sealed class ParquetSourceTests : IDisposable
             {
                 foreach (int threads in (int[])[1, 4])
                 {
-                    IBatchSource[] others = [small, large, listed];
+                    IBatchSource[] others = [small, large, listed, marked];
                     List<object?[]> expected = Run(plan, [memory, .. others], threads, untold);
                     Counted counted = new(files), whole = new(files);
                     List<object?[]> actual = Run(plan, [counted, .. others], threads, told), without = Run(plan, [whole, .. others], threads, untold);
@@ -174,7 +177,7 @@ public sealed class ParquetSourceTests : IDisposable
         }
         finally
         {
-            foreach (RecordBatch batch in batches.Concat(fewBatches).Concat(manyBatches).Concat(quarterBatches)) batch.Dispose();
+            foreach (RecordBatch batch in batches.Concat(fewBatches).Concat(manyBatches).Concat(quarterBatches).Concat(sixthBatches)) batch.Dispose();
         }
     }
 

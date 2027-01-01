@@ -123,12 +123,28 @@ internal sealed unsafe class JoinTable : IDisposable
     }
 
     /// <summary>
-    /// Of keys of several columns the values column <paramref name="column"/> has, each once in any order: no row that has another one there has a key. Null where more than
-    /// <paramref name="most"/> rows have keys, the column is not of whole numbers (or dates, or times) of 64 bits at most, or a null may be a key.
+    /// Of keys of several columns the values column <paramref name="column"/> has, each once in any order: no row that has another one there has a key. Null where they are more
+    /// than <paramref name="most"/>, or of many rows lie far apart, the column is not of whole numbers (or dates, or times) of 64 bits at most, or a null may be a key.
     /// </summary>
-    public long[]? FewValues(int column, int most) =>
-        _keys.NullsEqual || _length > most || _columns[column].Storage is not (StorageType.Int8 or StorageType.UInt8 or StorageType.Int16 or StorageType.UInt16 or StorageType.Int32 or StorageType.UInt32 or StorageType.Int64)
-            ? null : ValuesOf(_columns[column], _length);
+    public long[]? FewValues(int column, int most)
+    {
+        if (_keys.NullsEqual || _columns[column].Storage is not (StorageType.Int8 or StorageType.UInt8 or StorageType.Int16 or StorageType.UInt16 or StorageType.Int32 or StorageType.UInt32 or StorageType.Int64)) return null;
+        return _length <= most ? ValuesOf(_columns[column], _length) : MarksOf(column) is { } marks && marks.Distinct <= most ? marks.Values() : null;
+    }
+
+    /// <summary>
+    /// The values column <paramref name="column"/> of the keys has, as marks: made when first asked for, going through all rows, and there as long as the table. Null where a null may
+    /// be a key, and as <see cref="KeyMarks.Of(in ColumnBlock)"/> says. Made by one thread, that which tells others of the table; then read by any.
+    /// </summary>
+    public KeyMarks? MarksOf(int column)
+    {
+        if (_keys.NullsEqual) return null;
+        ref (bool Asked, KeyMarks? Marks) known = ref (_marks ??= new (bool, KeyMarks?)[_columns.Length])[column];
+        if (!known.Asked) known = (true, KeyMarks.Of(_columns[column]));
+        return known.Marks;
+    }
+
+    private (bool Asked, KeyMarks? Marks)[]? _marks;
 
     private long[] ValuesOf(in ColumnBlock column, int about)
     {
@@ -632,6 +648,8 @@ internal sealed unsafe class JoinTable : IDisposable
     public void Dispose()
     {
         _places?.Dispose();
+        foreach (var (_, marks) in _marks ?? []) marks?.Dispose();
+        _marks = null;
         NativeMemoryPool.Free(_slots);
         NativeMemoryPool.Free(_filter);
         NativeMemoryPool.Free(_rows);

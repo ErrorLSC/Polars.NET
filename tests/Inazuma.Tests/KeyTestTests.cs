@@ -394,6 +394,12 @@ public sealed class KeyTestTests
             Assert.Equal(expected, Run(Join(Scan(0), Scan(1), JoinKind.Inner, ["S", "L"], nullsEqual: true), [nullable, some], Options()).Count);
             Assert.Empty(nullable.Asked);
 
+            // Of a table of more rows than are told one by one too, where one of its columns has few values: that one, whatever the other has.
+            MemoryBatchSource many = Table("many", Enumerable.Range(0, 4_500).Select(static i => Of(i, i * 3L, null, i % 500 == 0 ? null : (short)(i % 2 - 1))), made);
+            Filtering by = new(pairs);
+            Assert.Equal(Enumerable.Range(0, 4_500).Count(static i => i % 500 != 0 && i * 3 % 7 == i % 2 - 1), Run(Join(Scan(0), Scan(1), JoinKind.Inner, ["S", "L"]), [by, many], Options()).Count);
+            Assert.Contains("\"S\") IN", by.Asked.Single());
+
             // A second join on the way, whose keys are no numbers, is told of beside the list: its test is asked of the rows the list leaves.
             Filtering second = new(big);
             LogicalPlan two = Join(Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]);

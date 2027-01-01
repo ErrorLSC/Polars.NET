@@ -157,9 +157,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         // The comparisons of decimals (16 bytes a value, decoded and compared) behind the filter's other parts, for the rows those keep.
         // Not where chunks are fetched: a pass of reads more is a round trip more.
         if (program is not null && !_fetch && Split(options.Filter!, all, HasEntries) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
-        // The filter's strings behind a test of a column that costs less and leaves out nearly every row.
-        if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.Any(static c => ValueTypes.IsBytes(c.Type)) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
+        // The filter's strings and decimals behind a test of a column that costs less and leaves out nearly every row.
+        if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.Any(c => ValueTypes.IsBytes(c.Type) || c.Type is Decimal128Type && all.Any(a => a.Field.Name == c.Path[0] && !HasEntries(a))) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
             (program, tests) = (Everything(ahead), [ahead, new ProgramTest(program), .. tests.Where(t => t != ahead)]);
+        // The same of the other tests, where there is no filter.
+        else if (program is null && !_fetch && rowGroups.Length > 0 && ahead is not null && tests.Any(t => !t.Columns.All(ahead.Columns.Contains)))
+            (program, tests) = (Everything(ahead), [ahead, .. tests.Where(t => t != ahead)]);
         if (program is not null || tests.Length > 0 && rowGroups.Length > 0) _late = new LateFilter(program, tests, all, _columns);
         _candidates = options.FromEnd ? [.. rowGroups.AsEnumerable().Reverse()] : rowGroups;
         long total = file.Thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows));

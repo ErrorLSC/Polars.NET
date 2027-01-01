@@ -51,7 +51,7 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
   beside it.
 * **A subplan read more than once** (`Shared`) is computed once: by the aggregation or sort it ends in, or by a stage that
   keeps its rows (`KeepSink`). Its readers then see the same rows in the same order, which numbers given to them rely on.
-  What a query's text repeats is found once the plan is optimized (Samidare's `RepeatedSubplans`): subplans that are the same but for their columns' names.
+  What a query's text repeats is found once the plan is optimized (Samidare's `RepeatedSubplans`): subplans that are the same but for their columns' names. Groupings of the same rows by the same keys, and aggregates of all of the same rows, are made one that computes what each of them asks for.
 * **A table a query names several times** is read once, its rows kept for all, where the optimizer reckons that to cost less than
   reading it for each (`SharedReads` in Samidare): dimensions mostly, not facts of which each reader's joins leave few.
 * **Strings of small tables as numbers.** Where many rows are grouped by strings of a small table, and windows or joins behind the grouping go on by them, the plan has
@@ -338,7 +338,9 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
   a limit asks for; a run as long as the table is held whole (or read whole, up to a limit). Not where the rows are a join's, a grouping's, or read by others too.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
-  opened it is also told the keys that joins on the way of its rows look for, a few of them or their range; of keys of several columns the few values of one.
+  opened it is also told the keys that joins on the way of its rows look for, a few of them or their range; of keys of several columns the few values of one. Keys that are more than that are
+  handed in as tests of rows (`JoinKeyTest`): the one that leaves the fewest rows, by how many of the source's values its keys are, says that it comes first, and of a key of several columns
+  one column may be asked by itself (`KeyMarks`, a bit a value): the Parquet reader then reads the other columns, the whole key's and the decimals of a filter, of the rows it leaves.
 * **The first rows by a column of a source** (`ORDER BY t LIMIT 10`): the source is handed a test of its rows (`FirstRowsTest`), by the last of as many first ones as the threads have seen
   together. The Parquet reader asks it before a filter of strings: where no row of a row group is left, nothing else of it is read. It stops where nearly every row passes.
 * **Late columns** (`SELECT * … ORDER BY x LIMIT 10` of Parquet files, `Binding/LateColumns`): which rows are the first is found by the columns of the order and the filter alone, with the rows'

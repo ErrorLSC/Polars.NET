@@ -30,6 +30,35 @@ public sealed unsafe class JoinTableTests
         new(StringViewType.Default, static r => Texts[r.Next(Texts.Length)], static (b, v) => ((NativeBinaryViewBuilder)b).Append(System.Text.Encoding.UTF8.GetBytes((string)v))),
     ];
 
+    /// <summary>The marks of a column's values are the values, and keep the rows that have one of them: negative ones and nulls too, and none of what lies beyond either end.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void MarksKeepTheRowsWithAValue(int type)
+    {
+        Random random = new(type);
+        KeyType[] of = [Types[type]];
+        object?[] Row(double nulls) => [random.NextDouble() < nulls ? null : of[0].Draw(random)];
+        // (The wide ones of the 64-bit column are of the rows asked about alone.)
+        List<object?[]> build = [.. Enumerable.Range(0, 30).Select(_ => Row(0.1)).Where(static r => r[0] is not long v || Math.Abs(v) < 100)], probe = [.. Enumerable.Range(0, 300).Select(_ => Row(0.1))];
+        HashSet<object> values = [.. build.Select(static r => r[0]).OfType<object>()];
+        using RecordBatch some = Batch(of, build), all = Batch(of, probe);
+        using ArrowBlocks blocks = new(), asked = new();
+        using BlockScratch scratch = new();
+        blocks.Open([some.Column(0)]);
+        asked.Open([all.Column(0)]);
+        using KeyMarks marks = KeyMarks.Of(blocks.Block(0, 0, some.Length, scratch))!;
+        Assert.Equal(values.Select(Convert.ToInt64).Order(), marks.Values());
+        Assert.Equal(values.Count, marks.Distinct);
+        ulong[] keep = new ulong[Masks.Words(all.Length)];
+        Masks.Fill(keep, all.Length, true);
+        keep[0] &= ~1UL; // (one left out already stays so)
+        marks.Keep(asked.Block(0, 0, all.Length, scratch), keep);
+        for (int i = 0; i < probe.Count; i++) Assert.Equal(i > 0 && probe[i][0] is { } value && values.Contains(value), (keep[i >> 6] >> i & 1) != 0);
+    }
+
     private static RecordBatch Batch(KeyType[] types, List<object?[]> rows)
     {
         Schema schema = new([.. types.Select(static (t, i) => new Field($"k{i}", t.Type, true))], null);

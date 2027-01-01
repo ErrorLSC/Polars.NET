@@ -21,6 +21,8 @@ internal static class SourceAsk
     {
         ScalarExpr? asked = pipeline.Filter;
         List<IRowTest> tests = [];
+        // The test that leaves the fewest rows, where those are few by how many of the source's values its keys are.
+        (JoinKeyTest? Test, double Share) fewest = (null, MostFirst);
         // Down the way of its rows, as far as one left out here is not missed: which of the registers there are columns of the source.
         Dictionary<int, SourceColumn> known = pipeline.Columns.ToDictionary(static c => c.Register);
         // (Nor where the first rows are counted: which those are the rows left out would change.)
@@ -29,6 +31,7 @@ internal static class SourceAsk
         // one, the tests are handed in too: a source reads their columns after those of its filter, for the rows that keeps.
         // (The rows are asked for only where there is a test: a source may have to read for them.)
         if (tests.Count > 0 && pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < options.KeyTestRows) tests.Clear();
+        if (fewest.Test is { } first && !tests.Any(static t => t.ComesFirst)) first.ComesFirst = true;
         return (asked, tests);
 
         JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
@@ -65,17 +68,33 @@ internal static class SourceAsk
         {
             if (Built(built).Table is not { Rows: > 0 } table) return;
             bool told = keys.Length == 1 && table.KeyRange is var (least, greatest) && known.TryGetValue(keys[0], out SourceColumn? column) && Told(table, least, greatest, column);
-            if (keys.Length > 1) TellOne(table, keys);
-            if (!told && Test(built, keys) is { } test) tests.Add(test);
+            if (keys.Length > 1) TellOne(built, table, keys);
+            if (!told && Test(built, keys) is { } test)
+            {
+                tests.Add(test);
+                if (keys.Length == 1 && ValuesOf(known[keys[0]]) is var (from, to)) Weigh(test, table.Distinct / (double)(to - from + 1));
+            }
+        }
+
+        void Weigh(JoinKeyTest test, double share)
+        {
+            if (share <= fewest.Share) fewest = (test, share);
         }
 
         // Asks for the values that one column of a key has, where they are few: that which leaves the fewest rows. Whether a row has the whole key is for a test to tell, of the rows left.
-        void TellOne(JoinTable table, int[] keys)
+        // Of more values that are few of the source's all the same a test is handed in, to be asked first.
+        void TellOne(int built, JoinTable table, int[] keys)
         {
+            // (To look through the build side's rows costs about what it takes to read as many.)
+            bool isLarge = table.Rows > MostKeys;
+            if (isLarge && (pipeline.Source is not ISourceStatistics { EstimatedRows: { } all } || !OptionModule.IsSome(all) || all.Value < RowsForARow * table.Rows)) return;
             (ScalarExpr Filter, double Share)? best = null;
+            (int Part, double Share) first = (-1, MostFirst);
             for (int k = 0; k < keys.Length; k++)
             {
-                if (!known.TryGetValue(keys[k], out SourceColumn? column) || table.FewValues(k, MostKeys) is not { Length: > 0 } few) continue;
+                if (!known.TryGetValue(keys[k], out SourceColumn? column)) continue;
+                if (isLarge && ValuesOf(column) is var (low, high) && table.MarksOf(k) is { } marks && marks.Distinct / (double)(high - low + 1) is var marked && marked < first.Share && Test(built, keys) is not null) first = (k, marked);
+                if (table.FewValues(k, MostKeys) is not { Length: > 0 } few) continue;
                 // (As beside one key: a column more is not worth decoding of every row where the filter leaves few.)
                 if (asked is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name)) continue;
                 double values = ValuesOf(column) is var (from, to) ? (double)(to - from + 1) : double.PositiveInfinity, share = few.Length / values;
@@ -84,6 +103,13 @@ internal static class SourceAsk
                     best = (ScalarExpr.NewInList(ScalarExpr.NewColumn(column.Name), InListSource.NewLiterals(ListModule.OfArray(list!)), false, false), share);
             }
             if (best is var (filter, _)) Ask(filter);
+            // (Beside a filter its columns are read first, and the tests of whole keys for the rows that leaves.)
+            else if (first.Part >= 0 && asked is null && known[keys[first.Part]] is var one)
+            {
+                JoinKeyTest test = new(gathered[built]!, [one.Name], [one.Type], part: first.Part);
+                tests.Add(test);
+                Weigh(test, first.Share);
+            }
         }
 
         // (Each key told is worth many rows read: of a source of few rows, all of them are read sooner.)
@@ -156,6 +182,12 @@ internal static class SourceAsk
 
     /// <summary>The most keys a source is given one by one, rather than their range.</summary>
     private const int MostKeys = 4096;
+
+    /// <summary>The rows a source has for each row of a build side whose columns are looked through for what to tell it.</summary>
+    private const long RowsForARow = 4;
+
+    /// <summary>The share of a source's values that a column of a join's keys has at most for it to be asked before all else, and of a key of several columns by itself: the rows are as many as if each value came as often.</summary>
+    private const double MostFirst = 0.25;
 
     private static readonly int s_epoch = new DateOnly(1970, 1, 1).DayNumber;
 }
