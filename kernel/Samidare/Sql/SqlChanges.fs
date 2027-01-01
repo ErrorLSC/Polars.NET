@@ -16,13 +16,17 @@ type internal SqlCounted =
 /// What ALTER TABLE changes of a table of an added catalog: none of its rows is written again. Columns by their names there.
 [<RequireQualifiedAccess; NoEquality; NoComparison>]
 type internal SqlOutsideAlteration =
-    | AddColumn of name: string * LogicalType
+    | AddColumn of name: string * LogicalType * comment: string option * SqlColumnPlace option
     | DropColumn of name: string
     | RenameColumn of name: string * after: string
     | ColumnType of name: string * LogicalType
     | DropNotNull of name: string
     /// The default as the table keeps it; None: it has none any more.
     | Default of name: string * text: string option
+    | Comment of name: string * text: string
+    | Move of name: string * SqlColumnPlace
+    | AddConstraint of name: string * check: string
+    | DropConstraint of name: string * ifExists: bool
     | SetProperties of (SqlIdentifier * string) list
     | UnsetProperties of SqlIdentifier list * ifExists: bool
 
@@ -180,6 +184,19 @@ module internal SqlChanges =
             let hint = match SqlNames.suggest name.Text names with Some near -> $"Did you mean {near}?" | None -> $"""Its columns: {String.Join(", ", names)}."""
             fail text name.Span $"The table {table} has no column {name.Text}" hint
 
+    /// The columns with one at a place among them; the place by the names the table has.
+    let private placed text table (columns: SqlTableColumn list) (c: SqlTableColumn) (place: SqlColumnPlace option) : SqlTableColumn list * SqlColumnPlace option =
+        let others = columns |> List.filter (fun other -> other.Name <> c.Name)
+        match place with
+        | None -> others @ [ c ], None
+        | Some SqlColumnPlace.First -> c :: others, place
+        | Some(SqlColumnPlace.After name) ->
+            let before = columnOf text table columns name
+            if before.Name = c.Name then columns, place
+            else
+                let at = others |> List.findIndex (fun other -> other.Name = before.Name)
+                List.insertAt (at + 1) c others, Some(SqlColumnPlace.After { name with Text = before.Name })
+
     // ----------------------------------------------------------------------------------------------------------
     // Values of columns
     // ----------------------------------------------------------------------------------------------------------
@@ -196,7 +213,7 @@ module internal SqlChanges =
 
     let private defined (reading: SqlReading) text (c: SqlColumnDefinition) : SqlTableColumn =
         let t = SqlDefinedFunctions.typeNamed text c.Type
-        { Name = c.Name.Text; Type = t; NotNull = c.NotNull; Default = c.Default |> Option.map (defaultValue reading text c.Name t); DefaultText = c.Default |> Option.map (writtenIn text); Generated = false }
+        { Name = c.Name.Text; Type = t; NotNull = c.NotNull; Default = c.Default |> Option.map (defaultValue reading text c.Name t); DefaultText = c.Default |> Option.map (writtenIn text); Comment = c.Comment; Generated = false }
 
     /// What a column has where no value is given.
     let private defaultOf (reading: SqlReading) (span: SqlSpan) (c: SqlTableColumn) : SqlExpr =
@@ -399,13 +416,20 @@ module internal SqlChanges =
             Some { Name = table; Columns = List.map fst columns; Rows = Some rows; Appends = false; Counted = SqlCounted.Nothing; Span = span; Outside = None }
         let replaced (changed: SqlTableColumn) (by: SqlTableColumn * SqlExpr) = with' (columns |> List.map (fun c -> if c.Name = changed.Name then by else old c))
         match alteration with
-        | SqlAlteration.AddColumn(written, ifNotExists) ->
+        | SqlAlteration.AddColumn(written, ifNotExists, place) ->
             match tryColumn columns written.Name with
             | Some _ when ifNotExists -> None
             | Some _ -> fail text written.Name.Span $"The table {table} has a column {written.Name.Text}" "ADD COLUMN IF NOT EXISTS leaves it."
             | None ->
                 let c = defined reading text written
-                with' ((columns |> List.map old) @ [ c, defaultOf reading written.Name.Span c ])
+                let all, _ = placed text table columns c place
+                with' (all |> List.map (fun other -> if other.Name = c.Name then c, defaultOf reading written.Name.Span c else old other))
+        | SqlAlteration.Comment(written, comment) ->
+            let c = find written
+            replaced c ({ c with Comment = Some comment }, column span [ c.Name ])
+        | SqlAlteration.Move(written, place) -> with' (fst (placed text table columns (find written) (Some place)) |> List.map old)
+        | SqlAlteration.AddConstraint _
+        | SqlAlteration.DropConstraint _ -> failwith "[Samidare Bug] A table held here has no constraints."
         | SqlAlteration.DropColumn(written, ifExists) ->
             match tryColumn columns written with
             | None when ifExists -> None
@@ -473,19 +497,20 @@ module internal SqlChanges =
                 { Name = table; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = span
                   Outside = Some { Target = target; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = []; Condition = ""; Alteration = Some what } }
         match alteration with
-        | SqlAlteration.AddColumn(written, ifNotExists) ->
+        | SqlAlteration.AddColumn(written, ifNotExists, place) ->
             match tryColumn columns written.Name with
             | Some _ when ifNotExists -> None
             | Some _ -> fail text written.Name.Span $"The table {table} has a column {written.Name.Text}" "ADD COLUMN IF NOT EXISTS leaves it."
             | None ->
                 let c = written.Name.Text
+                let place = match place with Some(SqlColumnPlace.After before) -> Some(SqlColumnPlace.After { before with Text = (find before).Name }) | _ -> place
                 if written.NotNull then
                     fail text written.Name.Span $"A column that is added to {table} has no values in the rows there are, and cannot be NOT NULL" "Leave NOT NULL out. A table made anew may have it: CREATE OR REPLACE TABLE."
                 match written.Default with
                 | Some value ->
                     fail text value.Span $"The rows there are in {table} would not get the DEFAULT: a column that is added is NULL in them"
                         $"Say so in steps: ALTER TABLE {table} ADD COLUMN {c} {writtenType text written.Type}; ALTER TABLE {table} ALTER COLUMN {c} SET DEFAULT {writtenIn text value}; and for the rows there are UPDATE {table} SET {c} = DEFAULT."
-                | None -> change written.Name.Span (SqlOutsideAlteration.AddColumn(c, SqlDefinedFunctions.typeNamed text written.Type))
+                | None -> change written.Name.Span (SqlOutsideAlteration.AddColumn(c, SqlDefinedFunctions.typeNamed text written.Type, written.Comment, place))
         | SqlAlteration.DropColumn(written, ifExists) ->
             match tryColumn columns written with
             | None when ifExists -> None
@@ -514,12 +539,21 @@ module internal SqlChanges =
             let c = find written
             value |> Option.iter (fun value -> defaultValue reading text written c.Type value |> ignore)
             change written.Span (SqlOutsideAlteration.Default(c.Name, value |> Option.map (sparkText text)))
+        | SqlAlteration.Comment(written, comment) ->
+            let c = find written
+            if c.Comment = Some comment then None else change written.Span (SqlOutsideAlteration.Comment(c.Name, comment))
+        | SqlAlteration.Move(written, place) ->
+            let c = find written
+            let all, place = placed text table columns c (Some place)
+            if (all |> List.map _.Name) = (columns |> List.map _.Name) then None else change written.Span (SqlOutsideAlteration.Move(c.Name, place.Value))
+        | SqlAlteration.AddConstraint(name, check, span) -> change span (SqlOutsideAlteration.AddConstraint(name.Text, check))
+        | SqlAlteration.DropConstraint(name, ifExists) -> change name.Span (SqlOutsideAlteration.DropConstraint(name.Text, ifExists))
         | SqlAlteration.SetProperties properties -> change (SqlNameText.span name) (SqlOutsideAlteration.SetProperties properties)
         | SqlAlteration.UnsetProperties(names, ifExists) -> change (SqlNameText.span name) (SqlOutsideAlteration.UnsetProperties(names, ifExists))
 
     let private createAs (reading: SqlReading) text reads (q: SqlNamedQuery) (withData: bool) : SqlChange =
         let rows = reading.Plan(text, renamed q, reads)
-        let columns = rows.Schema.Fields |> List.map (fun f -> { Name = f.Name; Type = f.DataType; NotNull = false; Default = None; DefaultText = None; Generated = false })
+        let columns = rows.Schema.Fields |> List.map (fun f -> { Name = f.Name; Type = f.DataType; NotNull = false; Default = None; DefaultText = None; Comment = None; Generated = false })
         for c in columns do
             if SqlTypes.isNull c.Type then fail text q.Name.Span $"The column {c.Name} is NULL alone, which has no type" $"Give it one: CAST(NULL AS INTEGER) AS {c.Name}."
         { Name = q.Name.Text; Columns = columns; Rows = (if withData then Some rows else None); Appends = false; Counted = SqlCounted.Written; Span = q.Name.Span; Outside = None }

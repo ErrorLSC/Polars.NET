@@ -38,7 +38,7 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Equal(0, Differing("lake.t", "(" + Rows + ")"));
         Assert.Equal(2, _catalog.Execute("INSERT INTO lake.t " + Rows));
         Assert.Equal([4L], _catalog.Query("SELECT count(*) FROM lake.t").ToList<long>());
-        Assert.Equal("BIGINT", _catalog.Query("DESCRIBE lake.t").ToList<(string, string, string, string?)>()[^1].Item2);
+        Assert.Equal("BIGINT", _catalog.Query("DESCRIBE lake.t").ToList<(string, string, string, string?, string?)>()[^1].Item2);
         Assert.Contains("numRecords\\\":2", Log("t", 0));
         Assert.Contains("timestampNtz", Log("t", 0));
 
@@ -242,7 +242,7 @@ public sealed class LakehouseWriteTests : IDisposable
         _catalog.Execute("ALTER TABLE lake.t ADD COLUMN note VARCHAR");
         // (A column of the name of one that was dropped is another.)
         Assert.Equal([7L], _catalog.Query("SELECT count(*) FROM lake.t WHERE note IS NULL").ToList<long>());
-        Assert.Equal(["id INTEGER", "a number BIGINT", "part VARCHAR", "note VARCHAR"], _catalog.Query("DESCRIBE lake.t").ToList<(string, string, string, string?)>().Select(static c => c.Item1 + " " + c.Item2));
+        Assert.Equal(["id INTEGER", "a number BIGINT", "part VARCHAR", "note VARCHAR"], _catalog.Query("DESCRIBE lake.t").ToList<(string, string, string, string?, string?)>().Select(static c => c.Item1 + " " + c.Item2));
         Assert.Equal(6, Query.ScanDelta(Path.Combine(_directory, "t"), new() { Version = 2 }).ToList<(int, int?, string?)>().Count);
         Assert.Contains("RENAME COLUMN", Log("t", 7));
 
@@ -277,7 +277,55 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_directory, "t", "_delta_log", $"{6:D20}.json")));
     }
 
+    /// <summary>A constraint is kept as Spark reads it, names and texts written its way, once all rows hold to it; whoever writes the table then is asked for it.</summary>
+    [Fact]
+    public void Constraints_AreAddedAndDropped()
+    {
+        _catalog.Execute("CREATE TABLE lake.t TBLPROPERTIES ('delta.columnMapping.mode' = 'name') AS SELECT * FROM (VALUES (1, 'a'), (2, 'it''s'), (NULL, 'c')) v(\"a n\", s)");
+        const string Smaller = "ALTER TABLE lake.t ADD CONSTRAINT Small CHECK (\"a n\" < 2)";
+        var broken = Refused(Smaller);
+        // (A row for which it is null breaks it, too.)
+        Assert.Equal(("2 rows of lake.t would break the constraint Small", "\"a n\" < 2"), (broken.Reason, Smaller.Substring(broken.Span.Start, broken.Span.Length)));
+        _catalog.Execute("ALTER TABLE lake.t ADD CONSTRAINT Small CHECK (\"a n\" IS NULL OR (\"a n\"<5 AND s <> 'x''y\\z'))");
+        Assert.Contains("\"delta.constraints.small\":\"`a n` IS NULL OR (`a n`<5 AND s <> 'x\\\\'y\\\\\\\\z')\"", Log("t", 1).Replace("\\u0027", "'").Replace("\\u003C", "<").Replace("\\u003E", ">").Replace("\\u0060", "`"));
+        Assert.Throws<DeltaConstraintViolationException>(() => _catalog.Execute("INSERT INTO lake.t VALUES (5, 'd')"));
+        Assert.Throws<DeltaConstraintViolationException>(() => _catalog.Execute("UPDATE lake.t SET s = 'x''y\\z' WHERE \"a n\" = 1"));
+        Assert.Contains("has a constraint small", Refused("ALTER TABLE lake.t ADD CONSTRAINT small CHECK (true)").Reason);
+        Assert.Contains("has no parameters", Assert.Throws<SqlException>(() => _catalog.Execute("ALTER TABLE lake.t ADD CONSTRAINT k CHECK (\"a n\" < @most)", ("most", 9))).Reason);
+        Assert.Contains("has no constraint none", Refused("ALTER TABLE lake.t DROP CONSTRAINT none").Reason);
+        _catalog.Execute("ALTER TABLE lake.t DROP CONSTRAINT IF EXISTS none");
+        _catalog.Execute("ALTER TABLE lake.t DROP CONSTRAINT SMALL");
+        Assert.Equal(1, _catalog.Execute("INSERT INTO lake.t VALUES (5, 'd')"));
+    }
+
+    /// <summary>Comments and places of columns, of tables held in memory too.</summary>
     [Theory]
+    [InlineData("lake.t")]
+    [InlineData("t")]
+    public void Columns_AreMovedAndCommented(string table)
+    {
+        _catalog.Execute("CREATE TABLE " + table + " (a INTEGER NOT NULL COMMENT 'the first', b INTEGER DEFAULT 5)");
+        _catalog.Execute("INSERT INTO " + table + " VALUES (1, 2)");
+        _catalog.Execute("ALTER TABLE " + table + " ADD COLUMN c INTEGER COMMENT 'it''s new' AFTER A");
+        _catalog.Execute("ALTER TABLE " + table + " ADD COLUMN d INTEGER FIRST");
+        _catalog.Execute("ALTER TABLE " + table + " ALTER COLUMN b COMMENT 'five'");
+        _catalog.Execute("ALTER TABLE " + table + " ALTER COLUMN a AFTER b");
+        _catalog.Execute("ALTER TABLE " + table + " ALTER COLUMN c FIRST");
+        Assert.Equal([("c", "YES", null, "it's new"), ("d", "YES", null, null), ("b", "YES", "5", "five"), ("a", "NO", null, "the first")],
+            _catalog.Query("DESCRIBE " + table).ToList<(string, string, string, string?, string?)>().Select(static c => (c.Item1, c.Item3, c.Item4, c.Item5)));
+        Assert.Equal(1, _catalog.Execute("INSERT INTO " + table + " VALUES (3, 4, 5, 6)"));
+        Assert.Equal([(null, null, 2, 1), (3, 4, 5, 6)], _catalog.Query("SELECT * FROM " + table + " ORDER BY a").ToList<(int?, int?, int, int)>());
+        // (Where nothing is another way nothing is written.)
+        _catalog.Execute("ALTER TABLE " + table + " ALTER COLUMN b COMMENT 'five'");
+        _catalog.Execute("ALTER TABLE " + table + " ALTER COLUMN d AFTER c");
+        if (table != "t") Assert.False(File.Exists(Path.Combine(_directory, "t", "_delta_log", $"{8:D20}.json")));
+    }
+
+    [Theory]
+    [InlineData("ADD CHECK (a > 0)", "needs a name")]
+    [InlineData("ADD CONSTRAINT k CHECK (c > 0)", "cannot be added")]
+    [InlineData("ADD CONSTRAINT k CHECK (a > (SELECT 1))", "cannot be added")]
+    [InlineData("ALTER COLUMN a AFTER c", "has no column c")]
     [InlineData("ADD COLUMN c INTEGER NOT NULL", "cannot be NOT NULL")]
     [InlineData("ADD COLUMN c INTEGER DEFAULT 5", "would not get the DEFAULT")]
     [InlineData("ADD COLUMN \"b c\" INTEGER", "has a character")]
@@ -291,6 +339,7 @@ public sealed class LakehouseWriteTests : IDisposable
     [InlineData("ALTER COLUMN a SET DEFAULT random()", "is a constant")]
     [InlineData("ALTER COLUMN a SET DEFAULT 'x'", "is no value of")]
     [InlineData("SET TBLPROPERTIES ('k' = '1', 'k' = '2')", "given twice")]
+    [InlineData("SET TBLPROPERTIES ('delta.constraints.k' = 'a > 0')", "is a constraint")]
     public void WhatIsNotAltered_IsToldAtItsPlace(string change, string reason)
     {
         _catalog.Execute("CREATE TABLE lake.t (a INTEGER, b INTEGER)");

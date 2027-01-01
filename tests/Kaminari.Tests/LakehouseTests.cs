@@ -102,10 +102,10 @@ public sealed class LakehouseTests : IDisposable
         other.Add("stock", inner);
         _catalog.Add("other", other);
         Query columns = _catalog.Query("DESCRIBE other.stock.t");
-        Assert.Equal([("id", "INTEGER", "NO", null), ("qty", "INTEGER", "YES", "1")], columns.ToList<(string, string, string, string?)>());
+        Assert.Equal([("id", "INTEGER", "NO", null, null), ("qty", "INTEGER", "YES", "1", null)], columns.ToList<(string, string, string, string?, string?)>());
         inner.Execute("ALTER TABLE t ALTER COLUMN qty SET DEFAULT 2");
-        Assert.Equal(["NO", "YES"], columns.ToList<(string, string, string, string?)>().Select(static c => c.Item3));
-        Assert.Equal("2", columns.ToList<(string, string, string, string?)>()[1].Item4);
+        Assert.Equal(["NO", "YES"], columns.ToList<(string, string, string, string?, string?)>().Select(static c => c.Item3));
+        Assert.Equal("2", columns.ToList<(string, string, string, string?, string?)>()[1].Item4);
     }
 
     [Theory]
@@ -169,7 +169,7 @@ public sealed class LakehouseTests : IDisposable
         Assert.Equal(1, _catalog.Execute("INSERT INTO kept SELECT * FROM lake.gold.shops"));
         Assert.Equal(2, _catalog.Execute($"COPY lake.sales TO {Path.Combine(_directory, "sales.csv")}"));
         Assert.Equal([("shops", "TABLE")], _catalog.Query("SHOW TABLES FROM lake.gold").ToList<(string, string)>());
-        Assert.Equal([("id", "BIGINT", "YES", null)], _catalog.Query("DESCRIBE lake.sales").ToList<(string, string, string, string?)>());
+        Assert.Equal([("id", "BIGINT", "YES", null, null)], _catalog.Query("DESCRIBE lake.sales").ToList<(string, string, string, string?, string?)>());
         Assert.Equal(["gold.shops", "more", "sales"], await Lakehouse.Delta(_directory).TableNamesAsync());
 
         Query sales = _catalog.Query("SELECT id\nFROM lake.sales");

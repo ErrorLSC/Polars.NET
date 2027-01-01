@@ -39,7 +39,7 @@ internal static partial class DeltaKernelAlter
             string key = AlterTable.ConstraintKey(name);
             if (snapshot.Metadata.Configuration.Keys.Any(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase)))
                 throw new DeltaException($"Constraint '{name.ToLowerInvariant()}' already exists. Please delete the old constraint first.");
-            BoundSparkExpression bound = DeltaConstraintCheck.BindNew(snapshot.Schema, name, text);
+            BoundSparkExpression bound = TableExpressions.BindNewCheck(snapshot.Schema, name, text);
             // The engine checks the rows (on a thread of its own when asynchronous).
             long violations = await EngineWork.RunAsync(_ => Violations(table, bound.Expr), a2, ct2).ConfigureAwait(false);
             if (violations > 0)

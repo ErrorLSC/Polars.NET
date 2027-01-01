@@ -2,6 +2,7 @@ using Kaminari.Inazuma.Lakehouse;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Lakehouse.Delta;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
@@ -55,7 +56,19 @@ public sealed class Lakehouse : ITableCatalog
 
     private static string Written(string[] name) => string.Join('.', name.Select(static part => part.AsSpan().ContainsAny('.', '"') ? $"\"{part.Replace("\"", "\"\"")}\"" : part));
 
-    FSharpOption<FSharpList<SqlTableColumn>>? ITableCatalog.ColumnsOf(FSharpList<SqlIdentifier> name) => null;
+    // (Of a table that was looked up, as whoever asks has read it.)
+    FSharpOption<FSharpList<SqlTableColumn>>? ITableCatalog.ColumnsOf(FSharpList<SqlIdentifier> name)
+    {
+        if (DirectoryOf(name, isNew: false) is not { } directory || TableAsk.Latest(_directory.Table(directory)) is not DeltaBatchSource table) return null;
+        try
+        {
+            return FSharpOption<FSharpList<SqlTableColumn>>.Some(ListModule.OfArray(new DeltaTarget(directory, table.Snapshot).Columns()));
+        }
+        catch (DeltaException)
+        {
+            return null; // a default that is not understood: the table is read all the same
+        }
+    }
 
     bool ITableCatalog.Knows(string table) => _directory.Knows(table);
 

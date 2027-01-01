@@ -51,17 +51,6 @@ internal static class DeltaConstraintCheck
         return PolarsWrapper.LazyFilter(rows, passes!);
     }
 
-    /// <summary>
-    /// A new CHECK constraint bound over the table's columns, as a write will bind it: refused when it is not a
-    /// Boolean expression this kernel can enforce.
-    /// </summary>
-    /// <exception cref="DeltaException">The expression cannot be a CHECK constraint of the table.</exception>
-    public static BoundSparkExpression BindNew(DeltaStructType schema, string name, string expression)
-    {
-        return TableExpressions.Bind(expression, TableExpressions.Columns(schema), SparkExpressionUse.Check, DateTimeOffset.UtcNow,
-            e => new DeltaException($"The CHECK constraint '{name}' ({expression}) cannot be added: {e.Reason}", e));
-    }
-
     /// <summary>A bound expression's value over the row, cast to the column's type (a value that does not fit is null).</summary>
     internal static ExprHandle ColumnValue(ScalarExpr expr, DeltaType type)
     {

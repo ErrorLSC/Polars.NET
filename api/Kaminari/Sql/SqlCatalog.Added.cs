@@ -136,7 +136,7 @@ public sealed partial class SqlCatalog : ITableCatalog
         {
             try
             {
-                await DeltaAlteration.RunAsync(target, change.Name, alteration, async, cancellationToken).ConfigureAwait(false);
+                await DeltaAlteration.RunAsync(target, change.Name, alteration, static rows => new Query(rows).Execution, async, cancellationToken).ConfigureAwait(false);
                 return 0;
             }
             catch (SqlTableUnreadable e)

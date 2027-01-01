@@ -26,7 +26,7 @@ internal sealed record DeltaTarget(string Directory, Snapshot? Snapshot)
             LogicalType type = TableExpressions.LogicalTypeOf(field.Type);
             bool isGiven = defaults.TryGetValue(field.Name, out var given);
             return new SqlTableColumn(field.Name, type, !field.Nullable, isGiven ? FSharpOption<SqlFunction>.Some(SqlFrontend.Constant(given.Value, type)) : null,
-                isGiven ? FSharpOption<string>.Some(given.Text) : null, generated.Contains(field.Name));
+                isGiven ? FSharpOption<string>.Some(given.Text) : null, field.Metadata.TryGetValue(AlterTable.CommentKey, out string? comment) ? FSharpOption<string>.Some(comment) : null, generated.Contains(field.Name));
         })];
     }
 

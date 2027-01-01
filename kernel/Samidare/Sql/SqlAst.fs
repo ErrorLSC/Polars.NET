@@ -471,12 +471,19 @@ type internal SqlFunctionDefinition =
       Returns: SqlTypeName option
       Body: SqlExpr }
 
-/// A column as CREATE TABLE and ALTER TABLE ... ADD write it: `name type [NOT NULL] [DEFAULT expression]`.
+/// A column as CREATE TABLE and ALTER TABLE ... ADD write it: `name type [NOT NULL] [DEFAULT expression] [COMMENT 'text']`.
 type internal SqlColumnDefinition =
     { Name: SqlIdentifier
       Type: SqlTypeName
       NotNull: bool
-      Default: SqlExpr option }
+      Default: SqlExpr option
+      Comment: string option }
+
+/// Where a column goes: `FIRST`, `AFTER b`.
+[<RequireQualifiedAccess>]
+type internal SqlColumnPlace =
+    | First
+    | After of SqlIdentifier
 
 /// What CREATE does where there is one of the name: it fails, puts the new one in its place (`OR REPLACE`), or leaves it (`IF NOT EXISTS`).
 [<RequireQualifiedAccess>]
@@ -560,7 +567,8 @@ type internal SqlMerge =
 /// What ALTER TABLE changes.
 [<RequireQualifiedAccess>]
 type internal SqlAlteration =
-    | AddColumn of SqlColumnDefinition * ifNotExists: bool
+    /// None: behind the others.
+    | AddColumn of SqlColumnDefinition * ifNotExists: bool * SqlColumnPlace option
     | DropColumn of SqlIdentifier * ifExists: bool
     | RenameColumn of SqlIdentifier * SqlIdentifier
     | RenameTable of SqlIdentifier
@@ -569,6 +577,14 @@ type internal SqlAlteration =
     | NotNull of SqlIdentifier * isSet: bool
     /// None: DROP DEFAULT.
     | Default of SqlIdentifier * SqlExpr option
+    /// `ALTER COLUMN a COMMENT 'text'`.
+    | Comment of SqlIdentifier * string
+    /// `ALTER COLUMN a FIRST | AFTER b`.
+    | Move of SqlIdentifier * SqlColumnPlace
+    /// `ADD CONSTRAINT name CHECK (expression)`: the expression as Spark's SQL has it.
+    | AddConstraint of SqlIdentifier * check: string * SqlSpan
+    /// `DROP CONSTRAINT [IF EXISTS] name`.
+    | DropConstraint of SqlIdentifier * ifExists: bool
     /// `SET TBLPROPERTIES ('key' = 'value', ...)`.
     | SetProperties of (SqlIdentifier * string) list
     /// `UNSET TBLPROPERTIES [IF EXISTS] ('key', ...)`.

@@ -123,6 +123,17 @@ internal static class TableExpressions
         }
     }
 
+    /// <summary>
+    /// A new CHECK constraint bound over the table's columns, as a write will bind it: refused when it is not a
+    /// Boolean expression this kernel can enforce.
+    /// </summary>
+    /// <exception cref="DeltaException">The expression cannot be a CHECK constraint of the table.</exception>
+    public static BoundSparkExpression BindNewCheck(StructType schema, string name, string expression)
+    {
+        return Bind(expression, Columns(schema), SparkExpressionUse.Check, DateTimeOffset.UtcNow,
+            e => new DeltaException($"The CHECK constraint '{name}' ({expression}) cannot be added: {e.Reason}", e));
+    }
+
     /// <summary>The table's columns as the binder takes them: by name, as IR types.</summary>
     public static (string, LogicalType)[] Columns(StructType schema) => [.. schema.Fields.Select(f => (f.Name, LogicalTypeOf(f.Type)))];
 

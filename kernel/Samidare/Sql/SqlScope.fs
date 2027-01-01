@@ -51,6 +51,7 @@ type internal SqlTableColumn =
       Default: SqlFunction option
       /// The same as it was written.
       DefaultText: string option
+      Comment: string option
       /// Whether the table works its value out of the row's others (a generated column of a Delta table).
       Generated: bool }
 

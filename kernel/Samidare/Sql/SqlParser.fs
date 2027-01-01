@@ -95,6 +95,7 @@ module internal SqlParser =
 
         member _.Peek = tokens.[pos]
         member _.PeekAt(k: int) = tokens.[min (pos + k) (tokens.Length - 1)]
+        member _.TokenAt(at: int) = tokens.[at]
         member _.Position = pos
         member _.Rewind(p: int) =
             pos <- p
@@ -2070,16 +2071,16 @@ module internal SqlParser =
         member this.RefuseConstraint() =
             let refuse what hint = this.Fail($"{what} are not kept", this.Peek.Span, hint)
             if this.IsWord "PRIMARY" || this.IsWord "UNIQUE" then refuse "Keys" "Leave it out. MERGE INTO updates the rows that are there and inserts the others, by any condition."
-            elif this.IsWord "CHECK" || this.IsWord "CONSTRAINT" then refuse "Constraints other than NOT NULL" "Leave it out, or look for the rows that break it: SELECT count(*) FROM t WHERE NOT (condition)."
+            elif this.IsWord "CHECK" || this.IsWord "CONSTRAINT" then refuse "Constraints other than NOT NULL" "Leave it out, or look for the rows that break it: SELECT count(*) FROM t WHERE NOT (condition). A table in a lakehouse keeps them: ALTER TABLE lake.t ADD CONSTRAINT small CHECK (n < 5)."
             elif this.IsWord "REFERENCES" || this.IsWord "FOREIGN" then refuse "Foreign keys" "Leave it out. SELECT * FROM t ANTI JOIN u USING (id) gives the rows that have none there."
             elif this.IsWord "GENERATED" then refuse "Generated columns" "A view works a column out each time it is read: CREATE VIEW v AS SELECT *, a + b AS c FROM t."
 
-        /// `name type [NOT NULL] [DEFAULT expression]`.
+        /// `name type [NOT NULL] [DEFAULT expression] [COMMENT 'text']`.
         member this.ColumnDefinition() : SqlColumnDefinition =
             let name = this.Identifier "of a column"
             if this.Peek.Kind <> SqlTokenKind.Word then this.Expected("a type", $"after the column {name.Text}")
             let columnType = this.TypeName()
-            let mutable notNull, value = false, None
+            let mutable notNull, value, comment = false, None, None
             let mutable go = true
             while go do
                 this.RefuseConstraint()
@@ -2089,8 +2090,37 @@ module internal SqlParser =
                 elif this.AcceptWord "NULL" then ()
                 // (Tighter than NOT: the next word may be NOT NULL's.)
                 elif this.AcceptWord "DEFAULT" then value <- Some(this.Binary 5)
+                elif this.IsWord "COMMENT" then comment <- Some(this.Comment())
                 else go <- false
-            { Name = name; Type = columnType; NotNull = notNull; Default = value }
+            { Name = name; Type = columnType; NotNull = notNull; Default = value; Comment = comment }
+
+        /// `COMMENT 'text'`.
+        member this.Comment() : string =
+            this.ExpectWord("COMMENT", "")
+            if this.Peek.Kind <> SqlTokenKind.String then this.Expected("a text", "after COMMENT")
+            this.Advance().Text
+
+        /// `FIRST`, `AFTER column`, where it is written.
+        member this.ColumnPlace() : SqlColumnPlace option =
+            if this.AcceptWord "FIRST" then Some SqlColumnPlace.First
+            elif this.AcceptWord "AFTER" then Some(SqlColumnPlace.After(this.Identifier "of a column"))
+            else None
+
+        /// An expression in parentheses that a table keeps for all engines: as Spark writes it, whose names stand in backticks and whose texts have escapes.
+        member this.KeptExpression() : string * SqlSpan =
+            let start = this.Position + 1
+            let expression = this.Parenthesized(fun () -> this.Expression())
+            let kept = Text.StringBuilder()
+            for i in start .. this.Position - 2 do
+                let token = this.TokenAt i
+                if i > start && this.TokenAt(i - 1).Span.End < token.Span.Start then kept.Append ' ' |> ignore
+                match token.Kind with
+                | SqlTokenKind.QuotedIdentifier -> kept.Append('`').Append(token.Text.Replace("`", "``")).Append('`')
+                | SqlTokenKind.String -> kept.Append('\'').Append(token.Text.Replace("\\", "\\\\").Replace("'", "\\'")).Append('\'')
+                | SqlTokenKind.Parameter -> this.Fail("What a table keeps has no parameters", token.Span, "Write the value into the text.")
+                | _ -> kept.Append(text, token.Span.Start, token.Span.Length)
+                |> ignore
+            kept.ToString(), expression.Span
 
         /// The query behind CREATE TABLE name AS and CREATE VIEW name AS.
         member this.NamedQuery(name: SqlName, existing: SqlExisting, columns: SqlIdentifier list, options: SqlTableOptions) : SqlNamedQuery =
@@ -2309,11 +2339,24 @@ module internal SqlParser =
                 this.AcceptWord "COLUMN" |> ignore
                 this.Identifier "of a column"
             let change =
-                if this.AcceptWord "ADD" then
+                if table.Length > 1 && this.IsWord "ADD" && (this.IsWord("CONSTRAINT", 1) || this.IsWord("CHECK", 1)) then
+                    this.Advance() |> ignore
+                    if not (this.AcceptWord "CONSTRAINT") then this.Fail("A constraint of a table needs a name", this.Peek.Span, "By it a broken rule is told, and the constraint dropped: ADD CONSTRAINT small CHECK (n < 5).")
+                    let name = this.Identifier "of the constraint"
+                    this.ExpectWord("CHECK", "after ADD CONSTRAINT and the name")
+                    let check, span = this.KeptExpression()
+                    SqlAlteration.AddConstraint(name, check, span)
+                elif table.Length > 1 && this.IsWord "DROP" && this.IsWord("CONSTRAINT", 1) then
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
+                    let ifExists = this.AcceptIfExists false
+                    SqlAlteration.DropConstraint(this.Identifier "of the constraint", ifExists)
+                elif this.AcceptWord "ADD" then
                     this.RefuseConstraint()
                     this.AcceptWord "COLUMN" |> ignore
                     let ifNotExists = this.AcceptIfExists true
-                    SqlAlteration.AddColumn(this.ColumnDefinition(), ifNotExists)
+                    let column = this.ColumnDefinition()
+                    SqlAlteration.AddColumn(column, ifNotExists, this.ColumnPlace())
                 elif this.AcceptWord "DROP" then
                     this.AcceptWord "COLUMN" |> ignore
                     let ifExists = this.AcceptIfExists false
@@ -2334,9 +2377,11 @@ module internal SqlParser =
                         this.ExpectWord("TYPE", "after SET DATA")
                         let columnType = this.TypeName()
                         SqlAlteration.ColumnType(name, columnType, (if this.AcceptWord "USING" then Some(this.Expression()) else None))
+                    elif this.IsWord "COMMENT" then SqlAlteration.Comment(name, this.Comment())
+                    elif this.IsWord "FIRST" || this.IsWord "AFTER" then SqlAlteration.Move(name, this.ColumnPlace().Value)
                     else
                         let isSet = this.AcceptWord "SET"
-                        if not isSet then this.ExpectWord("DROP", "or SET or TYPE, after the column")
+                        if not isSet then this.ExpectWord("DROP", "or SET, TYPE, COMMENT, FIRST or AFTER, after the column")
                         if this.AcceptWord "NOT" then
                             this.ExpectWord("NULL", "after NOT")
                             SqlAlteration.NotNull(name, isSet)

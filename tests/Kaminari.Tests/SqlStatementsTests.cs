@@ -89,10 +89,10 @@ public sealed class SqlStatementsTests : IDisposable
             """);
 
         Assert.Equal(["added ADDED", "t TABLE", "v VIEW"], Rows(_catalog.Query("SHOW TABLES")));
-        Assert.Equal(["id INTEGER NO -", "qty DECIMAL(9, 2) YES 1 + 1", "tags VARCHAR[] YES -"], Rows(_catalog.Query("DESCRIBE t")));
-        Assert.Equal(["id INTEGER NO -", "big BOOLEAN YES -"], Rows(_catalog.Query("DESCRIBE TABLE v")));
-        Assert.Equal(["value INTEGER NO -"], Rows(_catalog.Query("DESC SELECT * FROM added")));
-        Assert.Equal(["column_name", "column_type", "null", "default"], _catalog.Query("DESCRIBE t").Schema.Select(static c => c.Name));
+        Assert.Equal(["id INTEGER NO - -", "qty DECIMAL(9, 2) YES 1 + 1 -", "tags VARCHAR[] YES - -"], Rows(_catalog.Query("DESCRIBE t")));
+        Assert.Equal(["id INTEGER NO - -", "big BOOLEAN YES - -"], Rows(_catalog.Query("DESCRIBE TABLE v")));
+        Assert.Equal(["value INTEGER NO - -"], Rows(_catalog.Query("DESC SELECT * FROM added")));
+        Assert.Equal(["column_name", "column_type", "null", "default", "comment"], _catalog.Query("DESCRIBE t").Schema.Select(static c => c.Name));
         Assert.Contains("does not let the text", Assert.Throws<SqlException>(() => _catalog.Query("DESCRIBE 'a.csv'")).Message);
         Assert.Contains("DESCRIBE t gives the columns", Assert.Throws<SqlException>(() => _catalog.Query("SHOW t")).Message);
     }

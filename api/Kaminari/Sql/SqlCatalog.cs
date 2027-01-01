@@ -377,7 +377,7 @@ public sealed partial class SqlCatalog : IDisposable
     private PlannedTable Bound(Kernel.SqlReading reading, SqlStatementText statement)
     {
         if (statement.ShowsTables) return Shown(SqlFrontend.Listed(_tables));
-        if (statement.Describes) return Told(["column_name", "column_type", "null", "default"], [.. SqlFrontend.Described(reading, statement).Select(static c => (string?[])[c.Item1, c.Item2, c.Item3 ? "YES" : "NO", c.Item4])]);
+        if (statement.Describes) return Told(["column_name", "column_type", "null", "default", "comment"], [.. SqlFrontend.Described(reading, statement).Select(static c => (string?[])[c.Item1, c.Item2, c.Item3 ? "YES" : "NO", c.Item4, c.Item5])]);
         if (statement.Explained?.Value is { } explained) return Told(["plan"], [.. Explained(reading, explained).Split('\n').Select(static line => (string?[])[line])]);
         return SqlFrontend.Table(reading, statement);
     }

@@ -42,7 +42,7 @@ internal sealed class DeltaDefinition
             Name = c.Name,
             Type = DeltaArrow.Of(c.Type, c.Name),
             Nullable = !c.NotNull,
-            Metadata = c.DefaultText?.Value is { } text ? new Dictionary<string, string> { [Constraints.CurrentDefaultKey] = text } : EmptyMap.Instance,
+            Metadata = MetadataOf(c),
         })];
         bool isMapped = TableFeatures.ColumnMappingModeOf(properties) != ColumnMappingMode.None;
         if (!isMapped && fields.FirstOrDefault(static f => IsOdd(f.Name)) is { } odd)
@@ -67,6 +67,15 @@ internal sealed class DeltaDefinition
             TableDefinitions.RefuseDroppedChangeFeedColumns(replaced, metadata, schema, "CREATE OR REPLACE TABLE");
         }
         return new(metadata, schema, protocol, replaces);
+    }
+
+    private static IReadOnlyDictionary<string, string> MetadataOf(SqlTableColumn column)
+    {
+        if (column.DefaultText is null && column.Comment is null) return EmptyMap.Instance;
+        Dictionary<string, string> metadata = [];
+        if (column.DefaultText?.Value is { } text) metadata.Add(Constraints.CurrentDefaultKey, text);
+        if (column.Comment?.Value is { } comment) metadata.Add(AlterTable.CommentKey, comment);
+        return metadata;
     }
 
     /// <summary>Whether a name has a character that not all engines take in a Parquet file.</summary>
