@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Numerics.Tensors;
+using System.Runtime.Intrinsics;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
@@ -225,6 +226,9 @@ internal static unsafe partial class BlockKernels
         if (storage == StorageType.Null) return ColumnBlock.Nulls(length);
         if (StorageTypes.IsNested(storage)) return NestedBlocks.Choose(take, taken, other, scratch);
         take = take[..words];
+        // Values or nulls (CASE WHEN .. THEN x END): the values stay where they are, fewer of them valid.
+        if (IsNulls(other)) return Masked(Flatten(taken, storage, scratch), take, 0, scratch);
+        if (IsNulls(taken)) return Masked(Flatten(other, storage, scratch), take, ulong.MaxValue, scratch);
         ColumnBlock a = Flatten(taken, storage, scratch), b = Flatten(other, storage, scratch);
         ColumnBlock result = ColumnBlock.Flat(storage, null, null, length);
         if (a.Valid != null || b.Valid != null)
@@ -257,9 +261,28 @@ internal static unsafe partial class BlockKernels
         return result;
     }
 
+    /// <summary>Whether every row is null, as a block alone tells.</summary>
+    private static bool IsNulls(in ColumnBlock block) => block.Storage == StorageType.Null || block.Encoding == BlockEncoding.Constant && block.Valid != null && (block.Valid[0] & 1) == 0;
+
+    /// <summary>A flat block whose rows are null too where <paramref name="take"/>, its bits turned by <paramref name="turn"/>, has none.</summary>
+    private static ColumnBlock Masked(ColumnBlock flat, ReadOnlySpan<ulong> take, ulong turn, BlockScratch scratch)
+    {
+        ulong* valid = scratch.RentPointer<ulong>(take.Length);
+        for (int w = 0; w < take.Length; w++) valid[w] = (take[w] ^ turn) & (flat.Valid != null ? flat.Valid[w] : w == take.Length - 1 ? Masks.LastWord(flat.Length) : ulong.MaxValue);
+        flat.Valid = valid;
+        return flat;
+    }
+
     private static T* Pick<T>(ReadOnlySpan<ulong> take, in ColumnBlock a, in ColumnBlock b, BlockScratch scratch) where T : unmanaged
     {
         T* target = scratch.RentPointer<T>(a.Length), x = (T*)a.Values, y = (T*)b.Values;
+        if (sizeof(T) == 16)
+        {
+            // (Of 16 bytes a choice by ?: is a branch, which rows in no pattern mislead.)
+            for (int row = 0; row < a.Length; row++)
+                Vector128.ConditionalSelect(Vector128.Create(-(long)(take[row >> 6] >> (row & 63) & 1)), Vector128.Load((long*)(x + row)), Vector128.Load((long*)(y + row))).Store((long*)(target + row));
+            return target;
+        }
         for (int row = 0; row < a.Length; row++) target[row] = (take[row >> 6] >> (row & 63) & 1) != 0 ? x[row] : y[row];
         return target;
     }

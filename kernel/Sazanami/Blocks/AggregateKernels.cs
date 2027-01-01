@@ -154,6 +154,15 @@ internal static unsafe class AggregateKernels
         ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<TFrom>(), scratch);
         if (typeof(TFrom) == typeof(T) && flat.Valid == null) return (T*)flat.Values;
         T* target = scratch.RentPointer<T>(length);
+        if (typeof(TFrom) == typeof(T) && sizeof(T) == 16)
+        {
+            // (Chosen without a branch, which nulls in no pattern mislead.)
+            Vector128<long> none = Vector128.Load((long*)&missing);
+            T* values = (T*)flat.Values;
+            for (int row = 0; row < length; row++)
+                Vector128.ConditionalSelect(Vector128.Create(-(long)(flat.Valid[row >> 6] >> (row & 63) & 1)), Vector128.Load((long*)(values + row)), none).Store((long*)(target + row));
+            return target;
+        }
         if (typeof(TFrom) == typeof(T)) flat.As<T>().CopyTo(new Span<T>(target, length));
         else TensorPrimitives.ConvertTruncating(flat.As<TFrom>(), new Span<T>(target, length));
         if (flat.Valid == null) return target;

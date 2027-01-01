@@ -61,6 +61,7 @@ public unsafe class ColumnBlockTests
                 AssertIs(left, BlockKernels.Flatten(a, storage, scratch));
                 AssertIs(chosen, BlockKernels.Choose(mask, a, b, storage, scratch));
                 AssertIs([.. take.Select((t, i) => t ? left[i] : null)], BlockKernels.Choose(mask, a, ColumnBlock.Nulls(length), storage, scratch));
+                AssertIs([.. take.Select((t, i) => t ? null : left[i])], BlockKernels.Choose(mask, ColumnBlock.Nulls(length), a, storage, scratch));
                 ColumnBlock compact = BlockKernels.Compact(a, mask, kept.Length, scratch);
                 AssertIs(kept, compact);
 
