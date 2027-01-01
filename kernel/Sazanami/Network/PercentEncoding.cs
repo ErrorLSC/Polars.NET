@@ -10,6 +10,8 @@ namespace Kaminari.Sazanami.Network;
 /// </summary>
 internal static class PercentEncoding
 {
+    private static readonly UriCreationOptions s_asWritten = new() { DangerousDisablePathAndQueryCanonicalization = true };
+
     // What strict encoding keeps, by [encodeSlash ? 0 : 1, encodeEquals ? 0 : 2]: RFC 3986's unreserved characters,
     // then '/' and '='.
     private static readonly SearchValues<char>[] s_kept =
@@ -69,6 +71,12 @@ internal static class PercentEncoding
         string query = Query(pairs);
         return query.Length == 0 ? url : url + (url.Contains('?') ? '&' : '?') + query;
     }
+
+    /// <summary>
+    /// The URI of an encoded <paramref name="url"/>, its path and query sent exactly as written: the usual
+    /// canonicalization would undo escapes that carry meaning (<c>%2E</c>, <c>%2F</c>) and change what was signed.
+    /// </summary>
+    public static Uri AsWritten(string url) => new(url, s_asWritten);
 
     /// <summary>The ASCII characters <c>java.net.URI</c> leaves in a path: unreserved, punctuation, <c>@</c> and <c>/</c>.</summary>
     private static readonly SearchValues<char> s_javaPathChars =

@@ -90,7 +90,7 @@ public class S3ClientTests
     {
         Assert.Equal(encoded, PercentEncoding.Encode(key, encodeSlash: false));
         // What is signed is what goes on the wire: the URI must not re-escape or unescape anything.
-        var uri = new Uri("http://localhost:9000/bucket/" + encoded, new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true });
+        var uri = PercentEncoding.AsWritten("http://localhost:9000/bucket/" + encoded);
         Assert.Equal("/bucket/" + encoded, uri.AbsolutePath);
         Assert.Equal("/bucket/" + encoded, uri.PathAndQuery);
     }

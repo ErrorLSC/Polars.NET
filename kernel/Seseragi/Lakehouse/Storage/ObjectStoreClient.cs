@@ -36,6 +36,17 @@ internal abstract class ObjectStoreClient
     /// <summary>The error of a refused request: the store, its status and what it said, <paramref name="what"/> was asked.</summary>
     protected abstract StorageException Failure(HttpAnswer response, string what);
 
+    /// <summary>
+    /// Whether the object (or upload) asked for is there: false for 404; any other answer that is no success is the
+    /// <see cref="Failure"/> to do <paramref name="what"/>.
+    /// </summary>
+    protected bool Found(HttpAnswer response, string what)
+    {
+        if (response.Status == HttpStatusCode.NotFound) return false;
+        if (!response.IsSuccess) throw Failure(response, what);
+        return true;
+    }
+
     /// <summary>What <paramref name="read"/> reads of a store's answer; an answer not of the form it reads is a <see cref="StorageException"/> naming it.</summary>
     protected static T Parsed<T>(Func<T> read, string what)
     {
@@ -123,9 +134,14 @@ internal abstract class ObjectStoreClient
         }
     }
 
-    /// <summary>Whether the object holds exactly <paramref name="content"/> (read into native memory).</summary>
-    protected async ValueTask<bool> HoldsAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
+    /// <summary>
+    /// Whether the object a store refused to create is our own: after a retry it may be that of an earlier attempt,
+    /// whose answer was lost. It is ours when it holds exactly <paramref name="content"/> (read into native memory).
+    /// </summary>
+    protected async ValueTask<bool> OursAfterRetryAsync(
+        HttpAnswer refused, string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
+        if (!refused.Retried) return false;
         using var stored = new NativeBufferWriter(content.Length + 1);
         return await GetAsync(key, stored, async, cancellationToken).ConfigureAwait(false) && content.Span.SequenceEqual(stored.WrittenSpan);
     }
@@ -199,13 +215,13 @@ internal abstract class ObjectStoreClient
     }
 
     /// <summary>
-    /// Reads a ranged answer into <paramref name="destination"/>: 206 (its bytes), 200 (the whole object sent: the range
-    /// cut from it), 416 (the object ends before the offset: none); null for 404; <paramref name="failure"/> otherwise.
+    /// Reads the answer to a ranged read of <paramref name="key"/> into <paramref name="destination"/>: 206 (its bytes), 200 (the whole object sent: the range
+    /// cut from it), 416 (the object ends before the offset: none); null for 404; else <see cref="Failure"/>.
     /// An answer of another version (<paramref name="version"/>) than <paramref name="required"/> fails with 412 too:
     /// a store (or an emulator) that does not check the condition is checked here.
     /// </summary>
-    internal static async ValueTask<RangeRead?> ReadRangeAnswer(HttpResponseMessage response, long offset, Memory<byte> destination,
-        string? version, string? required, Func<HttpAnswer, StorageException> failure, bool async, CancellationToken ct)
+    protected async ValueTask<RangeRead?> ReadRangeAnswer(HttpResponseMessage response, string key, long offset, Memory<byte> destination,
+        string? version, string? required, bool async, CancellationToken ct)
     {
         if (required is not null && version is not null && version != required && response.IsSuccessStatusCode)
             throw new StorageException($"Failed to read: the object is at version {version}, not {required}.", System.Net.HttpStatusCode.PreconditionFailed);
@@ -251,7 +267,7 @@ internal abstract class ObjectStoreClient
             default:
             {
                 using HttpAnswer answer = await HttpSender.BufferAsync(response, retried: false, async, ct).ConfigureAwait(false);
-                throw failure(answer);
+                throw Failure(answer, $"read '{key}'");
             }
         }
     }

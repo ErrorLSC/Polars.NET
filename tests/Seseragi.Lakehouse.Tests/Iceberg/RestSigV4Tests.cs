@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Text;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -14,12 +15,10 @@ public class RestSigV4Tests
 {
     private static readonly DateTimeOffset Time = new(2026, 11, 29, 12, 34, 56, TimeSpan.Zero);
 
-    private static readonly UriCreationOptions AsWritten = new() { DangerousDisablePathAndQueryCanonicalization = true };
-
     /// <summary>A request as the catalog transport builds it, signed.</summary>
     private static string Sign(string method, string url, (string Name, string Value)[] headers, string body, string service, string region, string? token)
     {
-        using var request = new HttpRequestMessage(new HttpMethod(method), new Uri(url, AsWritten));
+        using var request = new HttpRequestMessage(new HttpMethod(method), PercentEncoding.AsWritten(url));
         request.Headers.UserAgent.ParseAdd("Kaminari-Seseragi"); // not signed, as botocore leaves it out
         request.Headers.Accept.ParseAdd("application/json");
         foreach (var (name, value) in headers) request.Headers.TryAddWithoutValidation(name, value);
@@ -69,7 +68,7 @@ public class RestSigV4Tests
     [Fact]
     public void A_retry_is_signed_afresh_without_doubled_headers()
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri("https://rest.example.com/v1/config", AsWritten));
+        using var request = new HttpRequestMessage(HttpMethod.Get, PercentEncoding.AsWritten("https://rest.example.com/v1/config"));
         var credential = new StaticCredential<AwsCredential>(new AwsCredential("AKIDEXAMPLE", "secret", "T"));
         var auth = new RestSigV4Auth("us-east-1", RestSigV4Auth.DefaultService, credential, () => Time);
 
@@ -106,7 +105,7 @@ public class RestSigV4Tests
     {
         RestSigV4Auth auth = RestSigV4Auth.From("eu-west-1", "glue",
             new Dictionary<string, string> { ["AWS_ACCESS_KEY_ID"] = "AKENV", ["AWS_SECRET_ACCESS_KEY"] = "SK", ["AWS_SESSION_TOKEN"] = "TOK" }, null, null);
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri("https://rest.example.com/v1/config", AsWritten));
+        using var request = new HttpRequestMessage(HttpMethod.Get, PercentEncoding.AsWritten("https://rest.example.com/v1/config"));
         auth.Authorize(request, []);
         Assert.StartsWith("AWS4-HMAC-SHA256 Credential=AKENV/", Assert.Single(request.Headers.GetValues("Authorization")));
         Assert.Equal("TOK", Assert.Single(request.Headers.GetValues("X-Amz-Security-Token")));

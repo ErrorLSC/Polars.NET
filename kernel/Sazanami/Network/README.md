@@ -17,6 +17,7 @@ Look here before writing a retry loop, a backoff or a request limiter of your ow
 | A failure the answer decided, never to be retried | `HttpAnswerException` (or `FileNotFoundException`) |
 | At most a number of requests at once, let in by order | `RequestGate` (`Enter` / `EnterAsync` → `Lease`) |
 | A URL path or query value percent-encoded (strict, as `Uri.EscapeDataString`, `/` or `=` kept on request; returned as it is when nothing needs it); a query string of pairs, or added to a URL; a path quoted as `java.net.URI` quotes one (Spark's Delta log paths) | `PercentEncoding` (`Encode`, `Query`, `AppendQuery`, `JavaUriPath`) |
+| The `Uri` of a URL encoded already, sent exactly as written | `PercentEncoding.AsWritten` |
 | The number of requests a piece of code sends (diagnostics, tests) | `HttpSender.CountRequests` / `CountRequestsAsync` |
 
 ## HttpSender

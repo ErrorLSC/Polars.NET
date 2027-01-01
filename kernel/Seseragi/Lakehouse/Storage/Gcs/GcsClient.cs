@@ -22,8 +22,6 @@ internal sealed class GcsClient : ObjectStoreClient
     private static readonly byte[][] ObjectFields = JsonFields.Names("name", "size", "updated");
     private const int ObjectFieldCount = 3;
 
-    private static readonly UriCreationOptions Verbatim = new() { DangerousDisablePathAndQueryCanonicalization = true };
-
     private readonly string _baseUrl;
     private readonly string _bucket;
     private readonly CredentialSource<string>? _token;
@@ -92,7 +90,7 @@ internal sealed class GcsClient : ObjectStoreClient
     private static Func<HttpRequestMessage> RequestTo(HttpMethod method, string url, Dictionary<string, string>? headers, ReadOnlyMemory<byte>? body, string? token) =>
         () =>
         {
-            var request = new HttpRequestMessage(method, new Uri(url, Verbatim));
+            var request = new HttpRequestMessage(method, PercentEncoding.AsWritten(url));
             if (token is not null) request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
             if (body is { } bytes)
             {
@@ -163,8 +161,7 @@ internal sealed class GcsClient : ObjectStoreClient
     public override async ValueTask<ObjectInfo?> HeadAsync(string key, bool async, CancellationToken cancellationToken)
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return null;
-        if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
+        if (!Found(response, $"read the properties of '{key}'")) return null;
         return Parsed(() => ReadObject(response.Body, JsonFields.Root(response.Body)), $"reading the properties of '{key}' in gs://{_bucket}");
     }
 
@@ -173,8 +170,7 @@ internal sealed class GcsClient : ObjectStoreClient
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key) + "?alt=media", null, null, async, cancellationToken)
             .ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return false;
-        if (!response.IsSuccess) throw Failure(response, $"read '{key}'");
+        if (!Found(response, $"read '{key}'")) return false;
         into.Write(response.Body);
         return true;
     }
@@ -187,7 +183,7 @@ internal sealed class GcsClient : ObjectStoreClient
         var range = new Dictionary<string, string> { ["Range"] = $"bytes={offset}-{offset + destination.Length - 1}" };
         string path = ObjectPath(_bucket, key) + "?alt=media" + (version is null ? "" : "&ifGenerationMatch=" + Encode(version));
         return SendAsync(path, range, (response, a, ct) =>
-            ReadRangeAnswer(response, offset, destination, Generation(response) ?? version, version, r => Failure(r, $"read '{key}'"), a, ct),
+            ReadRangeAnswer(response, key, offset, destination, Generation(response) ?? version, version, a, ct),
             async, cancellationToken);
     }
 
@@ -217,11 +213,7 @@ internal sealed class GcsClient : ObjectStoreClient
             .ConfigureAwait(false);
         if (response.IsSuccess) return true;
         if (response.Status == HttpStatusCode.PreconditionFailed)
-        {
-            // After a retry the object may be our own earlier attempt, whose answer was lost: it is ours when it
-            // holds exactly what we wrote.
-            return response.Retried && await HoldsAsync(key, content, async, cancellationToken).ConfigureAwait(false);
-        }
+            return await OursAfterRetryAsync(response, key, content, async, cancellationToken).ConfigureAwait(false);
         throw Failure(response, $"create '{key}'");
     }
 
@@ -311,7 +303,7 @@ internal sealed class GcsClient : ObjectStoreClient
         public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
         {
             using HttpAnswer response = await client.SendToAsync(HttpMethod.Delete, Url(), null, null, async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw client.Failure(response, $"abort the upload of '{Key}'");
+            client.Found(response, $"abort the upload of '{Key}'"); // one that is gone already is fine
         }
     }
 
@@ -418,9 +410,7 @@ internal sealed class GcsClient : ObjectStoreClient
     public override async ValueTask<bool> DeleteAsync(string key, bool async, CancellationToken cancellationToken)
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Delete, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return response.Retried;
-        if (!response.IsSuccess) throw Failure(response, $"delete '{key}'");
-        return true;
+        return Found(response, $"delete '{key}'") || response.Retried;
     }
 
     /// <inheritdoc/>

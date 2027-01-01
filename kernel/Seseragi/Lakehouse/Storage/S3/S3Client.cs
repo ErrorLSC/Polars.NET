@@ -13,8 +13,6 @@ namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
 /// </summary>
 internal sealed class S3Client : ObjectStoreClient
 {
-    private static readonly UriCreationOptions Verbatim = new() { DangerousDisablePathAndQueryCanonicalization = true };
-
     private readonly string _origin;     // scheme://host[:port]
     private readonly string _basePath;   // "/bucket" (path style) or "" (virtual-hosted)
     private readonly string _host;       // the Host header
@@ -111,7 +109,7 @@ internal sealed class S3Client : ObjectStoreClient
         string url = _origin + path + (canonicalQuery.Length == 0 ? "" : "?" + canonicalQuery);
         return () =>
         {
-            var request = new HttpRequestMessage(method, new Uri(url, Verbatim));
+            var request = new HttpRequestMessage(method, PercentEncoding.AsWritten(url));
             var signed = new Dictionary<string, string>(StringComparer.Ordinal) { ["host"] = _host };
             if (extraHeaders is not null)
                 foreach (var (name, value) in extraHeaders) signed[name] = value;
@@ -160,8 +158,7 @@ internal sealed class S3Client : ObjectStoreClient
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Head, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
             .ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return null;
-        if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
+        if (!Found(response, $"read the properties of '{key}'")) return null;
         return new ObjectInfo(key, response.ContentHeaders.ContentLength ?? 0, response.ContentHeaders.LastModified ?? DateTimeOffset.UnixEpoch);
     }
 
@@ -170,8 +167,7 @@ internal sealed class S3Client : ObjectStoreClient
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Get, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
             .ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return false;
-        if (!response.IsSuccess) throw Failure(response, $"read '{key}'");
+        if (!Found(response, $"read '{key}'")) return false;
         into.Write(response.Body);
         return true;
     }
@@ -184,7 +180,7 @@ internal sealed class S3Client : ObjectStoreClient
         var headers = With(_headers.Read, ("range", $"bytes={offset}-{offset + destination.Length - 1}"));
         if (version is not null) headers["if-match"] = version;
         return SendAsync(HttpMethod.Get, ObjectPath(key), headers, (response, a, ct) =>
-            ReadRangeAnswer(response, offset, destination, response.Headers.ETag?.ToString() ?? version, version, r => Failure(r, $"read '{key}'"), a, ct),
+            ReadRangeAnswer(response, key, offset, destination, response.Headers.ETag?.ToString() ?? version, version, a, ct),
             async, cancellationToken);
     }
 
@@ -207,11 +203,7 @@ internal sealed class S3Client : ObjectStoreClient
             async, cancellationToken, alsoRetry: static status => status == HttpStatusCode.Conflict).ConfigureAwait(false);
         if (response.IsSuccess) return true;
         if (response.Status is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotModified)
-        {
-            // After a retry the object may be our own earlier attempt, whose answer was lost: it is ours when it
-            // holds exactly what we wrote.
-            return response.Retried && await HoldsAsync(key, content, async, cancellationToken).ConfigureAwait(false);
-        }
+            return await OursAfterRetryAsync(response, key, content, async, cancellationToken).ConfigureAwait(false);
         // Still 409 when the retries ran out: another writer's write of the key is in progress and ours did not
         // land. A refused create says exactly that (a table commit then rereads the log and tries again).
         if (response.Status == HttpStatusCode.Conflict) return false;
@@ -321,15 +313,13 @@ internal sealed class S3Client : ObjectStoreClient
         {
             using HttpAnswer response = await client.SendAsync(HttpMethod.Get, Path, [.. Query(), new("max-parts", "1")], With(client._headers.Read),
                 null, async, cancellationToken).ConfigureAwait(false);
-            if (response.Status == HttpStatusCode.NotFound) return true;
-            if (response.IsSuccess) return false;
-            throw client.Failure(response, $"read the state of the upload of '{Key}'");
+            return !client.Found(response, $"read the state of the upload of '{Key}'");
         }
 
         public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
         {
             using HttpAnswer response = await client.SendAsync(HttpMethod.Delete, Path, Query(), null, null, async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw client.Failure(response, $"abort the upload of '{Key}'");
+            client.Found(response, $"abort the upload of '{Key}'"); // one that is gone already is fine
         }
     }
 
@@ -339,7 +329,7 @@ internal sealed class S3Client : ObjectStoreClient
     {
         if (await HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is null) return false;
         using HttpAnswer response = await SendAsync(HttpMethod.Delete, ObjectPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"delete '{key}'");
+        Found(response, $"delete '{key}'"); // there when asked for: one gone since is deleted
         return true;
     }
 

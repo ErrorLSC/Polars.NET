@@ -14,8 +14,6 @@ internal sealed class AzureClient : ObjectStoreClient
     /// <summary>The service version requests ask for (as the object_store library does).</summary>
     internal const string ServiceVersion = "2023-11-03";
 
-    private static readonly UriCreationOptions Verbatim = new() { DangerousDisablePathAndQueryCanonicalization = true };
-
     private readonly string _origin;        // scheme://host[:port]
     private readonly string _containerPath; // "/container", or "/account/container" on the emulator
     private readonly string _account;
@@ -81,7 +79,7 @@ internal sealed class AzureClient : ObjectStoreClient
         string url = PercentEncoding.AppendQuery(_origin + path, sent);
         return () =>
         {
-            var request = new HttpRequestMessage(method, new Uri(url, Verbatim));
+            var request = new HttpRequestMessage(method, PercentEncoding.AsWritten(url));
             var headers = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["x-ms-date"] = DateTimeOffset.UtcNow.ToString("R", CultureInfo.InvariantCulture),
@@ -145,9 +143,7 @@ internal sealed class AzureClient : ObjectStoreClient
     public override async ValueTask<ObjectInfo?> HeadAsync(string key, bool async, CancellationToken cancellationToken)
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Head, BlobPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return null;
-        if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
-        if (IsDirectory(response)) return null;
+        if (!Found(response, $"read the properties of '{key}'") || IsDirectory(response)) return null;
         return new ObjectInfo(key, response.ContentHeaders.ContentLength ?? 0, response.ContentHeaders.LastModified ?? DateTimeOffset.UnixEpoch);
     }
 
@@ -155,9 +151,7 @@ internal sealed class AzureClient : ObjectStoreClient
     public override async ValueTask<bool> GetAsync(string key, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Get, BlobPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return false;
-        if (!response.IsSuccess) throw Failure(response, $"read '{key}'");
-        if (IsDirectory(response)) return false;
+        if (!Found(response, $"read '{key}'") || IsDirectory(response)) return false;
         into.Write(response.Body);
         return true;
     }
@@ -175,8 +169,7 @@ internal sealed class AzureClient : ObjectStoreClient
             // so only a HEAD tells it from a blob that ends before the offset.
             if (response.Headers.TryGetValues("x-ms-resource-type", out var type) && type.First() != "file") return null;
             if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && await HeadAsync(key, a, ct).ConfigureAwait(false) is null) return null;
-            return await ReadRangeAnswer(response, offset, destination, response.Headers.ETag?.ToString() ?? version, version, r => Failure(r, $"read '{key}'"),
-                a, ct).ConfigureAwait(false);
+            return await ReadRangeAnswer(response, key, offset, destination, response.Headers.ETag?.ToString() ?? version, version, a, ct).ConfigureAwait(false);
         }, async, cancellationToken);
     }
 
@@ -190,8 +183,7 @@ internal sealed class AzureClient : ObjectStoreClient
         string? etag = await SendAsync(HttpMethod.Head, BlobPath(key), null, (response, _, _) =>
         {
             using var answer = new HttpAnswer(response.StatusCode, response.Headers, response.Content.Headers, null, retried: false);
-            if (answer.Status == HttpStatusCode.NotFound || answer.IsSuccess && IsDirectory(answer)) return ValueTask.FromResult<string?>(null);
-            if (!answer.IsSuccess) throw Failure(answer, $"read the properties of '{key}'");
+            if (!Found(answer, $"read the properties of '{key}'") || IsDirectory(answer)) return ValueTask.FromResult<string?>(null);
             info = new ObjectInfo(key, response.Content.Headers.ContentLength ?? 0, response.Content.Headers.LastModified ?? DateTimeOffset.UnixEpoch);
             return ValueTask.FromResult(response.Headers.ETag?.ToString());
         }, async, cancellationToken).ConfigureAwait(false);
@@ -207,11 +199,7 @@ internal sealed class AzureClient : ObjectStoreClient
         if (response.IsSuccess) return true;
         // 409 (BlobAlreadyExists) and 412 both mean the blob is there, as the engine's object store reads them.
         if (response.Status is HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed)
-        {
-            // After a retry the blob may be our own earlier attempt, whose answer was lost: it is ours when it holds
-            // exactly what we wrote.
-            return response.Retried && await HoldsAsync(key, content, async, cancellationToken).ConfigureAwait(false);
-        }
+            return await OursAfterRetryAsync(response, key, content, async, cancellationToken).ConfigureAwait(false);
         throw Failure(response, $"create '{key}'");
     }
 
@@ -290,8 +278,7 @@ internal sealed class AzureClient : ObjectStoreClient
         {
             using HttpAnswer response = await client.SendAsync(HttpMethod.Get, Path, [new("comp", "blocklist"), new("blocklisttype", "committed")],
                 null, null, async, cancellationToken).ConfigureAwait(false);
-            if (response.Status == HttpStatusCode.NotFound) return null;
-            if (!response.IsSuccess) throw client.Failure(response, $"read the blocks of '{Key}'");
+            if (!client.Found(response, $"read the blocks of '{Key}'")) return null;
             return Parsed(() => ParseBlockList(response.Body), $"reading the blocks of '{Key}' in {client._origin}{client._containerPath}");
         }
 
@@ -303,9 +290,7 @@ internal sealed class AzureClient : ObjectStoreClient
     public override async ValueTask<bool> DeleteAsync(string key, bool async, CancellationToken cancellationToken)
     {
         using HttpAnswer response = await SendAsync(HttpMethod.Delete, BlobPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
-        if (response.Status == HttpStatusCode.NotFound) return response.Retried;
-        if (!response.IsSuccess) throw Failure(response, $"delete '{key}'");
-        return true;
+        return Found(response, $"delete '{key}'") || response.Retried;
     }
 
     /// <inheritdoc/>

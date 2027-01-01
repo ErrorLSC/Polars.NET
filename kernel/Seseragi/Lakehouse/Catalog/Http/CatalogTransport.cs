@@ -64,13 +64,6 @@ internal sealed class CatalogTransport
 
     private static readonly RetrySettings Once = new(0, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
 
-    /// <summary>
-    /// URLs are sent as written: callers escape each part themselves, and canonicalization would undo escapes that
-    /// carry meaning (an Iceberg namespace separator <c>%2E</c> would become a plain dot, which the server does not split
-    /// on).
-    /// </summary>
-    private static readonly UriCreationOptions AsWritten = new() { DangerousDisablePathAndQueryCanonicalization = true };
-
     private readonly ICatalogAuth? _auth;
     private readonly ErrorExplainer? _explain;
     private readonly string? _unauthorized; // told after a 401
@@ -167,7 +160,8 @@ internal sealed class CatalogTransport
 
         HttpRequestMessage Build()
         {
-            var request = new HttpRequestMessage(method, new Uri(url, AsWritten));
+            // As callers escaped each part: an Iceberg namespace separator %2E made a plain dot would not be split on.
+            var request = new HttpRequestMessage(method, PercentEncoding.AsWritten(url));
             request.Headers.UserAgent.ParseAdd(UserAgent);
             request.Headers.Accept.ParseAdd("application/json");
             if (headers is not null)
