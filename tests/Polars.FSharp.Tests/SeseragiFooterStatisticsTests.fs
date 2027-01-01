@@ -1,5 +1,4 @@
-/// Delta statistics from Parquet footers (the managed footer reader), checked against the statistics the kernel
-/// computes from the rows themselves.
+/// Delta statistics from the footers of Parquet files the engine writes (the managed footer reader).
 module Polars.FSharp.Tests.SeseragiFooterStatisticsTests
 
 open System
@@ -26,23 +25,25 @@ let rec private same (a: JsonElement) (b: JsonElement) =
     | JsonValueKind.String, JsonValueKind.String -> a.GetString() = b.GetString()
     | _ -> a.GetRawText() = b.GetRawText()
 
-/// The statistics both ways for the rows of a frame written with the given row group size.
-let private bothWays (df: DataFrame) (rowGroupSize: int) =
+/// The statistics from the footer of a frame's rows in the table's types, written with the given row group size.
+let private statistics (df: DataFrame) (rowGroupSize: int) =
     let incoming = DeltaKernelWrite.SchemaOf(df.Handle)
-    use normalized = DeltaKernelWrite.Normalize(df.Handle, incoming)
-    let fields = incoming.Fields |> Array.ofSeq
-    let fromRows = DeltaKernelWrite.Statistics(normalized, fields)
-    let bytes =
-        PolarsWrapper.SinkParquetMemory(
-            PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame normalized),
-            PlParquetCompression.Snappy, -1, true, rowGroupSize, 0, 0, true)
+    let normalized = DeltaKernelWrite.NormalizeLazy(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame df.Handle), incoming)
+    let bytes = PolarsWrapper.SinkParquetMemory(normalized, PlParquetCompression.Snappy, -1, true, rowGroupSize, 0, 0, true)
     let metadata = ParquetMetadata.FromFile(ReadOnlySpan bytes)
-    fromRows, FileStatistics.FromParquet(metadata, fields), metadata
+    FileStatistics.FromParquet(metadata, Array.ofSeq incoming.Fields), metadata
 
-let private assertSame (fromRows: string) (fromFooter: string) =
-    use a = JsonDocument.Parse fromRows
+let private assertSame (expected: string) (fromFooter: string) =
+    use a = JsonDocument.Parse expected
     use b = JsonDocument.Parse fromFooter
-    Assert.True(same a.RootElement b.RootElement, $"from rows:   {fromRows}\nfrom footer: {fromFooter}")
+    Assert.True(same a.RootElement b.RootElement, $"expected:    {expected}\nfrom footer: {fromFooter}")
+
+/// What the log says of the sample's rows but for the struct: times cut to milliseconds, a text cut to 32 characters as
+/// a minimum and left out as a maximum.
+let private expected =
+    """{"numRecords":10,"minValues":{"i32":1,"i64":-10000000000000,"f64":-0.0,"f32":1.1,"dec":-1.75,"day":"1969-12-26","at":"1969-12-31T23:59:59.998Z","naive":"2024-02-29T12:00:00.000","s":"éééé","emoji":"😀"},"""
+    + """"maxValues":{"i32":10,"i64":-1000000000000,"f64":1e+300,"f32":11.0,"dec":9.50,"day":"1970-01-04","at":"1970-01-01T00:00:00.002Z","naive":"2024-02-29T12:00:00.000","emoji":"😀😀😀😀😀😀😀😀😀😀"},"""
+    + """"nullCount":{"i32":0,"i64":0,"f64":0,"f32":0,"dec":0,"day":0,"at":0,"naive":0,"s":1,"allNull":10,"flag":0,"emoji":0}}"""
 
 let private sample () =
     let n = 10
@@ -67,13 +68,13 @@ let private sample () =
     withNested
 
 [<Fact>]
-let ``Footer statistics equal the statistics of the rows, with one or several row groups`` () =
+let ``Footer statistics are those of the rows, with one or several row groups`` () =
     use df = sample ()
     for rowGroupSize in [ 0; 3; 1 ] do
-        let fromRows, fromFooter, metadata = bothWays df rowGroupSize
+        let fromFooter, metadata = statistics df rowGroupSize
         if rowGroupSize > 0 then Assert.True(metadata.RowGroups.Count > 1)
         // The engine writes a long string maximum cut and bumped (a valid upper bound, Parquet's rule) where the
-        // row statistics leave it out: check it bounds the real maximum, then compare the rest.
+        // expected ones leave it out: check it bounds the real maximum, then compare the rest.
         let footer = Nodes.JsonNode.Parse(fromFooter).AsObject()
         // The struct "nested" holds i32 and s: its fields' statistics nest under it and equal theirs (as Spark).
         for section in [ "minValues"; "maxValues"; "nullCount" ] do
@@ -86,20 +87,20 @@ let ``Footer statistics equal the statistics of the rows, with one or several ro
         let maxS = maxValues["s"].GetValue<string>()
         Assert.True(String.CompareOrdinal(maxS, String('é', 40)) > 0, maxS)
         maxValues.Remove "s" |> ignore
-        assertSame fromRows (footer.ToJsonString())
+        assertSame expected (footer.ToJsonString())
 
 [<Fact>]
 let ``Footer statistics of decimals of every width`` () =
-    for precision, scale in [ (5, 2); (15, 3); (30, 4); (38, 0) ] do
+    for precision, scale, least, greatest in [ (5, 2, "-2.25", "123.00"); (15, 3, "-2.250", "123.000"); (30, 4, "-2.2500", "123.0000"); (38, 0, "-2", "123") ] do
         use raw = DataFrame.create [| Series.create("d", [ 1.5m; -2.25m; 0m; 123.0m ]) |]
         use df = raw.WithColumns([ pl.col("d").Cast(DataType.Decimal(precision, scale)) |> pl.alias "d" ])
-        let fromRows, fromFooter, _ = bothWays df 2
-        assertSame fromRows fromFooter
+        let fromFooter, _ = statistics df 2
+        assertSame $$$"""{"numRecords":4,"minValues":{"d":{{{least}}}},"maxValues":{"d":{{{greatest}}}},"nullCount":{"d":0}}""" fromFooter
 
 [<Fact>]
 let ``Footer statistics leave out NaN and infinite bounds`` () =
     use df = DataFrame.create [| Series.create("x", [ 1.0; nan; 2.0 ]); Series.create("y", [ 1.0; infinity; 2.0 ]) |]
-    let _, fromFooter, _ = bothWays df 0
+    let fromFooter, _ = statistics df 0
     use doc = JsonDocument.Parse fromFooter
     let has (section: string) (column: string) =
         let mutable v = Unchecked.defaultof<JsonElement>
@@ -112,7 +113,7 @@ let ``Footer statistics leave out NaN and infinite bounds`` () =
 [<Fact>]
 let ``Footers of files the engine writes parse, and a damaged footer is refused`` () =
     use df = sample ()
-    let _, _, metadata = bothWays df 4
+    let _, metadata = statistics df 4
     Assert.Equal(10L, metadata.RowCount)
     Assert.Equal(10L, metadata.RowGroups |> Seq.sumBy (fun g -> g.RowCount))
     Assert.Equal(1L, (FileStatistics.NullCounts metadata).["s"])

@@ -97,14 +97,8 @@ internal sealed class EngineRow : IDisposable
     /// <summary>Whether value <paramref name="i"/> is null.</summary>
     public bool IsNull(int i) => !_values[i].HasValue;
 
-    /// <summary>Whether value <paramref name="i"/> is <c>true</c>.</summary>
-    public bool IsTrue(int i) => _values[i].Type == JsonTokenType.True;
-
     /// <summary>Whether value <paramref name="i"/> is a string.</summary>
     public bool IsString(int i) => _values[i].Type == JsonTokenType.String;
-
-    /// <summary>Whether value <paramref name="i"/> is a number.</summary>
-    public bool IsNumber(int i) => _values[i].Type == JsonTokenType.Number;
 
     /// <summary>A string value; null for null.</summary>
     /// <exception cref="FormatException">It is not a string.</exception>
@@ -114,24 +108,7 @@ internal sealed class EngineRow : IDisposable
     /// <exception cref="FormatException">It is null or not an integer of 64 bits.</exception>
     public long Int64(int i) => JsonFields.Int64(Text, _values[i], $"Value {i}") ?? throw Null(i);
 
-    /// <summary>A whole number of 32 bits.</summary>
-    /// <exception cref="FormatException">It is null or not an integer of 32 bits.</exception>
-    public int Int32(int i) => JsonFields.Int32(Text, _values[i], $"Value {i}") ?? throw Null(i);
-
-    /// <summary>A number as the nearest double.</summary>
-    /// <exception cref="FormatException">It is null or not a number.</exception>
-    public double Double(int i) => JsonFields.Double(Text, _values[i], $"Value {i}") ?? throw Null(i);
-
-    /// <summary>A number as the nearest float (read from its text).</summary>
-    /// <exception cref="FormatException">It is null or not a number.</exception>
-    public float Single(int i) => JsonFields.Single(Text, _values[i], $"Value {i}") ?? throw Null(i);
-
-    /// <summary>A boolean.</summary>
-    /// <exception cref="FormatException">It is null or not true or false.</exception>
-    public bool Boolean(int i) => JsonFields.Boolean(_values[i], $"Value {i}") ?? throw Null(i);
-
-    /// <summary>A value's JSON text as written (a string with its quotes).</summary>
-    public string Json(int i) => Encoding.UTF8.GetString(JsonFields.Text(Text, _values[i]));
+    private string Json(int i) => Encoding.UTF8.GetString(JsonFields.Text(Text, _values[i]));
 
     /// <summary>A value shown as text: a string as itself, null as empty, true and false as <c>True</c> and <c>False</c>, others as their JSON.</summary>
     public string Shown(int i) => _values[i].Type switch

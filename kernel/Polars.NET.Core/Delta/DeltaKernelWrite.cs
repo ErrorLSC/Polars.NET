@@ -1,7 +1,3 @@
-using System.Collections.Frozen;
-using System.Globalization;
-using System.Text;
-using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -14,8 +10,6 @@ using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
-using Kaminari.Sazanami.Text;
-using Kaminari.Sazanami.Variants;
 using Polars.NET.Core.Storage;
 using Kaminari.Seseragi.Lakehouse.Storage;
 
@@ -71,9 +65,6 @@ internal sealed record KernelWriteOptions(
 /// </summary>
 internal static class DeltaKernelWrite
 {
-    /// <summary>The longest string kept whole in statistics; a longer minimum is cut to this many characters.</summary>
-    private const int StringStatsLength = 32;
-
     /// <summary>Writes the rows of <paramref name="data"/> and returns the version committed.</summary>
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="data">The rows; consumed.</param>
@@ -315,10 +306,6 @@ internal static class DeltaKernelWrite
         }
     }
 
-    /// <summary>The rows in the table's column order, every column cast to the exact type the table reads (<see cref="NormalizeLazy"/>).</summary>
-    internal static DataFrameHandle Normalize(DataFrameHandle df, StructType schema) =>
-        PolarsWrapper.LazyCollect(NormalizeLazy(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(df)), schema), PlEngine.Auto);
-
     // ------------------------------------------------------------------
     // Data files
     // ------------------------------------------------------------------
@@ -326,8 +313,7 @@ internal static class DeltaKernelWrite
     /// <summary>
     /// Streams the rows of <paramref name="data"/> (consumed) into data files: the engine's partitioned sink splits
     /// them by partition and size and writes each file at a path chosen here; the statistics come from the file
-    /// footers afterwards. Columns the data lacks
-    /// take their defaults, then generated columns it lacks are computed (one it has is checked, as every constraint).
+    /// footers afterwards. Columns the data lacks take their defaults, then generated columns it lacks are computed (one it has is checked, as every constraint).
     /// </summary>
     private static List<AddAction> StreamFiles(
         TrackingFileSystem fileSystem, LazyFrameHandle data, StructType schema, string[] partitions, long now,
@@ -392,7 +378,8 @@ internal static class DeltaKernelWrite
 
     /// <summary>
     /// Data files of normalized rows (consumed), with statistics and NOT NULL checks from their footers (of nested columns,
-    /// whose nulls footers do not tell, on the rows as they stream), and, with <paramref name="checkConstraints"/>, the table's CHECK constraints and column invariants checked on every row
+    /// whose nulls footers do not tell, on the rows as they stream), and, with
+    /// <paramref name="checkConstraints"/>, the table's CHECK constraints and column invariants checked on every row
     /// as it streams (Spark checks every row it writes, a rewrite's too, except the rows a DELETE keeps).
     /// </summary>
     private static List<AddAction> SunkFiles(
@@ -605,112 +592,4 @@ internal static class DeltaKernelWrite
         for (int i = 0; i < (extraColumns?.Length ?? 0); i++) exprs[schema.Fields.Count + i] = PolarsWrapper.Col(extraColumns![i]);
         return PolarsWrapper.LazySelect(lf, exprs);
     }
-
-    /// <summary>The <c>stats</c> JSON of a data file: row count, and per column minimum, maximum and null count.</summary>
-    internal static string Statistics(DataFrameHandle group, StructField[] fields)
-    {
-        // Each leaf's null count, then the smallest and largest value of each with bounds: values read by position.
-        List<ExprHandle> exprs = [];
-        List<(StructField Field, int Lo)> withBounds = [];
-        List<(StructField Field, int Nulls)> leaves = [];
-        foreach (StructField field in fields)
-        {
-            if (field.Type is StructType or ArrayType or MapType) continue; // statistics of top-level leaves only
-            leaves.Add((field, exprs.Count));
-            exprs.Add(PolarsWrapper.Alias(PolarsWrapper.NullCount(PolarsWrapper.Col(field.Name)), "n:" + field.Name));
-            if (field.Type is DecimalType || field.Type is PrimitiveType { Name: not (PrimitiveType.Boolean or PrimitiveType.Binary) })
-            {
-                withBounds.Add((field, exprs.Count));
-                exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Min(Comparable(field.Name, field.Type)), "lo:" + field.Name));
-                exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Max(Comparable(field.Name, field.Type)), "hi:" + field.Name));
-            }
-        }
-
-        long rows = PolarsWrapper.DataFrameHeight(group);
-        using var buffer = new Kaminari.Sazanami.Buffers.NativeBufferWriter(1024);
-        using (var json = new Utf8JsonWriter(buffer, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
-        {
-            json.WriteStartObject();
-            json.WriteNumber("numRecords", rows);
-            if (exprs.Count > 0)
-            {
-                using EngineRow row = EngineExprs.OneRow(group, [.. exprs]);
-                WriteBounds(json, "minValues", withBounds, row, isMax: false);
-                WriteBounds(json, "maxValues", withBounds, row, isMax: true);
-                json.WriteStartObject("nullCount");
-                foreach (var (f, nulls) in leaves) json.WriteNumber(f.PhysicalName, row.Int64(nulls));
-                json.WriteEndObject();
-            }
-            json.WriteEndObject();
-        }
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
-    }
-
-    private static void WriteBounds(Utf8JsonWriter json, string section, List<(StructField Field, int Lo)> fields, EngineRow row, bool isMax)
-    {
-        json.WriteStartObject(section);
-        foreach (var (field, lo) in fields)
-        {
-            int v = isMax ? lo + 1 : lo;
-            if (row.IsNull(v)) continue;
-            if (field.Type is PrimitiveType { Name: PrimitiveType.String })
-            {
-                string s = row.String(v)!;
-                // A cut minimum is still a lower bound; a cut maximum would not be an upper bound, so it is left out.
-                if (s.Length > StringStatsLength)
-                {
-                    if (isMax) continue;
-                    s = s[..StringStatsLength];
-                    if (char.IsHighSurrogate(s[^1])) s = s[..^1];
-                }
-                json.WriteString(field.PhysicalName, s);
-                continue;
-            }
-            if (row.IsNumber(v) && field.Type is PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double }
-                && !double.IsFinite(row.Double(v)))
-                continue;
-            string? text = FormatValue(row, v, field.Type, forStatistics: true);
-            if (text is null) continue;
-            json.WritePropertyName(field.PhysicalName);
-            if (field.Type is DecimalType || field.Type is PrimitiveType { Name: PrimitiveType.Byte or PrimitiveType.Short or PrimitiveType.Integer or PrimitiveType.Long or PrimitiveType.Float or PrimitiveType.Double })
-                json.WriteRawValue(text);
-            else
-                json.WriteStringValue(text);
-        }
-        json.WriteEndObject();
-    }
-
-    /// <summary>A column in a form whose JSON is exact: dates as day numbers, timestamps as microseconds.</summary>
-    private static ExprHandle Comparable(string column, DeltaType type)
-    {
-        PlDataType? as_ = type switch
-        {
-            PrimitiveType { Name: PrimitiveType.Date } => PlDataType.Int32,
-            PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } => PlDataType.Int64,
-            _ => null,
-        };
-        ExprHandle col = PolarsWrapper.Col(column);
-        if (as_ is not PlDataType target) return col;
-        using DataTypeHandle t = PolarsWrapper.NewPrimitiveType((int)target);
-        return PolarsWrapper.ExprCast(col, PolarsWrapper.DataTypeExprFromDataType(t), strict: true, wrapNumerical: false);
-    }
-
-    /// <summary>A value (value <paramref name="i"/> of the row) as the log writes it, from the JSON of its <see cref="Comparable"/> form.</summary>
-    private static string? FormatValue(EngineRow row, int i, DeltaType type, bool forStatistics) => type switch
-    {
-        PrimitiveType { Name: PrimitiveType.Date } => SparkDates.FormatDate(row.Int32(i)),
-        // As Delta writes a partition instant since 3.3: UTC with its zone, all microseconds.
-        PrimitiveType { Name: PrimitiveType.Timestamp } when !forStatistics => SparkDates.FormatUtcPartition(row.Int64(i)),
-        PrimitiveType { Name: PrimitiveType.TimestampNtz } when !forStatistics => SparkDates.FormatNtzPartition(row.Int64(i)),
-        // Statistics keep milliseconds (readers allow for the cut).
-        PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p => StatisticsTime(DateTime.UnixEpoch.AddTicks(row.Int64(i) * 10), p.Name == PrimitiveType.Timestamp),
-        PrimitiveType { Name: PrimitiveType.Boolean } => row.Boolean(i) ? "true" : "false",
-        // A partition's float as Spark writes it (Java's toString: 1.0E16, 1.0E-4), a float's own digits, not its double's.
-        PrimitiveType { Name: PrimitiveType.Float } when !forStatistics => JavaNumbers.Float(row.Single(i)),
-        PrimitiveType { Name: PrimitiveType.Double } when !forStatistics => JavaNumbers.Double(row.Double(i)),
-        _ => row.IsString(i) ? row.String(i) : row.Json(i),
-    };
-
-    private static string StatisticsTime(DateTime t, bool utc) =>
-        t.AddTicks(-(t.Ticks % TimeSpan.TicksPerMillisecond)).ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture);
 }
