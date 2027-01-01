@@ -286,15 +286,15 @@ internal static class IcebergMerge
     /// <summary>Refuses source columns a variant or geospatial column of the table cannot take (another CRS or edges; not text for a variant).</summary>
     private static void CheckTagged(IcebergSchema schema, DataFrameHandle source)
     {
-        if (!schema.Fields.Any(static f => IcebergWriteColumns.Tagged(f.Type))) return;
+        if (!schema.Fields.Any(static f => ColumnFit.IsTagged(f.Type))) return;
         using SchemaHandle sourceSchema = PolarsWrapper.GetDataFrameSchema(source);
         for (ulong i = 0; i < PolarsWrapper.GetSchemaLen(sourceSchema); i++)
         {
             PolarsWrapper.GetSchemaFieldAt(sourceSchema, i, out string? name, out DataTypeHandle type);
             using (type)
             {
-                if (schema.Fields.FirstOrDefault(f => f.Name == name) is { } field && IcebergWriteColumns.Tagged(field.Type))
-                    IcebergWriteColumns.CheckFits(IcebergWriteColumns.IcebergTypeOf(type, name!), field.Type, name!);
+                if (schema.Fields.FirstOrDefault(f => f.Name == name) is { } field && ColumnFit.IsTagged(field.Type))
+                    ColumnFit.CheckFits(IcebergWriteColumns.IcebergTypeOf(type, name!), field.Type, name!);
             }
         }
     }
@@ -346,7 +346,7 @@ internal static class IcebergMerge
     /// <summary>The engine type of a column holding structs (not a variant or geospatial one); null for others.</summary>
     private static MergeStructs.Shape? StructShape(IcebergField field)
     {
-        if (IcebergWriteColumns.Tagged(field.Type)) return null;
+        if (ColumnFit.IsTagged(field.Type)) return null;
         using DataTypeHandle engine = IcebergWriteColumns.EngineType(field.Type, field.Name);
         return MergeStructs.StructShape(engine);
     }

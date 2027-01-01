@@ -140,7 +140,7 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
         LazyFrameHandle rows = Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null, RowLineage: lineage), paths ? FileColumn : null);
         // Variants and geospatial values as their storage, as the values a change sets are (rows kept and rows changed
         // meet in one frame; the writer tags them as the table's types again).
-        IcebergField[] tagged = [.. m.CurrentSchema.Fields.Where(static f => IcebergWriteColumns.Tagged(f.Type))];
+        IcebergField[] tagged = [.. m.CurrentSchema.Fields.Where(static f => ColumnFit.IsTagged(f.Type))];
         return tagged.Length == 0 ? rows
             : PolarsWrapper.LazyWithColumns(rows, [.. tagged.Select(f => PolarsWrapper.Alias(IcebergWriteColumns.CastTo(PolarsWrapper.Col(f.Name), f.Type, f.Name), f.Name))]);
     }

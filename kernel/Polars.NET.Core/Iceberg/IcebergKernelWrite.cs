@@ -464,7 +464,7 @@ public static class IcebergKernelWrite
         Dictionary<string, string> locationOf = new(StringComparer.Ordinal);
         IcebergSchema schema = lineage && IcebergRowLineage.Kept(m) ? Kaminari.Seseragi.Lakehouse.Iceberg.Scan.RowLineage.WithColumns(m.CurrentSchema) : m.CurrentSchema;
         // The columns the files hold (unknown ones are left out of data files); the rows are aligned to them below.
-        IcebergSchema written = IcebergWriteColumns.Written(schema);
+        IcebergSchema written = WriterSchema.Columns(schema);
         IcebergGeo.CheckWritable(written.Struct);
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
         int trailing = mustMatch is null ? 0 : 1;
@@ -515,13 +515,13 @@ public static class IcebergKernelWrite
         };
         // Each file's partition values, by its path (paths are named one at a time).
         Dictionary<string, object?[]> partitionOf = new(StringComparer.Ordinal);
-        Func<RecordBatch, ManagedSink.ReshapedBatch>? reshape = IcebergWriteColumns.Reshaper(written, reshaped, location);
+        Func<RecordBatch, ReshapedBatch>? reshape = ColumnFit.Reshaper(written, reshaped, location);
         ManagedSink.SinkResult sunk;
         try
         {
             if (spec.Fields.Count == 0)
             {
-                sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, written),
+                sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => (WriterSchema.Of(exported, written), null),
                     static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
                     format, cancellationToken, reshape);
             }
@@ -529,7 +529,7 @@ public static class IcebergKernelWrite
             {
                 var keys = new PartitionKeys(spec, written);
                 sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                    exported => IcebergWriteColumns.WriterSchema(exported, written), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
+                    exported => (WriterSchema.Of(exported, written), null), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
                     cancellationToken, reshape);
 
                 string PathFor(object?[] values, long index)

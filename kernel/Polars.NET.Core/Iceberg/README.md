@@ -24,7 +24,7 @@ commit. Tables are found at a path or through a REST catalog. The C# and F# APIs
 |---|---|
 | `IcebergKernelScan.cs` | The managed scan: planned when the frame is made, manifests and files read as it runs, Polars' filter used to leave files and rows out; row lineage columns. `ScanHooks`: what a row-level change asks of a scan. |
 | `IcebergKernelWrite.cs` | Tables at a path opened, made and written; `CommitAsync` (the save modes) and `WriteDataFiles`, which the catalog handle shares; a new table's properties checked. |
-| `IcebergWriteColumns.cs` | Rows and a table's columns: aligned by name and cast where no value changes, types of Polars and Iceberg each way, the schema files are written with, write defaults. |
+| `IcebergWriteColumns.cs` | Rows and a table's columns: aligned by name and cast where Seseragi's `ColumnFit` lets them, types of Polars and Iceberg each way, write defaults as literals. |
 | `IcebergWriteSettings.cs` | The table properties that say how files are written: format, codec, sizes, delete files. |
 | `IcebergSortKeys.cs` | The table's sort order, or a Z-order curve, as a sort of Polars. |
 | `IcebergRowLevel.cs` | Which mode a change is made in, the candidates of a predicate; `PlannedScans`: the scans of one snapshot, planned once. |

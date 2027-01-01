@@ -7,6 +7,7 @@ using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Writing;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
@@ -270,22 +271,6 @@ internal static class ManagedSink
     }
 
     private static ReshapedBatch Reshape(Func<RecordBatch, ReshapedBatch>? reshape, RecordBatch chunk) => reshape is null ? new(chunk, chunk, []) : reshape(chunk);
-
-    /// <summary>
-    /// A chunk converted before it is written (<see cref="Batch"/>): the arrays it converted are its own (disposed with it),
-    /// the others are the chunk's (<see cref="Source"/>, disposed by its owner after it).
-    /// </summary>
-    internal sealed class ReshapedBatch(RecordBatch source, RecordBatch batch, IArrowArray[] converted) : IDisposable
-    {
-        public RecordBatch Source { get; } = source;
-
-        public RecordBatch Batch { get; } = batch;
-
-        public void Dispose()
-        {
-            foreach (IArrowArray array in converted) array.Dispose();
-        }
-    }
 
     /// <summary>
     /// A failed sink: its open files given up, then the files it committed deleted again (best effort: a file that

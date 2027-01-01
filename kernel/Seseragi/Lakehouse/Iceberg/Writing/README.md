@@ -10,7 +10,8 @@ entries of data files; and the commit that makes them the table's.
 | A new table's schema ids and partition spec | `NewTables.AssignIds`, `NewTables.Spec`; its sort order by `SortOrders.Fields` |
 | A table at a path made, staged or loaded to commit to | `PathTables.Create`, `StageAsync`, `Load`; then a `PathTarget` |
 | Where a new file goes | `TableLocations.DataFile`, `TableLocations.MetadataFile` |
-| The schema a data file is written by | `IcebergAvroSchema`, `IcebergOrcSchema` (Parquet: `Scan/IcebergArrow`) |
+| The columns a data file holds and the schema it is written by | `WriterSchema.Columns`, `WriterSchema.Of`; for Avro and ORC `IcebergAvroSchema`, `IcebergOrcSchema` too |
+| Whether rows go into a table's columns; batches converted to them | `ColumnFit.CheckNames`, `CheckFits`, `NeedsReshape`; `ColumnFit.Reshaper` |
 | The entry of a data file, with its metrics | `DataFileMetrics.Of`, `OrcDataFiles.Of`, `AvroDataFiles.Of`, by the table's `MetricsConfig` |
 | Rows deleted by position | `PositionDeleteFiles.Write` (format version 2), `DeletionVectorFiles.WriteAsync` (3) |
 | A snapshot of an operation Java's library has | a `SnapshotOperation`, then its `CommitAsync` |
@@ -45,6 +46,8 @@ entries of data files; and the commit that makes them the table's.
 | `FormatVersionTypes.cs` | `FormatVersionTypes`: types and defaults a format version lacks, refused. |
 | `TableLocations.cs` | `TableLocations`: where new files go, the root of the storage that holds them. |
 | `RowFilter.cs` | `RowFilter`: whether a predicate takes the whole partition of a file. |
+| `WriterSchema.cs` | `WriterSchema`: the Arrow schema of data files, with field ids, required-ness and extension types. |
+| `ColumnFit.cs` | `ColumnFit`: what a column takes without a value changed, its Arrow type, write defaults, and the conversion of batches (`ReshapedBatch`). |
 | `IcebergAvroSchema.cs`, `IcebergOrcSchema.cs` | The schemas of Avro and ORC data files, with Iceberg's attributes. |
 
 ## Rules

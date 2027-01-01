@@ -52,7 +52,7 @@ internal static class IcebergWriteSettings
     internal static OrcFileFormat OrcFormat(IcebergSchema schema, IReadOnlyDictionary<string, string> p)
     {
         IcebergOrcSchema.Check(schema);
-        return new OrcFileFormat(OrcOptions(p), exported => IcebergOrcSchema.Annotate(IcebergWriteColumns.WriterSchema(exported, schema).Schema, schema));
+        return new OrcFileFormat(OrcOptions(p), exported => IcebergOrcSchema.Annotate(WriterSchema.Of(exported, schema), schema));
     }
 
     private const long MaxStripeBytes = 1L << 30;
