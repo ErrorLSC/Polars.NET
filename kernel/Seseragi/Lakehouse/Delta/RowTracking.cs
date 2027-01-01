@@ -156,7 +156,7 @@ public static class RowTracking
             long? baseRowId = add.BaseRowId;
             if (baseRowId is null)
             {
-                long rows = add.ParsedStats?.NumRecords
+                long rows = add.NumRecords
                     ?? throw new DeltaProtocolException($"The file {add.Path} has no row count in its statistics, which row tracking needs.");
                 baseRowId = (highWaterMark ?? -1) + 1;
                 if (rows > 0) highWaterMark = baseRowId + rows - 1;

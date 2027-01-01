@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -135,6 +136,28 @@ public sealed class AddAction : DeltaAction
 
     /// <summary>The path with URL encoding removed.</summary>
     public string DecodedPath => Uri.UnescapeDataString(Path);
+
+    private static readonly byte[][] RecordsName = JsonFields.Names("numRecords");
+
+    /// <summary>How many rows the file has, those a deletion vector marks among them; null when its statistics do not tell. (Read anew at each call, without a string made of the statistics.)</summary>
+    internal long? NumRecords => ReadStats(static json =>
+    {
+        Span<JsonSlot> found = stackalloc JsonSlot[1];
+        return JsonFields.TryObject(json, RecordsName, found, FileStats.MaxDepth) && JsonFields.TryInt64(json, found[0], out long records) ? records : (long?)null;
+    });
+
+    /// <summary>The statistics' text read, in the form it is held; the default when there is none, or it is no JSON.</summary>
+    internal T? ReadStats<T>(JsonUtf8Reader<T> read)
+    {
+        try
+        {
+            return _statsText is { } text ? read(text.Span) : _stats is { Length: > 0 } json ? JsonFields.ReadText(json, read) : default;
+        }
+        catch (JsonSyntaxException)
+        {
+            return default;
+        }
+    }
 
     private FileStats? _parsedStats;
     private bool _statsParsed;

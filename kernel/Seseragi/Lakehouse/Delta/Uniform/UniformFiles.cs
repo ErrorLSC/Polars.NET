@@ -39,8 +39,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
     /// <exception cref="DeltaException">The file has no row count in its statistics.</exception>
     public ContentFile DataFile(AddAction add)
     {
-        FileStats? stats = add.ParsedStats;
-        long rows = stats?.NumRecords ?? throw new DeltaException(
+        long rows = add.NumRecords ?? throw new DeltaException(
             $"The data file {add.Path} has no row count (numRecords) in its statistics; UniForm Iceberg needs it.");
         var (nulls, lower, upper) = Metrics(add.Stats);
         return new ContentFile

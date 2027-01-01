@@ -63,7 +63,7 @@ internal static class DeltaKernelIdentity
 
     /// <summary>The rows the data files of <paramref name="adds"/> hold, from their statistics.</summary>
     public static long RowsOf(IEnumerable<AddAction> adds) =>
-        adds.Sum(a => a.ParsedStats?.NumRecords ?? throw new DeltaException($"The file {a.Path} has no row count."));
+        adds.Sum(a => a.NumRecords ?? throw new DeltaException($"The file {a.Path} has no row count."));
 
     /// <summary>The metadata with new high water marks, or null when there are none to record (and no other change).</summary>
     public static MetadataAction? WithMarks(MetadataAction? changed, MetadataAction current, IReadOnlyDictionary<string, long> marks) =>

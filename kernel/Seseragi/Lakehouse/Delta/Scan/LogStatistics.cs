@@ -20,8 +20,6 @@ internal sealed class LogStatistics(Snapshot? snapshot)
     /// <summary>The most files whose statistics are read for a column: a planner waits for them.</summary>
     internal const int MostFiles = 20_000;
 
-    private static readonly byte[][] RecordsName = JsonFields.Names("numRecords");
-
     private readonly Lazy<long?> _rows = new(() => snapshot is null ? null : RowsOf(snapshot));
     private readonly ConcurrentDictionary<string, LoggedColumn?> _columns = new(StringComparer.Ordinal);
 
@@ -44,11 +42,7 @@ internal sealed class LogStatistics(Snapshot? snapshot)
 
     /// <summary>How many rows a file has, those a deletion vector marks among them; null where its statistics do not tell.</summary>
     public static long? RecordsOf(AddAction file) =>
-        Read(file, static json =>
-        {
-            Span<JsonSlot> found = stackalloc JsonSlot[1];
-            return JsonFields.TryObject(json, RecordsName, found, FileStats.MaxDepth) && JsonFields.TryInt64(json, found[0], out long records) && records >= 0 ? records : (long?)null;
-        });
+        file.NumRecords is { } records and >= 0 ? records : null;
 
     private LoggedColumn? Fold(string column)
     {
@@ -68,7 +62,7 @@ internal sealed class LogStatistics(Snapshot? snapshot)
         bool isBounded = true, isCounted = true;
         foreach (AddAction file in snapshot.Files)
         {
-            var (low, high, none, records) = isPartition ? OfPartition(file) : Read(file, read);
+            var (low, high, none, records) = isPartition ? OfPartition(file) : file.ReadStats(read);
             rows += records ?? 0;
             nulls += none ?? 0;
             isCounted &= none is not null && records is not null;
@@ -94,18 +88,5 @@ internal sealed class LogStatistics(Snapshot? snapshot)
             : slot.Type == JsonTokenType.String && SparkDates.TryParseDate(JsonFields.String(json, slot, "A date"), out int days) ? days : null;
 
         static long? Whole(ReadOnlySpan<byte> json, JsonSlot slot) => JsonFields.TryInt64(json, slot, out long value) ? value : null;
-    }
-
-    // A file's statistics read; the default where it has none, or they are no JSON.
-    private static T? Read<T>(AddAction file, JsonUtf8Reader<T> read)
-    {
-        try
-        {
-            return file.StatsText is { } text ? read(text.Span) : file.Stats is { Length: > 0 } json ? JsonFields.ReadText(json, read) : default;
-        }
-        catch (JsonSyntaxException)
-        {
-            return default;
-        }
     }
 }

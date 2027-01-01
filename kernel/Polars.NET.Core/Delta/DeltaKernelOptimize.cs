@@ -254,7 +254,7 @@ internal static class DeltaKernelOptimize
         (long Size, ParquetMetadata Footer)[] footers = ParquetFooters.Read(table.FileSystem, [.. files.Select(f => f.DecodedPath)]);
         List<AddAction> extra = [.. files.Where((_, i) => FileTypes.HasExtraColumns(snapshot.Schema, hidden, footers[i].Footer))];
         IEnumerable<AddAction> deleted = files.Where(f =>
-            f.DeletionVector is { } vector && (f.ParsedStats?.NumRecords is null || vector.Cardinality > 0));
+            f.DeletionVector is { } vector && (f.NumRecords is null || vector.Cardinality > 0));
         return [.. extra.Concat(deleted).Distinct()];
     }
 

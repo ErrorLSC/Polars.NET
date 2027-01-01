@@ -156,7 +156,7 @@ internal sealed class DmlTable
     /// <summary>The rows of a file that are not deleted: from its statistics when recorded, else counted.</summary>
     public long LiveRows(AddAction file)
     {
-        if (file.ParsedStats?.NumRecords is long records)
+        if (file.NumRecords is long records)
             return records - (file.DeletionVector?.Cardinality ?? 0);
         return EngineExprs.Count(ScanFile(file));
     }

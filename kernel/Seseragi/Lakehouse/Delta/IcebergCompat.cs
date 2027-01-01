@@ -250,7 +250,7 @@ public static class IcebergCompat
 
         foreach (DeltaAction action in actions)
         {
-            if (action is AddAction add && !HasRecordCount(add))
+            if (action is AddAction { NumRecords: null } add)
                 throw new DeltaException(
                     $"IcebergCompatV{version} needs the row count (numRecords) in the statistics of every file added; {add.Path} has none.");
         }
@@ -381,37 +381,6 @@ public static class IcebergCompat
 
         static bool LocalTimestamp(string s) =>
             DateTime.TryParseExact(s, ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF"], CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
-    }
-
-    private static bool HasRecordCount(AddAction add)
-    {
-        if (add.StatsText is { } text) return HasRecordCount(text.Span);
-        if (add.Stats is not { } stats) return false;
-        return JsonFields.ReadText(stats, HasRecordCount); // statistics given as a string: on the stack or in native scratch
-    }
-
-    private static readonly byte[][] RecordsName = JsonFields.Names("numRecords");
-
-    /// <summary>Whether the statistics JSON has <c>numRecords</c> at its top level.</summary>
-    private static bool HasRecordCount(ReadOnlySpan<byte> json)
-    {
-        try
-        {
-            var reader = JsonTokenReader.Value(json);
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
-            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
-            {
-                bool records = JsonFields.IndexOfName(in reader, RecordsName) == 0;
-                reader.Read();
-                if (records) return reader.TokenType == JsonTokenType.Number;
-                reader.Skip();
-            }
-            return false;
-        }
-        catch (JsonSyntaxException)
-        {
-            return false;
-        }
     }
 
     private static string[] Formats(string formats) =>
