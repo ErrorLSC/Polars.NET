@@ -445,6 +445,8 @@ list that is reached has another number of items (`QueryErrorKind.Overflow`), a 
   other way around), equal items in the order they had.
 - `ListUnique` gives each item once, in the order of its first place; equal as values inside a value are (a null and
   a null, every NaN and another, -0.0 and 0.0).
+- `ListUniqueBy` takes a list and one of keys, a key for each item, and gives the items whose key no item before has, in their
+  order; keys are equal as the items of `ListUnique` are.
 - `ListIntersection`, `ListUnion` and `ListDifference` give the items of the first list that the second holds too, those
   of the first and then those of the second it does not hold, and those of the first the second does not hold: each
   once, in the order of its first place. Null where either list is null.
@@ -467,7 +469,7 @@ SQL's `list_has_any` is whether the `ListIntersection` has an item, `list_has_al
 and `a` has none: a null item is an item, equal to a null one, in both as in `list_intersect` and `list_distinct`.
 `list_append` and `list_prepend` are a `ListConcat` with a list of the one item, null too; of a null list the item alone.
 
-The Polars backend refuses `ListZip`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition` and `MapOfEntries`.
+The Polars backend refuses `ListZip`, `ListUniqueBy`, `ListNumbers`, `ListIndices`, `SeriesCount`, `ListPosition` and `MapOfEntries`.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 

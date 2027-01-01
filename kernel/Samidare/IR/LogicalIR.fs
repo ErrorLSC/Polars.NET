@@ -734,6 +734,9 @@ type ScalarFunction =
     | ListTail
     | ListSlice
     | ListUnique
+    /// `[list; keys]`, the keys a list as long, a key for each item: the items whose key no item before has, in their order, keys equal as `ListUnique`'s
+    /// items are (LINQ's DistinctBy). Null for a null list.
+    | ListUniqueBy
     | ListReverse
     | ListSort
     | ListIntersection
@@ -1113,6 +1116,7 @@ type ScalarFunction =
         | ScalarFunction.ListTail -> "list_tail"
         | ScalarFunction.ListSlice -> "list_slice"
         | ScalarFunction.ListUnique -> "list_unique"
+        | ScalarFunction.ListUniqueBy -> "list_unique_by"
         | ScalarFunction.ListReverse -> "list_reverse"
         | ScalarFunction.ListSort -> "list_sort"
         | ScalarFunction.ListIntersection -> "list_intersection"
@@ -1341,6 +1345,7 @@ type ScalarFunction =
         | "list_tail" -> ScalarFunction.ListTail
         | "list_slice" -> ScalarFunction.ListSlice
         | "list_unique" -> ScalarFunction.ListUnique
+        | "list_unique_by" -> ScalarFunction.ListUniqueBy
         | "list_reverse" -> ScalarFunction.ListReverse
         | "list_sort" -> ScalarFunction.ListSort
         | "list_intersection" -> ScalarFunction.ListIntersection

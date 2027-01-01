@@ -356,7 +356,7 @@ module internal EnumResolution =
         | ScalarFunction.VectorDistance _ -> 2
         | ScalarFunction.ListLen | ScalarFunction.ListSum | ScalarFunction.ListMean | ScalarFunction.ListMin | ScalarFunction.ListMax
         | ScalarFunction.ListContains _ | ScalarFunction.ListJoin _ | ScalarFunction.ListGet | ScalarFunction.ListHead | ScalarFunction.ListTail
-        | ScalarFunction.ListSlice | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListElements
+        | ScalarFunction.ListSlice | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListUniqueBy | ScalarFunction.ListElements
         | ScalarFunction.ListNumbers | ScalarFunction.ListMode _ | ScalarFunction.ListFlatten | ScalarFunction.ListPosition | ScalarFunction.ListEval | ScalarFunction.ListFilter | ScalarFunction.ListAny | ScalarFunction.ListAll -> 1
         | _ -> 0
 
@@ -385,7 +385,7 @@ module internal EnumResolution =
         | ScalarExpr.Function(taken, list :: _, _) when
             (match taken with
              | ScalarFunction.ListFilter | ScalarFunction.ListHead | ScalarFunction.ListTail | ScalarFunction.ListSlice
-             | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique -> true
+             | ScalarFunction.ListReverse | ScalarFunction.ListSort | ScalarFunction.ListUnique | ScalarFunction.ListUniqueBy -> true
              | _ -> false)
             ->
             typeWithin typeOf list

@@ -202,6 +202,13 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(StorageTypes.InBlocks(item))) return null;
                 return Made(e, OfAnySize(TypeOf(lists)), [lists], target => new ListSortStep(target, lists, f.func.IsListSort && IsTrue(sorted[1]), f.func.IsListUnique));
             }
+            case ScalarExpr.Function { func.IsListUniqueBy: true, args: [var whole, var by] }:
+            {
+                int lists = Bind(whole, node), keys = Bind(by, node);
+                if (lists == None || keys == None) return None;
+                if (ItemOf(TypeOf(lists)) is null || ItemOf(TypeOf(keys)) is not { } key || !ListBlocks.HasOrder(StorageTypes.InBlocks(key))) return null;
+                return Made(e, OfAnySize(TypeOf(lists)), [lists, keys], target => new ListUniqueByStep(target, lists, keys));
+            }
             case ScalarExpr.Function { func: { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true }, args: [var one, var other] } f:
             {
                 int first = Bind(one, node), second = Bind(other, node);

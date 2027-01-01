@@ -185,6 +185,12 @@ internal sealed class ListSortStep(int target, int lists, bool descending, bool 
     protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Sort(block, descending, distinct, wanted, scratch);
 }
 
+/// <summary>The items of each list whose key, in the list of keys of the same row, no item before has.</summary>
+internal sealed class ListUniqueByStep(int target, int lists, int keys) : NestedStep2(target, lists, keys)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.UniqueBy(first, second, wanted, scratch);
+}
+
 /// <summary>The items two lists share, have together, or the first has alone, each once.</summary>
 internal sealed class ListSetStep(int target, int first, int second, ListBlocks.SetKind kind) : NestedStep2(target, first, second)
 {

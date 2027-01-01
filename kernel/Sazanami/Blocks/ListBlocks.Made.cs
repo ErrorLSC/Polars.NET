@@ -253,6 +253,36 @@ internal static unsafe partial class ListBlocks
         return Made(lists, made, taken, total, lists.Valid, scratch);
     }
 
+    /// <summary>
+    /// The items of each list whose key no item before has, in their order: <paramref name="keys"/> holds a list as long for each row, a key for each item
+    /// (equal by <see cref="Compare"/>: a null and a null too). Null where the list is null.
+    /// </summary>
+    public static ColumnBlock UniqueBy(in ColumnBlock lists, in ColumnBlock keys, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null) return lists;
+        int* offsets = (int*)lists.Values, keyed = (int*)keys.Values, made = scratch.RentPointer<int>(length + 1);
+        int first = length == 0 ? 0 : offsets[0], firstKey = length == 0 || keys.Storage == StorageType.Null ? 0 : keyed[0];
+        int* taken = scratch.RentPointer<int>(Math.Max(1, lists.Items.Length));
+        int total = 0;
+        for (int i = 0; i < length; i++)
+        {
+            made[i] = total;
+            if (!Has(wanted, i) || !IsValid(lists, i)) continue;
+            int start = offsets[i] - first, count = offsets[i + 1] - offsets[i];
+            if (keys.Storage == StorageType.Null || !IsValid(keys, i) || keyed[i + 1] - keyed[i] != count) throw new ArgumentException($"A list of {count} items with another number of keys.");
+            int startKey = keyed[i] - firstKey;
+            var numbers = new Span<int>(taken + total, count);
+            for (int k = 0; k < count; k++) numbers[k] = startKey + k;
+            if (keys.Items.Storage != StorageType.Null) numbers.Sort(new ByValue(keys.Items, false));
+            int kept = First(keys.Items, numbers);
+            for (int k = 0; k < kept; k++) numbers[k] += start - startKey;
+            total += kept;
+        }
+        made[length] = total;
+        return Made(lists, made, taken, total, lists.Valid, scratch);
+    }
+
     // Of numbers in the order of their items (equal ones by number), the first of each run of equal items, in the order of the numbers: how many.
     private static int First(in ColumnBlock items, Span<int> numbers)
     {

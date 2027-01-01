@@ -48,6 +48,17 @@ module internal ListTranslator =
         | ListWhere of target: Expression * predicateLambda: LambdaExpression
         /// `a.SequenceEqual(b)`: the same elements in the same order.
         | ListSequenceEqual of target: Expression * otherExpr: Expression
+        /// `Single()`: the one item there is, null where there are none or several.
+        | ListSingle of target: Expression
+        /// `SingleOrDefault()`: as `ListItemOr`, null where there are several.
+        | ListSingleOr of target: Expression * otherwise: Expression option
+        /// `TakeWhile(p)`, or with `skipped` `SkipWhile(p)`: the elements before the first the predicate does not hold for, or those from it on.
+        | ListWhile of target: Expression * predicateLambda: LambdaExpression * skipped: bool
+        /// `MinBy(key)` and `MaxBy(key)`: the first of the items whose key is the least or the greatest.
+        | ListExtremeBy of target: Expression * keyLambda: LambdaExpression * greatest: bool
+        | ListUniqueBy of target: Expression * keyLambda: LambdaExpression
+        /// `Zip` of two lists or three, as long as the shortest: tuples of their items, or what a function makes of two.
+        | ListZipped of targets: Expression list * selector: LambdaExpression option
 
     [<TailCall>]
     let rec internal unwrapSpanOrArray (expr: Expression) : Expression =
@@ -178,6 +189,10 @@ module internal ListTranslator =
         | AsLambda lam when CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack) -> Some lam
         | _ -> None
 
+    /// Whether the query is for a backend that takes every function of lists the IR has. (For one that calls back, what it has no function for stays
+    /// one callback.)
+    let private takesEveryListFunction () = CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack)
+
     let internal isListContainer (t: Type) =
         t <> typeof<string>
         && not (typeof<System.Text.RegularExpressions.MatchCollection>.IsAssignableFrom t)
@@ -263,13 +278,18 @@ module internal ListTranslator =
 
     /// One element taken out of a list: `l[i]`, `l.First()`, `l.Last()`, `l.ElementAt(i)` (and their OrDefault forms).
     let internal isTakenFromList (e: Expression) =
+        let isPredicate (argument: Expression) = typeof<Delegate>.IsAssignableFrom argument.Type
         match e with
         | :? BinaryExpression as b when b.NodeType = ExpressionType.ArrayIndex -> isListContainer b.Left.Type
         | :? MethodCallExpression as call ->
             match call.Method.Name, (if isNull call.Object then Seq.tryHead call.Arguments else Some call.Object) with
             | "get_Item", Some source -> not (isNull call.Object) && call.Arguments.Count = 1 && isListContainer source.Type
             | ("First" | "Last" | "FirstOrDefault" | "LastOrDefault"), Some source ->
-                call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count = 1 && isListContainer source.Type
+                call.Method.DeclaringType = typeof<System.Linq.Enumerable> && isListContainer source.Type
+                && (call.Arguments.Count = 1 || call.Arguments.Count = 2 && isPredicate call.Arguments.[1] && takesEveryListFunction ())
+            | ("Single" | "SingleOrDefault" | "MinBy" | "MaxBy"), Some source ->
+                call.Method.DeclaringType = typeof<System.Linq.Enumerable> && isListContainer source.Type
+                && (call.Arguments.Count = 1 || call.Arguments.Count = 2 && isPredicate call.Arguments.[1]) && takesEveryListFunction ()
             | ("ElementAt" | "ElementAtOrDefault"), Some source ->
                 call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count = 2 && call.Arguments.[1].Type = typeof<int> && isListContainer source.Type
             | _ -> false
@@ -418,8 +438,29 @@ module internal ListTranslator =
             && isListContainer target.Type
             ->
             match m.Name, args with
+            // The first, the last, the one the predicate holds for: that of those it holds for.
+            | ("First" | "Last" | "Single"), [ AsLambda lam ] when lam.Parameters.Count = 1 ->
+                let kept = Expression.Call(typeof<System.Linq.Enumerable>, "Where", [| m.ReturnType |], target, lam)
+                Some(match m.Name with "First" -> ListFirst kept | "Last" -> ListLast kept | _ -> ListSingle kept)
+            | "Single", [] -> Some(ListSingle target)
+            | "SingleOrDefault", [] -> Some(ListSingleOr(target, None))
+            | "SingleOrDefault", first :: rest when rest.Length < 2 ->
+                match first, rest with
+                | AsLambda lam, _ when lam.Parameters.Count = 1 && lam.ReturnType = typeof<bool> && m.GetParameters().[1].ParameterType <> m.ReturnType ->
+                    Some(ListSingleOr(Expression.Call(typeof<System.Linq.Enumerable>, "Where", [| m.ReturnType |], target, lam), List.tryHead rest))
+                | otherwise, [] -> Some(ListSingleOr(target, Some otherwise))
+                | _ -> None
+            | ("TakeWhile" | "SkipWhile"), [ AsLambda lam ] when takesEveryListFunction () -> Some(ListWhile(target, lam, (m.Name = "SkipWhile")))
+            | ("MinBy" | "MaxBy"), [ AsLambda lam ] when takesEveryListFunction () -> Some(ListExtremeBy(target, lam, (m.Name = "MaxBy")))
+            | "DistinctBy", [ AsLambda lam ] when takesEveryListFunction () -> Some(ListUniqueBy(target, lam))
+            | "Zip", [ second; AsLambda lam ] when takesEveryListFunction () -> Some(ListZipped([ target; second ], Some lam))
+            | "Zip", ([ _ ] | [ _; _ ]) when takesEveryListFunction () -> Some(ListZipped(target :: args, None))
+            // With the element's index.
+            | "Select", [ AsLambda lam ] when lam.Parameters.Count = 2 && takesEveryListFunction () -> Some(ListSelect(target, lam))
+            | "Where", [ AsLambda lam ] when lam.Parameters.Count = 2 && takesEveryListFunction () -> Some(ListWhere(target, lam))
+
             // 1-arg operations
-            | "Count", [] -> Some(ListLen target)
+            | ("Count" | "LongCount"), [] -> Some(ListLen target)
             | "First", [] -> Some(ListFirst target)
             | "Last", [] -> Some(ListLast target)
             | "FirstOrDefault", [] -> Some(ListItemOr(target, ListPlace.First, None))
@@ -464,7 +505,7 @@ module internal ListTranslator =
                 Some(ListSort(target, m.Name = "OrderByDescending"))
             | "Any", [ AsLambda lam ] -> Some(ListAny(target, Some lam))
             | "All", [ AsLambda lam ] -> Some(ListAll(target, lam))
-            | "Count", [ AsLambda lam ] when lam.Parameters.Count = 1 -> Some(ListCount(target, lam))
+            | ("Count" | "LongCount"), [ AsLambda lam ] when lam.Parameters.Count = 1 -> Some(ListCount(target, lam))
             | "Select", [ OfItems lam ] when lam.Parameters.Count = 1 -> Some(ListSelect(target, lam))
             | "Where", [ OfItems lam ] when lam.Parameters.Count = 1 -> Some(ListWhere(target, lam))
             // An aggregate of what a selector gives: the aggregate of the list it selects (Enumerable's own definition).
@@ -514,9 +555,22 @@ module internal ListTranslator =
         | Some a, Some b -> Some(ScalarExprOps.vectorDistance metric itemType ScalarExprOps.unguarded a b)
         | _ -> None
 
-    let internal translateListInvocation
+    /// Whether .NET's method is called on the rows where the function of lists it is written as does not take what it is given (a predicate with no expression
+    /// of the IR's).
+    let internal isCalledOtherwise (expr: Expression) =
+        match expr with
+        | :? MethodCallExpression as call when call.Method.DeclaringType = typeof<System.Linq.Enumerable> ->
+            match call.Method.Name, call.Arguments.Count with
+            | ("First" | "Last"), 2
+            | ("Single" | "SingleOrDefault" | "LongCount" | "TakeWhile" | "SkipWhile" | "MinBy" | "MaxBy" | "DistinctBy" | "Zip"), _ -> true
+            | ("Select" | "Where"), 2 -> call.Arguments.[1].Type.GetMethod("Invoke") |> fun invoke -> not (isNull invoke) && invoke.GetParameters().Length = 2
+            | _ -> false
+        | _ -> false
+
+    let rec internal translateListInvocation
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
+        (expr: Expression)
         (invocation: ListInvocation)
         : ScalarExpr option =
         let t1 expr = eval ctx expr
@@ -561,7 +615,9 @@ module internal ListTranslator =
             | ListLen t | ListContains(t, _) | ListGet(t, _) | ListItemOr(t, _, _) | ListFirst t | ListLast t | ListSum t | ListMean t | ListMin t
             | ListMax t | ListJoin(t, _) | ListHead(t, _) | ListTail(t, _) | ListSlice(t, _, _) | ListUnique t | ListReverse t
             | ListSort(t, _) | ListSetIntersection(t, _) | ListSetUnion(t, _) | ListSetDifference(t, _) | ListAny(t, _)
-            | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) | ListWhere(t, _) | ListSequenceEqual(t, _) -> t
+            | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) | ListWhere(t, _) | ListSequenceEqual(t, _) | ListSingle t | ListSingleOr(t, _)
+            | ListWhile(t, _, _) | ListExtremeBy(t, _, _) | ListUniqueBy(t, _) -> t
+            | ListZipped(targets, _) -> targets.Head
         // Characters the engine keeps as text (`s.Take(2)`): counted by their characters; any other list operation is not one
         // of text, so the expression is left to a callback.
         // The text a target is: `s.ToCharArray()` and `s` seen as a sequence of chars (an F# `Seq.exists p s`) count as `s`.
@@ -587,6 +643,77 @@ module internal ListTranslator =
         let lengthOfText (target: Expression) =
             t1 (textOf target) |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
 
+        let int64 (n: int64) = ScalarExpr.Literal(LiteralValue.Int64 n)
+        let isFalse = ScalarExpr.Literal(LiteralValue.Bool false)
+        let lengthOf (list: ScalarExpr) = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ list ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
+        let itemAt (list: ScalarExpr) (index: ScalarExpr) = ScalarExpr.Function(ScalarFunction.ListGet, [ list; index ], LogicalType.Unknown)
+        // Lists side by side, each under a name the function of their items reads it by.
+        let sideBySide (lists: (string * ScalarExpr) list) =
+            ScalarExpr.Function(ScalarFunction.ListZip true, [ for name, list in lists -> ScalarExpr.Alias(list, name) ], LogicalTypes.ListOfUnknown)
+        // What a function makes of parts of a struct, which its parameters are.
+        let ofParts (parts: ScalarExpr list) (lam: LambdaExpression) =
+            let read = TranslationContext.Fold([ for parameter, part in Seq.zip lam.Parameters parts -> parameter.Name, part ], ctx)
+            eval read lam.Body |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
+        // What a function of an item and its index gives, read of the struct of the item and its number: the parts a fold has too.
+        let itemPart = ScalarExprOps.foldPart ScalarExprOps.FoldItem LogicalType.Unknown
+        let numberPart = ScalarExprOps.foldPart ScalarExprOps.FoldNumber LogicalTypes.Int64
+        let ofNumbered (lam: LambdaExpression) = ofParts [ itemPart; ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Subtract, numberPart, int64 1L), LogicalTypes.Int32, false) ] lam
+        let numbered (list: ScalarExpr) = sideBySide [ ScalarExprOps.FoldItem, list; ScalarExprOps.FoldNumber, ScalarExpr.Function(ScalarFunction.ListNumbers, [ list ], LogicalTypes.ListOfUnknown) ]
+        let ofItem (lam: LambdaExpression) =
+            eval (TranslationContext.ListElement(lam.Parameters.[0].Name, ctx)) lam.Body |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
+        // How many items there are before the first for which `test` of the predicate's answer is not true. A predicate that may fail is asked of no item
+        // behind that one, which .NET does not ask it of either: the items are gone through one after another then.
+        let before (list: ScalarExpr) (lam: LambdaExpression) (test: ScalarExpr -> ScalarExpr) =
+            ofNumbered lam
+            |> Option.bind (fun answer ->
+                if ScalarExprOps.raises answer then
+                    let count = ScalarExprOps.foldPart ScalarExprOps.FoldState LogicalTypes.Int64
+                    let isNext = ScalarExpr.Binary(BinaryOp.Eq, count, ScalarExpr.Binary(BinaryOp.Subtract, numberPart, int64 1L))
+                    Some(ScalarExprOps.listFold list (Some(int64 0L)) LogicalTypes.Int64 (ScalarExpr.Conditional(isNext, ScalarExpr.Conditional(test answer, numberPart, count), count)))
+                else
+                    let answers =
+                        if lam.Parameters.Count = 2 then Some(ScalarExpr.Function(ScalarFunction.ListEval, [ numbered list; test answer ], LogicalTypes.ListOfUnknown))
+                        else ofItem lam |> Option.map (fun answer -> ScalarExpr.Function(ScalarFunction.ListEval, [ list; test answer ], LogicalTypes.ListOfUnknown))
+                    answers
+                    |> Option.map (fun answers ->
+                        let first = ScalarExpr.Function(ScalarFunction.ListPosition, [ answers; isFalse ], LogicalTypes.Int64)
+                        ScalarExpr.Coalesce [ ScalarExpr.Binary(BinaryOp.Subtract, first, int64 1L); lengthOf list ]))
+        // Of a list filtered by a predicate that may fail the first item: the list, and where in it that item is.
+        let firstWhere (target: Expression) =
+            match target with
+            | MethodCall(m, null, [ source; AsLambda lam ]) when m.Name = "Where" && m.DeclaringType = typeof<System.Linq.Enumerable> && takesEveryListFunction () && isListContainer source.Type ->
+                if ofNumbered lam |> Option.exists ScalarExprOps.raises then
+                    elementsOf source
+                    |> Option.bind (fun list ->
+                        before list lam (fun holds -> ScalarExpr.Conditional(ScalarExpr.Coalesce [ holds; isFalse ], isFalse, ScalarExpr.Literal(LiteralValue.Bool true)))
+                        |> Option.map (fun index -> list, index))
+                else None
+            | _ -> None
+        // The item there is, or where `isMissing` the value given (None: the default of the items' type).
+        let itemOr (element: Type) (isMissing: ScalarExpr) (item: ScalarExpr) (otherwise: Expression option) =
+            let struct (_, optional) = ClrTypeHelper.GetOptionalInfo element
+            match otherwise with
+            // (An item that is not there is null.)
+            | None when NullSemantics.isNullableClrType element || optional <> OptionalKind.None -> Some item
+            // No list at all is no empty one: its item is null, as `First()` of it is.
+            | None when ClrTypeHelper.IsScalarType element && not element.IsEnum ->
+                eval ctx (Expression.Constant(Activator.CreateInstance element, element)) |> Option.map (fun value -> ScalarExpr.Conditional(isMissing, value, item))
+            | None -> None
+            | Some given -> t1 given |> Option.map (fun value -> ScalarExpr.Conditional(isMissing, value, item))
+        // (An index below 0 names no item.)
+        let single (list: ScalarExpr) = itemAt list (ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, lengthOf list, int64 1L), int64 0L, int64 -1L))
+        // The list of what a function gives for each item. A key of an enum is its number, by which .NET orders them.
+        let keysOf (target: Expression) (lam: LambdaExpression) =
+            let core = ClrTypeHelper.UnwrapCoreType lam.ReturnType
+            let body =
+                if not core.IsEnum then lam.Body
+                else
+                    let number = Enum.GetUnderlyingType core
+                    Expression.Convert(lam.Body, (if core = lam.ReturnType then number else typedefof<Nullable<_>>.MakeGenericType number))
+            Expression.Call(typeof<System.Linq.Enumerable>, "Select", [| lam.Parameters.[0].Type; body.Type |], target, Expression.Lambda(body, lam.Parameters)) :> Expression
+        // (.NET's LongCount is a long.)
+        let counted = if expr.Type = typeof<int64> then LogicalTypes.Int64 else LogicalTypes.Int32
+
         match invocation with
         | ListLen target when StringTemporalTranslator.isTextChars (textOf target) -> lengthOfText target
         | ListAny(target, None) when StringTemporalTranslator.isTextChars (textOf target) ->
@@ -594,7 +721,7 @@ module internal ListTranslator =
         | other when StringTemporalTranslator.isTextChars (textOf (targetOf other)) && not (readsCharacters other) -> None
         // C# Length / Count are ints (the engine counts in u32, which cannot be negated).
         | ListLen target ->
-            elementsOf target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
+            elementsOf target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), counted, false))
         | ListContains(target, itemExpr) ->
             match elementsAnd target itemExpr with
             | Some(t, item) -> Some(ScalarExpr.Function(ScalarFunction.ListContains(NullSemantics.nullKeysMatch ()), [ t; item ], LogicalTypes.Boolean))
@@ -620,8 +747,9 @@ module internal ListTranslator =
             elementsAnd target indexExpr
             |> Option.map (fun (t, idx) -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; idx ], LogicalType.Unknown))
         | ListFirst target ->
-            elementsOf target
-            |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; ScalarExpr.Literal(LiteralValue.Int32 0) ], LogicalType.Unknown))
+            match firstWhere target with
+            | Some(list, index) -> Some(itemAt list index)
+            | None -> elementsOf target |> Option.map (fun t -> itemAt t (ScalarExpr.Literal(LiteralValue.Int32 0)))
         | ListLast target ->
             elementsOf target
             |> Option.map (fun t ->
@@ -631,30 +759,21 @@ module internal ListTranslator =
         | ListItemOr(target, place, otherwise) ->
             option {
                 let! element = Option.ofObj (ClrTypeHelper.TryGetEnumerableElementType (unwrapSpanOrArray target).Type)
-                let! list = elementsOf target
-                let number (n: int64) = ScalarExpr.Literal(LiteralValue.Int64 n)
-                let length = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ list ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
+                let found = match place with ListPlace.First -> firstWhere target | _ -> None
+                let! list = match found with Some(list, _) -> Some list | None -> elementsOf target
+                let length = lengthOf list
                 let! index, isMissing =
                     match place with
-                    | ListPlace.First -> Some(number 0L, ScalarExpr.Binary(BinaryOp.Eq, length, number 0L))
-                    | ListPlace.Last -> Some(ScalarExpr.Binary(BinaryOp.Subtract, length, number 1L), ScalarExpr.Binary(BinaryOp.Eq, length, number 0L))
+                    | ListPlace.First ->
+                        match found with
+                        | Some(_, index) -> Some(index, ScalarExpr.Binary(BinaryOp.Eq, index, length))
+                        | None -> Some(int64 0L, ScalarExpr.Binary(BinaryOp.Eq, length, int64 0L))
+                    | ListPlace.Last -> Some(ScalarExpr.Binary(BinaryOp.Subtract, length, int64 1L), ScalarExpr.Binary(BinaryOp.Eq, length, int64 0L))
                     | ListPlace.At index ->
                         t1 index
                         |> Option.map (fun i ->
-                            i, ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Binary(BinaryOp.Lt, i, number 0L), ScalarExpr.Binary(BinaryOp.GtEq, i, length)))
-                let item = ScalarExpr.Function(ScalarFunction.ListGet, [ list; index ], LogicalType.Unknown)
-                let struct (_, optional) = ClrTypeHelper.GetOptionalInfo element
-                match otherwise with
-                // (An item that is not there is null.)
-                | None when NullSemantics.isNullableClrType element || optional <> OptionalKind.None -> return item
-                // No list at all is no empty one: its item is null, as `First()` of it is.
-                | None when ClrTypeHelper.IsScalarType element && not element.IsEnum ->
-                    let! value = eval ctx (Expression.Constant(Activator.CreateInstance element, element))
-                    return ScalarExpr.Conditional(isMissing, value, item)
-                | None -> return! None
-                | Some given ->
-                    let! value = t1 given
-                    return ScalarExpr.Conditional(isMissing, value, item)
+                            i, ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Binary(BinaryOp.Lt, i, int64 0L), ScalarExpr.Binary(BinaryOp.GtEq, i, length)))
+                return! itemOr element isMissing (itemAt list index) otherwise
             }
         // .NET's Sum of int and long items is checked: the items are summed in a type that holds every such sum (Int64 for
         // int, DECIMAL(38,0) for long) and the total narrowed back by CheckedNarrow, as a group's Sum is (SEMANTICS.md,
@@ -780,10 +899,57 @@ module internal ListTranslator =
                 |> Option.filter (LogicalPlanOps.subqueryReadsElement >> not)
                 |> Option.map (fun condition ->
                     let ones = ScalarExpr.Cast(ScalarExpr.Coalesce [ condition; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Int32, false)
-                    let counted = ScalarExpr.Function(ScalarFunction.ListSum, [ ScalarExpr.Function(ScalarFunction.ListEval, [ t; ones ], LogicalTypes.ListOfUnknown) ], LogicalType.Unknown)
-                    ScalarExpr.Cast(counted, LogicalTypes.Int32, false))
+                    let held = ScalarExpr.Function(ScalarFunction.ListSum, [ ScalarExpr.Function(ScalarFunction.ListEval, [ t; ones ], LogicalTypes.ListOfUnknown) ], LogicalType.Unknown)
+                    ScalarExpr.Cast(held, counted, false))
             | None -> None
         | ListCount _ -> None
+
+        | ListSingle target -> elementsOf target |> Option.map single
+        | ListSingleOr(target, otherwise) ->
+            match Option.ofObj (ClrTypeHelper.TryGetEnumerableElementType target.Type), elementsOf target with
+            | Some element, Some list -> itemOr element (ScalarExpr.Binary(BinaryOp.Eq, lengthOf list, int64 0L)) (single list) otherwise
+            | _ -> None
+        | ListWhile(target, lam, skipped) ->
+            elementsOf target
+            |> Option.bind (fun list ->
+                before list lam (fun holds -> ScalarExpr.Coalesce [ holds; isFalse ])
+                |> Option.map (fun count ->
+                    if skipped then ScalarExpr.Function(ScalarFunction.ListSlice, [ list; count; int64 Int64.MaxValue ], LogicalTypes.ListOfUnknown)
+                    else ScalarExpr.Function(ScalarFunction.ListHead, [ list; count ], LogicalTypes.ListOfUnknown)))
+        // The item at the place of the least key, by the rule of a list's Min and Max (a NaN the least, nulls passed over): where every key is null, that is
+        // the first item, as in .NET.
+        | ListExtremeBy(target, lam, greatest) ->
+            let keys = keysOf target lam
+            match elementsOf target, eval ctx keys, translateListInvocation eval ctx keys (if greatest then ListMax keys else ListMin keys) with
+            | Some list, Some keys, Some extreme ->
+                Some(itemAt list (ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Function(ScalarFunction.ListPosition, [ keys; extreme ], LogicalTypes.Int64), int64 1L)))
+            | _ -> None
+        | ListUniqueBy(target, lam) ->
+            match elementsOf target, eval ctx (keysOf target lam) with
+            | Some list, Some keys -> Some(ScalarExpr.Function(ScalarFunction.ListUniqueBy, [ list; keys ], LogicalTypes.ListOfUnknown))
+            | _ -> None
+        | ListZipped(targets, selector) ->
+            let lists = targets |> List.choose listOrWritten
+            if lists.Length < targets.Length then None
+            else
+                let names = [ for i in 1 .. lists.Length -> $"Item{i}" ]
+                // A null list beside another has no items there, and .NET no answer: a null count, which one of them has, leaves no list.
+                let counts = lists |> List.map lengthOf |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Add, a, b))
+                let zipped = ScalarExpr.Function(ScalarFunction.ListHead, [ sideBySide (List.zip names lists); counts ], LogicalTypes.ListOfUnknown)
+                match selector with
+                | None -> Some zipped
+                | Some lam ->
+                    ofParts [ for name in names -> ScalarExprOps.foldPart name LogicalType.Unknown ] lam
+                    |> Option.map (fun made -> ScalarExpr.Function(ScalarFunction.ListEval, [ zipped; made ], LogicalTypes.ListOfUnknown))
+
+        | ListSelect(target, lam) when lam.Parameters.Count = 2 ->
+            Option.map2 (fun list made -> ScalarExpr.Function(ScalarFunction.ListEval, [ numbered list; made ], LogicalTypes.ListOfUnknown)) (elementsOf target) (ofNumbered lam)
+        | ListWhere(target, lam) when lam.Parameters.Count = 2 ->
+            Option.map2
+                (fun list condition ->
+                    let kept = ScalarExpr.Function(ScalarFunction.ListFilter, [ numbered list; condition ], LogicalTypes.ListOfUnknown)
+                    ScalarExpr.Function(ScalarFunction.ListEval, [ kept; itemPart ], LogicalTypes.ListOfUnknown))
+                (elementsOf target) (ofNumbered lam)
 
         | ListSelect(target, lam) when lam.Parameters.Count = 1 ->
             match elementsOf target with
