@@ -32,7 +32,7 @@ internal static class AwsCredentialSources
         endpoint = endpoint.TrimEnd('/');
         return new(async (async, ct) =>
         {
-            using StoreResponse tokenResponse = await TokenSources.SendToMachineAsync(() =>
+            using HttpAnswer tokenResponse = await TokenSources.SendToMachineAsync(() =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Put, $"{endpoint}/latest/api/token");
                 request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token-ttl-seconds", "600");
@@ -50,11 +50,11 @@ internal static class AwsCredentialSources
                 if (token is not null) request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token", token);
                 return request;
             }
-            using StoreResponse roleResponse = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/"), retry, alsoRetry: null,
+            using HttpAnswer roleResponse = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/"), retry, alsoRetry: null,
                 metadata: true, http, async, ct).ConfigureAwait(false);
             if (!roleResponse.IsSuccess) throw Failure(roleResponse, "find the instance's role in the instance metadata service");
             string role = Encoding.UTF8.GetString(roleResponse.Body);
-            using StoreResponse credentials = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/{role}"), retry, alsoRetry: null,
+            using HttpAnswer credentials = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/{role}"), retry, alsoRetry: null,
                 metadata: true, http, async, ct).ConfigureAwait(false);
             if (!credentials.IsSuccess) throw Failure(credentials, "get the instance role's credentials");
             return FromJson(credentials.Body, "the instance metadata service");
@@ -65,7 +65,7 @@ internal static class AwsCredentialSources
     public static CachedCredential<AwsCredential> Task(string url, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
         new(async (async, ct) =>
         {
-            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retry, alsoRetry: null,
+            using HttpAnswer response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retry, alsoRetry: null,
                 metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "get the task role's credentials");
             return FromJson(response.Body, "the container credentials endpoint");
@@ -76,7 +76,7 @@ internal static class AwsCredentialSources
         new(async (async, ct) =>
         {
             string token = TokenSources.ReadTokenFile(tokenFile, "EKS Pod Identity token").TrimEnd('\r', '\n');
-            using StoreResponse response = await HttpTransport.SendAsync(() =>
+            using HttpAnswer response = await HttpTransport.SendAsync(() =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.TryAddWithoutValidation("Authorization", token);
@@ -115,14 +115,14 @@ internal static class AwsCredentialSources
                 new("WebIdentityToken", token),
             };
             string url = PercentEncoding.AppendQuery(endpoint, query);
-            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, url), retry, alsoRetry: null,
+            using HttpAnswer response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, url), retry, alsoRetry: null,
                 metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "assume the role with the web identity token");
             return FromStsXml(response.Body);
         }, clock: clock) { Origin = $"web identity {roleArn} at {endpoint}" };
 
     /// <summary>A refused credential request: its status and what the service said (STS: the error's Code and Message; the metadata services: their text).</summary>
-    private static StorageException Failure(StoreResponse response, string what)
+    private static StorageException Failure(HttpAnswer response, string what)
     {
         // STS answers an error document; the metadata services answer text.
         var (code, message) = StoreXml.Error(response.Body);

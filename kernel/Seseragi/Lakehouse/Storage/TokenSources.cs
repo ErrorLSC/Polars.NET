@@ -79,7 +79,7 @@ internal static class TokenSources
     /// A refused token request: its status and the OAuth error (the first line of <c>error_description</c>, else
     /// <c>error</c>), or the start of the answer's text when it is not JSON.
     /// </summary>
-    public static StorageException OAuthFailure(StoreResponse response, string what)
+    public static StorageException OAuthFailure(HttpAnswer response, string what)
     {
         ReadOnlySpan<byte> body = response.Body;
         string? said = OAuthError(body) switch
@@ -134,7 +134,7 @@ internal static class TokenSources
     /// that cannot be reached is a <see cref="StorageException"/> that says <paramref name="unreachable"/> (no
     /// credentials are configured, and the machine is not on that cloud).
     /// </summary>
-    public static async ValueTask<StoreResponse> SendToMachineAsync(
+    public static async ValueTask<HttpAnswer> SendToMachineAsync(
         Func<HttpRequestMessage> request, string unreachable, RetrySettings retry, HttpOptions? http, bool async, CancellationToken cancellationToken)
     {
         try

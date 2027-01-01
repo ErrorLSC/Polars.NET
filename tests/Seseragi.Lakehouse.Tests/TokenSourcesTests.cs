@@ -2,8 +2,8 @@ using System.Buffers;
 using System.Net;
 using System.Text;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage;
-using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -54,7 +54,7 @@ public class TokenSourcesTests
         var body = new NativeBufferWriter(16); // the answer owns it
         body.Write(Encoding.UTF8.GetBytes(answer));
         using var message = new HttpResponseMessage(HttpStatusCode.BadRequest);
-        using var response = new StoreResponse(HttpStatusCode.BadRequest, message.Headers, message.Content.Headers, body, retried: false);
+        using var response = new HttpAnswer(HttpStatusCode.BadRequest, message.Headers, message.Content.Headers, body, retried: false);
         Assert.Equal($"Failed to get a token: HTTP 400{said}", TokenSources.OAuthFailure(response, "get a token").Message);
     }
 }

@@ -60,7 +60,7 @@ internal sealed class GcsClient : ObjectStoreClient
     }
 
     /// <summary>Sends a request to <paramref name="url"/> and reads its whole answer.</summary>
-    private async ValueTask<StoreResponse> SendToAsync(
+    private async ValueTask<HttpAnswer> SendToAsync(
         HttpMethod method, string url, Dictionary<string, string>? headers, ReadOnlyMemory<byte>? body, bool async, CancellationToken cancellationToken)
     {
         string? token = await TokenAsync(method, async, cancellationToken).ConfigureAwait(false);
@@ -69,7 +69,7 @@ internal sealed class GcsClient : ObjectStoreClient
     }
 
     /// <summary>Sends a request to the JSON API (<paramref name="pathAndQuery"/> below the base URL) and reads its whole answer.</summary>
-    private ValueTask<StoreResponse> SendAsync(
+    private ValueTask<HttpAnswer> SendAsync(
         HttpMethod method, string pathAndQuery, Dictionary<string, string>? headers, ReadOnlyMemory<byte>? body, bool async, CancellationToken cancellationToken) =>
         SendToAsync(method, _baseUrl + pathAndQuery, headers, body, async, cancellationToken);
 
@@ -122,7 +122,7 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <summary>What the requests' credentials come from, for messages.</summary>
     private string CredentialOrigin => _token is null ? "none: the requests go unsigned (skip_signature)" : _token.Origin;
 
-    protected override StorageException Failure(StoreResponse response, string what)
+    protected override StorageException Failure(HttpAnswer response, string what)
     {
         string? reason = null, message = null;
         ReadOnlySpan<byte> body = response.Body;
@@ -162,7 +162,7 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask<ObjectInfo?> HeadAsync(string key, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
+        using HttpAnswer response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
         if (response.Status == HttpStatusCode.NotFound) return null;
         if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
         return Parsed(() => ReadObject(response.Body, JsonFields.Root(response.Body)), $"reading the properties of '{key}' in gs://{_bucket}");
@@ -171,7 +171,7 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask<bool> GetAsync(string key, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key) + "?alt=media", null, null, async, cancellationToken)
+        using HttpAnswer response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key) + "?alt=media", null, null, async, cancellationToken)
             .ConfigureAwait(false);
         if (response.Status == HttpStatusCode.NotFound) return false;
         if (!response.IsSuccess) throw Failure(response, $"read '{key}'");
@@ -198,7 +198,7 @@ internal sealed class GcsClient : ObjectStoreClient
         // A suffix range: the end of the object and, in Content-Range, its size, in one request.
         var range = new Dictionary<string, string> { ["Range"] = $"bytes=-{length}" };
         var (answer, generation) = await SendAsync(ObjectPath(_bucket, key) + "?alt=media", range,
-            static async (r, a, ct) => (await HttpTransport.BufferAsync(r, retried: false, a, ct).ConfigureAwait(false), Generation(r)),
+            static async (r, a, ct) => (await HttpSender.BufferAsync(r, retried: false, a, ct).ConfigureAwait(false), Generation(r)),
             async, cancellationToken).ConfigureAwait(false);
         return await SuffixTailAsync(answer, generation, key, length, async, cancellationToken).ConfigureAwait(false);
     }
@@ -213,7 +213,7 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask<bool> PutIfAbsentAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Post, UploadPath(key, ifAbsent: true), null, content, async, cancellationToken)
+        using HttpAnswer response = await SendAsync(HttpMethod.Post, UploadPath(key, ifAbsent: true), null, content, async, cancellationToken)
             .ConfigureAwait(false);
         if (response.IsSuccess) return true;
         if (response.Status == HttpStatusCode.PreconditionFailed)
@@ -228,7 +228,7 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask PutAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Post, UploadPath(key, ifAbsent: false), null, content, async, cancellationToken)
+        using HttpAnswer response = await SendAsync(HttpMethod.Post, UploadPath(key, ifAbsent: false), null, content, async, cancellationToken)
             .ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"write '{key}'");
     }
@@ -247,7 +247,7 @@ internal sealed class GcsClient : ObjectStoreClient
         if (create)
         {
             List<KeyValuePair<string, string>> query = [new("uploadType", "resumable"), new("name", key), new("ifGenerationMatch", "0")];
-            using StoreResponse started = await SendToAsync(HttpMethod.Post, $"{_baseUrl}/upload/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}",
+            using HttpAnswer started = await SendToAsync(HttpMethod.Post, $"{_baseUrl}/upload/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}",
                 new() { ["Content-Type"] = "", ["X-Upload-Content-Type"] = "application/octet-stream" }, ReadOnlyMemory<byte>.Empty,
                 async, cancellationToken).ConfigureAwait(false);
             if (!started.IsSuccess) throw Failure(started, $"start an upload of '{key}'");
@@ -256,7 +256,7 @@ internal sealed class GcsClient : ObjectStoreClient
             return new GcsResumableUpload(this, key, session);
         }
 
-        using StoreResponse response = await SendToAsync(HttpMethod.Post, XmlObjectUrl(key) + "?uploads", null, ReadOnlyMemory<byte>.Empty,
+        using HttpAnswer response = await SendToAsync(HttpMethod.Post, XmlObjectUrl(key) + "?uploads", null, ReadOnlyMemory<byte>.Empty,
             async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"start an upload of '{key}'");
         string uploadId = StoreXml.FirstText(response.Body, "UploadId")
@@ -274,7 +274,7 @@ internal sealed class GcsClient : ObjectStoreClient
         public override async ValueTask<UploadedPart> PutPartAsync(int index, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(index);
-            using StoreResponse response = await client.SendToAsync(HttpMethod.Put, Url(index), null, content, async, cancellationToken).ConfigureAwait(false);
+            using HttpAnswer response = await client.SendToAsync(HttpMethod.Put, Url(index), null, content, async, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccess) throw client.Failure(response, $"upload part {index + 1} of '{Key}'");
             string etag = response.Header("ETag")
                 ?? throw new StorageException($"Failed to upload part {index + 1} of '{Key}': the answer has no ETag.", response.Status);
@@ -302,7 +302,7 @@ internal sealed class GcsClient : ObjectStoreClient
             }
             body.Append("</CompleteMultipartUpload>");
             // A completion sent again after its answer was lost is answered as the first one was.
-            using StoreResponse response = await client.SendToAsync(HttpMethod.Post, Url(), new() { ["Content-Type"] = "application/xml" },
+            using HttpAnswer response = await client.SendToAsync(HttpMethod.Post, Url(), new() { ["Content-Type"] = "application/xml" },
                 System.Text.Encoding.UTF8.GetBytes(body.ToString()), async, cancellationToken).ConfigureAwait(false);
             if (response.IsSuccess) return true;
             throw client.Failure(response, $"complete the upload of '{Key}'");
@@ -310,7 +310,7 @@ internal sealed class GcsClient : ObjectStoreClient
 
         public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
         {
-            using StoreResponse response = await client.SendToAsync(HttpMethod.Delete, Url(), null, null, async, cancellationToken).ConfigureAwait(false);
+            using HttpAnswer response = await client.SendToAsync(HttpMethod.Delete, Url(), null, null, async, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw client.Failure(response, $"abort the upload of '{Key}'");
         }
     }
@@ -356,7 +356,7 @@ internal sealed class GcsClient : ObjectStoreClient
             for (int stalls = 0; ;)
             {
                 string range = data.IsEmpty ? $"bytes */{size}" : $"bytes {_offset}-{_offset + data.Length - 1}/{size}";
-                using StoreResponse response = await client.SendToAsync(HttpMethod.Put, session, new() { ["Content-Range"] = range }, data,
+                using HttpAnswer response = await client.SendToAsync(HttpMethod.Put, session, new() { ["Content-Range"] = range }, data,
                     async, cancellationToken).ConfigureAwait(false);
                 switch ((int)response.Status)
                 {
@@ -409,7 +409,7 @@ internal sealed class GcsClient : ObjectStoreClient
         public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
         {
             // A cancelled session answers 499; one that finished or expired, 404 or 410.
-            using StoreResponse response = await client.SendToAsync(HttpMethod.Delete, session, null, null, async, cancellationToken).ConfigureAwait(false);
+            using HttpAnswer response = await client.SendToAsync(HttpMethod.Delete, session, null, null, async, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccess && (int)response.Status is not (499 or 404 or 410)) throw client.Failure(response, $"abort the upload of '{Key}'");
         }
     }
@@ -417,7 +417,7 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Delete, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
+        using HttpAnswer response = await SendAsync(HttpMethod.Delete, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"delete '{key}'");
     }
 
@@ -432,7 +432,7 @@ internal sealed class GcsClient : ObjectStoreClient
         if (startAfter is not null) query.Add(new("startOffset", startAfter));
         if (token is not null) query.Add(new("pageToken", token));
 
-        using StoreResponse response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}", null, null,
+        using HttpAnswer response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}", null, null,
             async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
         return Parsed(() => ParseListing(response.Body), $"listing '{prefix}' in gs://{_bucket}");

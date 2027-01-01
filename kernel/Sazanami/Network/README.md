@@ -13,7 +13,7 @@ Look here before writing a retry loop, a backoff or a request limiter of your ow
 | How failed requests are retried | `RetrySettings` (`Default`) |
 | The waits of one request's retries, outside `HttpSender` | `Backoff` (`CanRetry`, `Wait` / `WaitAsync`) |
 | The wait before a whole operation is tried again (a commit that lost to another writer) | `Backoff.Doubling` |
-| An answer's body read whole into native memory | `HttpSender.ReadBody` / `ReadBodyAsync` |
+| An answer's body read whole into native memory | `HttpSender.ReadBody` / `ReadBodyAsync`; with its status and headers, `BufferAsync` |
 | A failure the answer decided, never to be retried | `HttpAnswerException` (or `FileNotFoundException`) |
 | At most a number of requests at once, let in by order | `RequestGate` (`Enter` / `EnterAsync` → `Lease`) |
 | A URL path or query value percent-encoded (strict, as `Uri.EscapeDataString`, `/` or `=` kept on request; returned as it is when nothing needs it); a query string of pairs, or added to a URL; a path quoted as `java.net.URI` quotes one (Spark's Delta log paths) | `PercentEncoding` (`Encode`, `Query`, `AppendQuery`, `JavaUriPath`) |

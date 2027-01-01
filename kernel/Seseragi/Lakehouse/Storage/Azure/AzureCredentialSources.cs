@@ -58,7 +58,7 @@ internal static class AzureCredentialSources
     {
         form.Add(new("scope", StorageScope));
         form.Add(new("grant_type", "client_credentials"));
-        using StoreResponse response = await HttpTransport.SendAsync(() =>
+        using HttpAnswer response = await HttpTransport.SendAsync(() =>
         {
             var request = new HttpRequestMessage(HttpMethod.Post, tokenUrl) { Content = new FormUrlEncodedContent(form) };
             request.Headers.TryAddWithoutValidation("Accept", "application/json");
@@ -86,7 +86,7 @@ internal static class AzureCredentialSources
 
         return new(async (async, ct) =>
         {
-            using StoreResponse response = await TokenSources.SendToMachineAsync(() =>
+            using HttpAnswer response = await TokenSources.SendToMachineAsync(() =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.TryAddWithoutValidation("metadata", "true");

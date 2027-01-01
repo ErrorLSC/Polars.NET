@@ -64,10 +64,10 @@ internal sealed class S3Client : ObjectStoreClient
     /// Sends a request and reads its whole answer. An answer <paramref name="retryAnswer"/> rejects is sent again like a
     /// network failure (S3 can answer a completion with 200 and an error document).
     /// </summary>
-    private async ValueTask<StoreResponse> SendAsync(
+    private async ValueTask<HttpAnswer> SendAsync(
         HttpMethod method, string path, IReadOnlyList<KeyValuePair<string, string>>? query, IReadOnlyDictionary<string, string>? extraHeaders,
         ReadOnlyMemory<byte>? body, bool async, CancellationToken cancellationToken, Func<HttpStatusCode, bool>? alsoRetry = null,
-        Func<StoreResponse, bool>? retryAnswer = null)
+        Func<HttpAnswer, bool>? retryAnswer = null)
     {
         // Fetched once per request, outside the retried part: a credential source reports its own failures.
         AwsCredential? credential = _credential is null ? null : await _credential.GetAsync(async, cancellationToken).ConfigureAwait(false);
@@ -78,7 +78,7 @@ internal sealed class S3Client : ObjectStoreClient
         }
         return await HttpTransport.SendAsync(Request(method, path, query, extraHeaders, body, credential), async (response, retried, a, ct) =>
         {
-            StoreResponse answer = await HttpTransport.BufferAsync(response, retried, a, ct).ConfigureAwait(false);
+            HttpAnswer answer = await HttpSender.BufferAsync(response, retried, a, ct).ConfigureAwait(false);
             if (retryAnswer(answer))
             {
                 using (answer) throw new IOException($"The store answered {(int)answer.Status} with an error: {Failure(answer, "complete the upload").Message}");
@@ -147,7 +147,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <summary>What the requests' credentials come from, for messages.</summary>
     private string CredentialOrigin => _credential is null ? "none: the requests go unsigned (skip_signature)" : _credential.Origin;
 
-    protected override StorageException Failure(StoreResponse response, string what)
+    protected override StorageException Failure(HttpAnswer response, string what)
     {
         var (code, message) = StoreXml.Error(response.Body);
         string detail = code is null ? "" : $": {code}" + (message is null ? "" : $" ({message})");
@@ -158,7 +158,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask<ObjectInfo?> HeadAsync(string key, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Head, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
+        using HttpAnswer response = await SendAsync(HttpMethod.Head, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
             .ConfigureAwait(false);
         if (response.Status == HttpStatusCode.NotFound) return null;
         if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
@@ -168,7 +168,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask<bool> GetAsync(string key, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Get, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
+        using HttpAnswer response = await SendAsync(HttpMethod.Get, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
             .ConfigureAwait(false);
         if (response.Status == HttpStatusCode.NotFound) return false;
         if (!response.IsSuccess) throw Failure(response, $"read '{key}'");
@@ -194,7 +194,7 @@ internal sealed class S3Client : ObjectStoreClient
         if (length == 0) return await PropertiesTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
         // A suffix range: the end of the object and, in Content-Range, its size, in one request.
         var (answer, etag) = await SendAsync(HttpMethod.Get, ObjectPath(key), With(_headers.Read, ("range", $"bytes=-{length}")),
-            static async (r, a, ct) => (await HttpTransport.BufferAsync(r, retried: false, a, ct).ConfigureAwait(false), r.Headers.ETag?.ToString()),
+            static async (r, a, ct) => (await HttpSender.BufferAsync(r, retried: false, a, ct).ConfigureAwait(false), r.Headers.ETag?.ToString()),
             async, cancellationToken).ConfigureAwait(false);
         return await SuffixTailAsync(answer, etag, key, length, async, cancellationToken).ConfigureAwait(false);
     }
@@ -203,7 +203,7 @@ internal sealed class S3Client : ObjectStoreClient
     public override async ValueTask<bool> PutIfAbsentAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         // 409: S3 is completing another conditional write of the key; asking again settles who won.
-        using StoreResponse response = await SendAsync(HttpMethod.Put, ObjectPath(key), null, With(_headers.Put, ("if-none-match", "*")), content,
+        using HttpAnswer response = await SendAsync(HttpMethod.Put, ObjectPath(key), null, With(_headers.Put, ("if-none-match", "*")), content,
             async, cancellationToken, alsoRetry: static status => status == HttpStatusCode.Conflict).ConfigureAwait(false);
         if (response.IsSuccess) return true;
         if (response.Status is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotModified)
@@ -225,7 +225,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask PutAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Put, ObjectPath(key), null, With(_headers.Put), content, async, cancellationToken)
+        using HttpAnswer response = await SendAsync(HttpMethod.Put, ObjectPath(key), null, With(_headers.Put), content, async, cancellationToken)
             .ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"write '{key}'");
     }
@@ -234,7 +234,7 @@ internal sealed class S3Client : ObjectStoreClient
     public override async ValueTask<ObjectUpload> StartUploadAsync(string key, bool create, bool async, CancellationToken cancellationToken)
     {
         // Encryption settings are given when the upload starts (customer keys again with every part).
-        using StoreResponse response = await SendAsync(HttpMethod.Post, ObjectPath(key), [new("uploads", "")], With(_headers.Put),
+        using HttpAnswer response = await SendAsync(HttpMethod.Post, ObjectPath(key), [new("uploads", "")], With(_headers.Put),
             ReadOnlyMemory<byte>.Empty, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"start an upload of '{key}'");
         string uploadId = StoreXml.FirstText(response.Body, "UploadId")
@@ -257,7 +257,7 @@ internal sealed class S3Client : ObjectStoreClient
         public override async ValueTask<UploadedPart> PutPartAsync(int index, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(index);
-            using StoreResponse response = await client.SendAsync(HttpMethod.Put, Path, Query(index), With(client._headers.Read), content,
+            using HttpAnswer response = await client.SendAsync(HttpMethod.Put, Path, Query(index), With(client._headers.Read), content,
                 async, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccess) throw client.Failure(response, $"upload part {index + 1} of '{Key}'");
             string etag = response.Header("ETag")
@@ -286,7 +286,7 @@ internal sealed class S3Client : ObjectStoreClient
             // 409 is not asked again: S3 answers it when another operation on the key (a delete) runs beside the
             // completion, and every later completion of this upload is 409 too (the upload stays, unusable: AWS says to
             // upload again). Conditional completions racing each other get one 200 and 412s (AWS, 2026-12-12).
-            using StoreResponse response = await client.SendAsync(HttpMethod.Post, Path, Query(), headers,
+            using HttpAnswer response = await client.SendAsync(HttpMethod.Post, Path, Query(), headers,
                 System.Text.Encoding.UTF8.GetBytes(body.ToString()), async, cancellationToken,
                 retryAnswer: static answer => answer.Status == HttpStatusCode.OK && StoreXml.IsError(answer.Body)).ConfigureAwait(false);
             if (response.IsSuccess) return true;
@@ -319,7 +319,7 @@ internal sealed class S3Client : ObjectStoreClient
         /// <summary>Whether the store no longer knows the upload (completed or aborted).</summary>
         private async ValueTask<bool> GoneAsync(bool async, CancellationToken cancellationToken)
         {
-            using StoreResponse response = await client.SendAsync(HttpMethod.Get, Path, [.. Query(), new("max-parts", "1")], With(client._headers.Read),
+            using HttpAnswer response = await client.SendAsync(HttpMethod.Get, Path, [.. Query(), new("max-parts", "1")], With(client._headers.Read),
                 null, async, cancellationToken).ConfigureAwait(false);
             if (response.Status == HttpStatusCode.NotFound) return true;
             if (response.IsSuccess) return false;
@@ -328,7 +328,7 @@ internal sealed class S3Client : ObjectStoreClient
 
         public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
         {
-            using StoreResponse response = await client.SendAsync(HttpMethod.Delete, Path, Query(), null, null, async, cancellationToken).ConfigureAwait(false);
+            using HttpAnswer response = await client.SendAsync(HttpMethod.Delete, Path, Query(), null, null, async, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw client.Failure(response, $"abort the upload of '{Key}'");
         }
     }
@@ -336,7 +336,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken)
     {
-        using StoreResponse response = await SendAsync(HttpMethod.Delete, ObjectPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
+        using HttpAnswer response = await SendAsync(HttpMethod.Delete, ObjectPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"delete '{key}'");
     }
 
@@ -354,7 +354,7 @@ internal sealed class S3Client : ObjectStoreClient
         if (startAfter is not null) query.Add(new("start-after", startAfter));
         if (token is not null) query.Add(new("continuation-token", token));
 
-        using StoreResponse response = await SendAsync(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query, null, null, async, cancellationToken)
+        using HttpAnswer response = await SendAsync(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query, null, null, async, cancellationToken)
             .ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
         return Parsed(() => ParseListing(response.Body, prefix), $"listing '{prefix}' in {_origin}{_basePath}");

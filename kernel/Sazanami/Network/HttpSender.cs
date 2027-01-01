@@ -195,7 +195,8 @@ internal sealed class HttpSender(HttpClient client, RetrySettings retry)
         _ => null,
     };
 
-    private static async ValueTask<HttpAnswer> BufferAsync(HttpResponseMessage response, bool retried, bool async, CancellationToken cancellationToken) =>
+    /// <summary>An answer with its body read, in either mode: for a reader that wants the whole of it after all.</summary>
+    internal static async ValueTask<HttpAnswer> BufferAsync(HttpResponseMessage response, bool retried, bool async, CancellationToken cancellationToken) =>
         new(response.StatusCode, response.Headers, response.Content.Headers, await ReadBodyAsync(response, async, cancellationToken).ConfigureAwait(false), retried);
 
     /// <summary>An answer's whole body in native memory (none for a HEAD, or an empty body); the caller disposes it.</summary>

@@ -18,7 +18,7 @@ internal static class BucketRegions
         if (Known.TryGetValue(bucket, out string? region)) return region;
         try
         {
-            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Head, $"https://{bucket}.s3.amazonaws.com"),
+            using HttpAnswer response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Head, $"https://{bucket}.s3.amazonaws.com"),
                 retry, alsoRetry: null, metadata: false, http, async, cancellationToken).ConfigureAwait(false);
             region = response.Header("x-amz-bucket-region");
         }

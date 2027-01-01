@@ -2,8 +2,8 @@ using System.Buffers;
 using System.Net;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage;
 
@@ -34,7 +34,7 @@ internal abstract class ObjectStoreClient
     }
 
     /// <summary>The error of a refused request: the store, its status and what it said, <paramref name="what"/> was asked.</summary>
-    protected abstract StorageException Failure(StoreResponse response, string what);
+    protected abstract StorageException Failure(HttpAnswer response, string what);
 
     /// <summary>What <paramref name="read"/> reads of a store's answer; an answer not of the form it reads is a <see cref="StorageException"/> naming it.</summary>
     protected static T Parsed<T>(Func<T> read, string what)
@@ -136,9 +136,9 @@ internal abstract class ObjectStoreClient
     /// <c>Content-Range</c> the store writes in another form).
     /// </summary>
     protected async ValueTask<FileTail?> SuffixTailAsync(
-        StoreResponse answer, string? version, string key, int length, bool async, CancellationToken cancellationToken)
+        HttpAnswer answer, string? version, string key, int length, bool async, CancellationToken cancellationToken)
     {
-        using (StoreResponse response = answer)
+        using (HttpAnswer response = answer)
         {
             if (response.Status == System.Net.HttpStatusCode.NotFound) return null;
             if (response.Status != System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
@@ -183,7 +183,7 @@ internal abstract class ObjectStoreClient
     /// The tail in an answer's body: the body itself, taken from the answer (no copy), when the tail is all of it; else
     /// (the whole object sent) a copy of the tail, the body left to the answer.
     /// </summary>
-    private static FileTail Tail(StoreResponse response, Range tail, long size, string? version)
+    private static FileTail Tail(HttpAnswer response, Range tail, long size, string? version)
     {
         var (start, count) = tail.GetOffsetAndLength(response.Body.Length);
         if (count == 0) return new FileTail(default, size, version);
@@ -205,7 +205,7 @@ internal abstract class ObjectStoreClient
     /// a store (or an emulator) that does not check the condition is checked here.
     /// </summary>
     internal static async ValueTask<RangeRead?> ReadRangeAnswer(HttpResponseMessage response, long offset, Memory<byte> destination,
-        string? version, string? required, Func<StoreResponse, StorageException> failure, bool async, CancellationToken ct)
+        string? version, string? required, Func<HttpAnswer, StorageException> failure, bool async, CancellationToken ct)
     {
         if (required is not null && version is not null && version != required && response.IsSuccessStatusCode)
             throw new StorageException($"Failed to read: the object is at version {version}, not {required}.", System.Net.HttpStatusCode.PreconditionFailed);
@@ -250,7 +250,7 @@ internal abstract class ObjectStoreClient
             }
             default:
             {
-                using StoreResponse answer = await HttpTransport.BufferAsync(response, retried: false, async, ct).ConfigureAwait(false);
+                using HttpAnswer answer = await HttpSender.BufferAsync(response, retried: false, async, ct).ConfigureAwait(false);
                 throw failure(answer);
             }
         }

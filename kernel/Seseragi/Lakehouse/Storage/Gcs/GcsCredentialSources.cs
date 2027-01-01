@@ -25,7 +25,7 @@ internal static class GcsCredentialSources
     public static CachedCredential<string> MetadataServer(string host, string ip, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
         new(async (async, ct) =>
         {
-            StoreResponse? answer = null;
+            HttpAnswer? answer = null;
             StorageException? failure = null;
             string[] servers = [host, ip];
             foreach (string server in servers)
@@ -74,7 +74,7 @@ internal static class GcsCredentialSources
         Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
         new(async (async, ct) =>
         {
-            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, tokenUri ?? DefaultTokenUri)
+            using HttpAnswer response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, tokenUri ?? DefaultTokenUri)
             {
                 Content = new FormUrlEncodedContent(
                 [
