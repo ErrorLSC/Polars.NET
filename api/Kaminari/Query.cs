@@ -180,6 +180,8 @@ public sealed class Query<T> : IOrderedQueryable<T>, IRootQuery, IInternalQueryE
         return new(compiled.Plan, compiled.Sources, compiled.InOrder, _provider.Options, typeof(T), FileColumns.MembersOf<T>());
     }
 
+    PlannedRows IBoundQuery.Beneath() => InPlace?.Beneath() ?? ((IBoundQuery)this).Planned();
+
     async ValueTask<IEnumerable> IBoundQuery.ElementsAsync(bool async, CancellationToken cancellationToken) =>
         await ((IBoundQuery)this).ListAsync<T>(async, cancellationToken).ConfigureAwait(false);
 

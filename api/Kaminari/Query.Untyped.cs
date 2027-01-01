@@ -93,6 +93,13 @@ public sealed partial class Query
         Console.WriteLine(FrameText.Of(first.Rows, first.Schema, null, rows, FrameText.ConsoleWidth(), areFirst: true));
     }
 
+    /// <summary>
+    /// How the engine runs the query, as text, a line for each step beneath the one that takes its rows: the joins in their order, and of each table the columns that are read and the filter its files are read by.
+    /// Nothing is run. It is for people to read: the text is no format, and another version may write it otherwise.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The engine does not run the query as a whole.</exception>
+    public string Explain() => PlanRun.Explain(Planned());
+
     internal async ValueTask<DataFrame> CollectAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

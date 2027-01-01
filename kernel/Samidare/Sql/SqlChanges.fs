@@ -138,9 +138,11 @@ module internal SqlChanges =
         with :? SqlException as refused ->
             fail text refused.Span $"The DEFAULT of {name.Text} is a value worked out without a row: {refused.Reason}" "It is made of values and functions: 0, 'open', now()."
 
+    let private writtenIn (text: string) (e: SqlExpr) = text.Substring(e.Span.Start, e.Span.Length)
+
     let private defined (reading: SqlReading) text (c: SqlColumnDefinition) : SqlTableColumn =
         let t = SqlDefinedFunctions.typeNamed text c.Type
-        { Name = c.Name.Text; Type = t; NotNull = c.NotNull; Default = c.Default |> Option.map (defaultValue reading text c.Name t) }
+        { Name = c.Name.Text; Type = t; NotNull = c.NotNull; Default = c.Default |> Option.map (defaultValue reading text c.Name t); DefaultText = c.Default |> Option.map (writtenIn text) }
 
     /// What a column has where no value is given.
     let private defaultOf (reading: SqlReading) (span: SqlSpan) (c: SqlTableColumn) : SqlExpr =
@@ -296,11 +298,11 @@ module internal SqlChanges =
             replaced c ({ c with NotNull = isSet }, column span [ c.Name ])
         | SqlAlteration.Default(written, value) ->
             let c = find written
-            replaced c ({ c with Default = value |> Option.map (defaultValue reading text written c.Type) }, column span [ c.Name ])
+            replaced c ({ c with Default = value |> Option.map (defaultValue reading text written c.Type); DefaultText = value |> Option.map (writtenIn text) }, column span [ c.Name ])
 
     let private createAs (reading: SqlReading) text reads (q: SqlNamedQuery) (withData: bool) : SqlChange =
         let rows = reading.Plan(text, renamed q, reads)
-        let columns = rows.Schema.Fields |> List.map (fun f -> { Name = f.Name; Type = f.DataType; NotNull = false; Default = None })
+        let columns = rows.Schema.Fields |> List.map (fun f -> { Name = f.Name; Type = f.DataType; NotNull = false; Default = None; DefaultText = None })
         for c in columns do
             if SqlTypes.isNull c.Type then fail text q.Name.Span $"The column {c.Name} is NULL alone, which has no type" $"Give it one: CAST(NULL AS INTEGER) AS {c.Name}."
         { Name = q.Name.Text; Columns = columns; Rows = (if withData then Some rows else None); Appends = false; Counted = SqlCounted.Written; Span = q.Name.Span }
@@ -430,4 +432,8 @@ module internal SqlChanges =
                 None
         | SqlStatement.Alter(name, _, alteration) -> alter reading text reads name alteration
         | SqlStatement.Copy _
-        | SqlStatement.Merge _ -> failwith "[Samidare Bug] The statement is not one of a table alone."
+        | SqlStatement.Merge _
+        | SqlStatement.Query _
+        | SqlStatement.ShowTables
+        | SqlStatement.Describe _
+        | SqlStatement.Explain _ -> failwith "[Samidare Bug] The statement is not one of a table alone."

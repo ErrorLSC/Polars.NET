@@ -31,7 +31,8 @@ it through its facade, `api/Kaminari`.
 ## How it works
 
 `CompiledQuery.Create(plan, sources)` binds the plan; `Execute()` runs it as a stream of
-batches (`IBatchStream`), read by awaiting or by waiting.
+batches (`IBatchStream`), read by awaiting or by waiting. Compiled with `EngineOptions.Explains` it has a text of
+its plan (`Explain()`), for people to read: what binding found of its tables (`Binding/PlanReads`), written by `Samidare/Facade/PlanText.fs`.
 
 | Folder | What it holds |
 |---|---|

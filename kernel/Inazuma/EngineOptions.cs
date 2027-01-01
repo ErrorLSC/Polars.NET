@@ -126,6 +126,9 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     /// <summary>Whether the first few rows of a table by some columns are found by these alone where that costs less, and the other columns read of these rows (<see cref="Binding.LateColumns"/>).</summary>
     public bool LateColumns { get; init; } = true;
 
+    /// <summary>Whether a query is compiled for a text of its plan (<see cref="CompiledQuery.Explain"/>).</summary>
+    public bool Explains { get; init; }
+
     /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
     public GroupingWatch? Watch { get; init; }
 

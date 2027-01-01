@@ -39,6 +39,14 @@ internal sealed class CompiledQuery
     /// <summary>Whether the plan reads the clock: it is compiled as of the time it was compiled at, so a run at another time is another query.</summary>
     public bool ReadsClock { get; private init; }
 
+    private PlanReads? Reads { get; init; }
+
+    /// <summary>
+    /// The plan as people read it: its steps, and what is read of each table. Of a query compiled for it (<see cref="EngineOptions.Explains"/>).
+    /// </summary>
+    /// <param name="above">What the plan is of, in a line above it; null: nothing is said.</param>
+    public string Explain(string? above = null) => (Reads ?? throw new InvalidOperationException("The query was not compiled for a text of its plan (EngineOptions.Explains).")).Text(above);
+
     /// <summary>The result's columns (strings as views).</summary>
     public Schema Schema { get; }
 
@@ -83,8 +91,9 @@ internal sealed class CompiledQuery
             if (sources.Any(static s => s is SourceBinding.Table { source: RecursiveTable }))
                 sources = [.. sources.Select(s => s is SourceBinding.Table { source: RecursiveTable recursion } ? SourceBinding.NewTable(new RecursiveBatchSource(recursion, options)) : s)];
             if (options.LateColumns && round is null && LateColumns.Of(plan, sources, inOrder, options) is var (later, rows)) (plan, sources) = (later, [.. sources, SourceBinding.NewTable(rows)]);
-            var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1, round);
-            return new(stages, schema, options, [.. sources.Select(static s => (s as SourceBinding.Table)?.source).OfType<IBatchSource>()], leaned, merged, grouped, numbered) { ReadsClock = readsClock };
+            PlanReads? reads = options.Explains ? new(sources) : null;
+            var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped, out int numbered, threads: options.Workers > 1, round, reads);
+            return new(stages, schema, options, [.. sources.Select(static s => (s as SourceBinding.Table)?.source).OfType<IBatchSource>()], leaned, merged, grouped, numbered) { ReadsClock = readsClock, Reads = reads };
         }
 
         static bool ReadsClock(RecursiveTable recursion) => ((RecursionPart[])[recursion.Seed, recursion.Step]).Any(static part =>

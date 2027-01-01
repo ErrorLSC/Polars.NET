@@ -36,6 +36,10 @@ internal sealed class LateRowsSource(CompiledQuery which, INumberedRows source, 
 
     public LogicalSchema Schema => source.Schema;
 
+    public string Kind => source.Kind;
+
+    public IEnumerable<(string Heading, string Plan)> Plans => [("for the rows found first by", which.Explain())];
+
     public FSharpOption<long>? EstimatedRows => FSharpOption<long>.Some(most);
 
     public bool ReadsFields => source.ReadsFields;

@@ -390,7 +390,7 @@ module SqlParserTests =
     /// An expression whose parameters are written as `<name>`.
     let private withValues (text: string) =
         let value (t: SqlToken) = SqlExprKind.Literal(SqlLiteral.Parameter($"<{t.Text}>", Kaminari.Samidare.IR.LiteralValue.Int32 1))
-        match (selectOf (fst (SqlParser.parseQueryWith [||] value ("SELECT " + text)))).Items with
+        match (selectOf (match fst (SqlParser.parseRowsWith [||] value ("SELECT " + text)) with SqlStatement.Query query -> query | _ -> failwith "no query")).Items with
         | [ SqlSelectItem.Expr(e, _) ] -> SqlFormat.expression e
         | other -> failwithf "unexpected items %A" other
 

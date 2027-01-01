@@ -41,6 +41,12 @@ internal interface IBatchSource : ILogicalTableSource
     /// </summary>
     long Skips(long rows, bool fromEnd) => 0;
 
+    /// <summary>What it is, for a text of a plan: a format's name, <c>memory</c>.</summary>
+    string Kind => "memory";
+
+    /// <summary>The plans its rows are made by, each beneath a line that says what of them (<see cref="CompiledQuery.Explain"/>).</summary>
+    IEnumerable<(string Heading, string Plan)> Plans => [];
+
     /// <summary>
     /// How many rows a read without a filter gives, to the row, where that is known without reading for it (an estimate is
     /// <see cref="ISourceStatistics.EstimatedRows"/>'s to give); else null.

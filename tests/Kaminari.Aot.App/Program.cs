@@ -205,6 +205,8 @@ static void SqlParameters()
     Listed<Half>("value * 0.5e0", (Half)1, static i => (Half)(i % 1000 + 10));
     string[] texts = ["2", .. Enumerable.Range(10, 3000).Select(static i => $"{i}")];
     Same(1L, catalog.Query($"SELECT count(*) FROM (SELECT CAST(value AS VARCHAR) AS v FROM t) WHERE v IN {texts}").ToList<long>()[0]);
+    using (var tables = catalog.Query("SHOW TABLES").ToDataReader()) Same((true, "t", "ADDED"), (tables.Read(), tables.GetString(0), tables.GetString(1)));
+    Same("Limit 2\n└── Sort by value DESC\n    └── Filter: value IN (1, 3)\n        └── Scan Int32 (memory, ~3 rows): value", string.Join('\n', catalog.Query("EXPLAIN SELECT value FROM t WHERE value IN (1, 3) ORDER BY value DESC LIMIT 2").ToList<string>()));
     Same(1L, catalog.QueryInterpolated($"SELECT count(*) FROM t WHERE value = {3} AND {"a"} = 'a'").ToList<long>()[0]);
 
     void Listed<T>(string column, T found, Func<int, T> other) where T : struct

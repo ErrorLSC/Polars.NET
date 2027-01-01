@@ -1,7 +1,12 @@
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Marshalling;
@@ -92,7 +97,7 @@ public sealed partial class SqlCatalog : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         if (_tables.Has(name)) throw new ArgumentException($"The catalog has a table or a view '{name}' (case does not tell names apart). Remove it first to put another in its place.", nameof(name));
-        _tables.Register(name, table);
+        _tables.Register(name, table is MemoryBatchSource rows ? rows.Named(name) : table);
     }
 
     /// <summary>Removes a table or a view, whoever made it. Queries made before keep it.</summary>
@@ -137,7 +142,11 @@ public sealed partial class SqlCatalog : IDisposable
     /// <summary>
     /// A query written in SQL over the tables there are now. The text is read and its names and types are resolved here; the rows are read each time it runs (<c>ToList&lt;T&gt;()</c>, <c>ToDataReader()</c>).
     /// </summary>
-    /// <param name="sql">One query (<c>SELECT</c>, <c>WITH</c>), without statements that write (<c>COPY</c>: <c>Execute</c>).</param>
+    /// <param name="sql">
+    /// One query (<c>SELECT</c>, <c>WITH</c>), without statements that write (<c>COPY</c>: <c>Execute</c>); or what tells of the catalog in rows of its own: <c>SHOW TABLES</c> (each name and its kind: <c>TABLE</c>, made by SQL, <c>VIEW</c>,
+    /// or <c>ADDED</c> by the program), <c>DESCRIBE sales</c>, <c>DESCRIBE SELECT ...</c> (the columns: name, type, whether one may hold a null, default), and <c>EXPLAIN</c> before a query or a statement that writes rows, which is
+    /// not run (a line of the plan in each row: <see cref="Query.Explain"/>).
+    /// </param>
     /// <param name="parameters">
     /// The values of the <c>@name</c>s in the text: <c>("from", day)</c>. Numbers, texts, booleans, dates, times, lengths of time, Guids, bytes and nulls, and lists of them
     /// (<c>id IN @ids</c>), which are copied here. An empty list holds nothing: <c>IN</c> is false and <c>NOT IN</c> true. Of a list with a null in it <c>NOT IN</c> gives no row, as SQL has it.
@@ -257,6 +266,63 @@ public sealed partial class SqlCatalog : IDisposable
         return RunAsync(Read(read.Text, true, read.Holes, []), true, cancellationToken).AsTask();
     }
 
+    /// <summary>
+    /// The statements of a text, in their order, each ended by a <c>;</c>: queries, and what <see cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/> runs. The whole text is read here, and nothing of it is run:
+    /// each statement is, by a method of its own, and finds the tables there are then.
+    /// <code>
+    /// foreach (SqlStatement statement in catalog.Statements(File.ReadAllText("report.sql"), ("day", day)))
+    /// {
+    ///     if (statement.GivesRows) statement.Query().Show();
+    ///     else Console.WriteLine($"{statement.Execute()} rows");
+    /// }
+    /// </code>
+    /// </summary>
+    /// <param name="sql">The text. One of comments alone has no statement.</param>
+    /// <param name="parameters">The values of the <c>@name</c>s in the text, each for all its statements; a <c>?</c> counts from the start of the text.</param>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException">A part of the text is no statement, or names a parameter not given: the message shows the place in the whole text.</exception>
+    /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
+    public IReadOnlyList<SqlStatement> Statements(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        return Statements(sql, [], parameters);
+    }
+
+    /// <summary>The same, written as an interpolated text whose values are parameters.</summary>
+    /// <inheritdoc cref="Statements(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public IReadOnlyList<SqlStatement> Statements(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => Statements(sql.Text, sql.Holes, parameters);
+
+    /// <summary>
+    /// Runs the statements of a text one after another: <c>catalog.ExecuteAll(File.ReadAllText("schema.sql"))</c>. The whole text is read before the first is run. The first that fails ends it, and what those before it did stays.
+    /// </summary>
+    /// <param name="sql">The text: statements as <see cref="Execute(string, ReadOnlySpan{ValueTuple{string, object}})"/> runs them. One that gives rows, which nobody would read, is refused before any is run (<see cref="Statements(string, ReadOnlySpan{ValueTuple{string, object}})"/>).</param>
+    /// <param name="parameters">The values of the <c>@name</c>s in the text, each for all its statements.</param>
+    /// <exception cref="Kaminari.Samidare.Sql.SqlException">A part of the text is no statement, gives rows, or fails as it is run: the message shows the place in the whole text.</exception>
+    /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
+    public void ExecuteAll(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(RunAllAsync(Statements(sql, parameters), false, CancellationToken.None));
+
+    /// <summary>The same, written as an interpolated text whose values are parameters.</summary>
+    /// <inheritdoc cref="ExecuteAll(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public void ExecuteAll(SqlInterpolatedStringHandler sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(RunAllAsync(Statements(sql, parameters), false, CancellationToken.None));
+
+    /// <inheritdoc cref="ExecuteAll(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task ExecuteAllAsync(string sql, params ReadOnlySpan<(string Name, object? Value)> parameters) => ExecuteAllAsync(sql, CancellationToken.None, parameters);
+
+    /// <inheritdoc cref="ExecuteAll(string, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task ExecuteAllAsync(string sql, CancellationToken cancellationToken, params ReadOnlySpan<(string Name, object? Value)> parameters) => RunAllAsync(Statements(sql, parameters), true, cancellationToken).AsTask();
+
+    /// <inheritdoc cref="ExecuteAll(SqlInterpolatedStringHandler, ReadOnlySpan{ValueTuple{string, object}})"/>
+    public Task ExecuteAllAsync(SqlInterpolatedStringHandler sql, CancellationToken cancellationToken = default) => RunAllAsync(Statements(sql), true, cancellationToken).AsTask();
+
+    private SqlStatement[] Statements(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) =>
+        [.. SqlFrontend.ReadAll(text, holes, parameters.ToArray()!).Select(s => new SqlStatement(this, s))];
+
+    private static async ValueTask<bool> RunAllAsync(IReadOnlyList<SqlStatement> statements, bool async, CancellationToken cancellationToken)
+    {
+        foreach (SqlStatement statement in statements) statement.EnsureIsRun("ExecuteAll");
+        foreach (SqlStatement statement in statements) await statement.RunAsync(async, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
     private static SqlStatementText Read(string text, bool isRun, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters)
     {
         ArgumentNullException.ThrowIfNull(text);
@@ -265,15 +331,60 @@ public sealed partial class SqlCatalog : IDisposable
 
     private Query Query(string text, Kernel.SqlHole[] holes, ReadOnlySpan<(string Name, object? Value)> parameters) => DualMode.Sync(QueryAsync(Read(text, false, holes, parameters), false, CancellationToken.None));
 
-    private async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    internal async ValueTask<Query> QueryAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
         Kernel.SqlReading reading = await ReadingAsync(statement, async, cancellationToken).ConfigureAwait(false);
+        if (statement.ShowsTables) return Told(["name", "kind"], [.. SqlFrontend.Listed(_tables).Select(static t => (string?[])[t.Item1, t.Item2])]);
+        if (statement.Describes) return Told(["column_name", "column_type", "null", "default"], [.. SqlFrontend.Described(reading, statement).Select(static c => (string?[])[c.Item1, c.Item2, c.Item3 ? "YES" : "NO", c.Item4])]);
+        if (statement.Explained?.Value is { } explained) return Told(["plan"], [.. Explained(reading, explained).Split('\n').Select(static line => (string?[])[line])]);
         Query query = new(SqlFrontend.Table(reading, statement));
         foreach (ILogicalTableSource table in reading.Read) _made[table].IsLent = true;
         return query;
     }
 
-    private async ValueTask<long> RunAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    // Rows of texts (without a type of their own: Native AOT has no code to write one by), in the order they are given.
+    private static Query Told(string[] columns, string?[][] rows)
+    {
+        Schema schema = new([.. columns.Select((c, i) => new Field(c, StringViewType.Default, System.Array.Exists(rows, r => r[i] is null)))], null);
+        MemoryBatchSource table = new("rows", schema, rows.Length == 0 ? [] : [new RecordBatch(schema, [.. columns.Select((_, i) => Column(i))], rows.Length)]);
+        return new(SqlFrontend.Table(table.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [SourceBinding.NewTable(table)]));
+
+        IArrowArray Column(int at)
+        {
+            using NativeBinaryViewBuilder texts = new(StringViewType.Default);
+            foreach (string?[] row in rows)
+            {
+                if (row[at] is { } text) texts.Append(Encoding.UTF8.GetBytes(text));
+                else texts.AppendNull();
+            }
+            return texts.ExportArray();
+        }
+    }
+
+    // The plan of a query, or that of the rows a statement would write or leave; nothing is changed by it.
+    private static string Explained(Kernel.SqlReading reading, SqlStatementText statement)
+    {
+        if (statement.Query?.Value is not null && !statement.IsCopy) return new Query(SqlFrontend.Table(reading, statement)).Explain();
+        if (statement.IsCopy) return Plan(SqlFrontend.Table(reading, statement), "Copy to files");
+        if (statement.Merge?.Value is not null)
+        {
+            Kernel.SqlChange merged = SqlFrontend.Merge(reading, statement, SqlFrontend.MergeSource(reading, statement));
+            return Plan(merged.Rows.Value, "Merge into " + merged.Name);
+        }
+        if (SqlFrontend.Change(reading, statement)?.Value is not { } change) return "Nothing is done: there is one of this name";
+        string does = (change.Appends, change.Counted) switch
+        {
+            (true, _) => "Insert into ",
+            (_, Kernel.SqlCounted.Marked) => "Update ",
+            (_, Kernel.SqlCounted.Removed) => "Delete from ",
+            _ => "Create table ",
+        };
+        return change.Rows?.Value is { } rows ? Plan(rows, does + change.Name) : does + change.Name + ": no rows are read";
+
+        static string Plan(PlannedTable rows, string above) => PlanRun.Explain(new Query(rows).Planned(), above);
+    }
+
+    internal async ValueTask<long> RunAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
         Kernel.SqlReading reading = await ReadingAsync(statement, async, cancellationToken).ConfigureAwait(false);
         return statement.IsCopy
@@ -315,7 +426,7 @@ public sealed partial class SqlCatalog : IDisposable
 
     // The table of a list's values. (Each type by name: code for one is made at compile time, which Native AOT needs.)
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Of the members a type of rows keeps, those of a Guid name an enum of its own, whose values nothing asks for.")]
-    private static ILogicalTableSource? ListTable(Array values) => values switch
+    private static ILogicalTableSource? ListTable(System.Array values) => values switch
     {
         string?[] texts => new RowsSource<string?>(texts),
         int[] numbers => new RowsSource<int>(numbers),

@@ -71,6 +71,8 @@ internal abstract class DatasetBatchSource : IBatchSource, ISourceDecoding
 
     public string Name { get; }
 
+    public abstract string Kind { get; }
+
     // (That a column comes as a dictionary is how it is stored: to a query it is of the dictionary's values.)
     public LogicalSchema Schema => field ??= new(ListModule.OfSeq(_fields.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(ValueTypes.ValueType(f.DataType)), f.IsNullable))));
 

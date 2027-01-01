@@ -1,5 +1,6 @@
 using System.Data.Common;
 using Apache.Arrow;
+using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
@@ -37,6 +38,7 @@ public sealed partial class SqlCatalog
         SqlChange? change = SqlFrontend.Change(reading, statement)?.Value;
         if (change is null)
         {
+            NameMade();
             LetGo();
             return 0;
         }
@@ -165,8 +167,9 @@ public sealed partial class SqlCatalog
         HeldRows rows = change.Appends
             ? RowsOf(change.Name)!.Append(own)
             : new(new Schema([.. change.Columns.Select(static c => new Field(c.Name, LogicalTypes.tryArrow(c.Type).Value, !c.NotNull))], null), own) { Owner = nameof(SqlCatalog) };
-        _made.Add(rows.Table, new(rows));
-        _tables.PutMade(change.Name, change.Columns, rows.Table);
+        ILogicalTableSource table = rows.Table.Named(change.Name);
+        _made.Add(table, new(rows));
+        _tables.PutMade(change.Name, change.Columns, table);
         LetGo();
     }
 
@@ -195,6 +198,19 @@ public sealed partial class SqlCatalog
     }
 
     private HeldRows? RowsOf(string table) => _tables.MadeRowsOf(table)?.Value is { } source ? _made[source].Rows : null;
+
+    // (A table given another name: its rows are told by that where a plan is explained.)
+    private void NameMade()
+    {
+        foreach (var (name, table) in _tables.Listed)
+        {
+            if (table is not SqlTable.Made { Item1: var columns, Item2: MemoryBatchSource source } || source.Name == name) continue;
+            _made.Remove(source, out MadeRows? made);
+            ILogicalTableSource renamed = source.Named(name);
+            _made.Add(renamed, made!);
+            _tables.PutMade(name, columns, renamed);
+        }
+    }
 
     // Lets go of the rows no table has any more: those lent to a query are freed when it is no longer used.
     private void LetGo()

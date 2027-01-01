@@ -85,6 +85,11 @@ module internal SqlParser =
         /// The files the text reads as tables, in order, and the tables it names.
         member _.Reads : SqlReads = { Files = List.ofSeq files.Values; Tables = List.ofSeq tables }
 
+        /// The same of what is read from here on.
+        member _.ReadsNothing() =
+            files.Clear()
+            tables.Clear()
+
         member _.ReadsTable(name: SqlName) = tables.Add name.Head.Text |> ignore
 
         member _.Peek = tokens.[pos]
@@ -2169,7 +2174,8 @@ module internal SqlParser =
             if this.IsSymbol "," then this.Fail("ALTER TABLE makes one change", this.Peek.Span, "Run one ALTER TABLE for each.")
             SqlStatement.Alter(table, ifExists, change)
 
-        member this.Statement() : SqlStatement =
+        /// `others`: what else may stand here.
+        member this.Statement(?others: string list) : SqlStatement =
             let recursive, ctes = this.CommonTables()
             let changing () =
                 if this.IsWord "INSERT" then Some(this.Insert(ctes, recursive))
@@ -2193,11 +2199,76 @@ module internal SqlParser =
                 elif [ "BEGIN"; "START"; "COMMIT"; "ROLLBACK"; "END" ] |> List.exists (fun word -> this.IsWord word) then
                     this.Fail("There are no transactions of several statements", this.Peek.Span, "Each statement is done whole or not at all: leave it out.")
                 else
+                    let statements = defaultArg others [] @ statements
                     let hint =
                         match near statements this.Peek.Text with
+                        | _ when this.GivesRows() -> "A query is read with Query(sql)."
                         | Some word when this.Peek.Kind = SqlTokenKind.Word -> $"Did you mean {word}?"
+                        | _ when others.IsSome -> ""
                         | _ -> "A query is read with Query(sql)."
-                    this.Fail($"Expected a statement, found {this.Describe this.Peek}", this.Peek.Span, $"""{hint} Statements begin with {String.Join(", ", statements)}.""")
+                    this.Fail($"Expected a statement, found {this.Describe this.Peek}", this.Peek.Span, $"""{hint} Statements begin with {String.Join(", ", statements)}.""".TrimStart())
+
+        /// Whether what tells of tables or plans begins here. (Each word is a name elsewhere.)
+        member this.Tells() = this.Peek.Kind = SqlTokenKind.Word && [ "SHOW"; "DESCRIBE"; "DESC"; "EXPLAIN" ] |> List.exists (fun word -> this.IsWord word)
+
+        member this.GivesRows() = this.Tells() || this.StartsQuery 0
+
+        member this.Show() : SqlStatement =
+            this.ExpectWord("SHOW", "")
+            if this.AcceptWord "TABLES" then SqlStatement.ShowTables
+            elif this.IsWord "CREATE" || this.AtName() && this.PeekAt(1).Kind <> SqlTokenKind.Word then
+                this.Fail("SHOW lists the tables and views alone", this.Peek.Span, "SHOW TABLES names them, DESCRIBE t gives the columns of one.")
+            else this.Expected("TABLES", "after SHOW")
+
+        /// `table`, `'file'`, `read_csv(...)`, or a query.
+        member this.DescribeColumns() : SqlStatement =
+            this.Advance() |> ignore
+            this.AcceptWord "TABLE" |> ignore
+            if this.Peek.Kind = SqlTokenKind.End || this.IsSymbol ";" then this.Fail("DESCRIBE needs a table or a query", this.Peek.Span, "DESCRIBE t gives its columns; SHOW TABLES names the tables there are.")
+            elif this.StartsQuery 0 then SqlStatement.Describe(None, this.Query())
+            else
+                let source = this.TableAlone()
+                let span = source.Span
+                let table = match source with SqlTableRef.Table([ name ], None, _) -> Some name | _ -> None
+                let all = { Distinct = false; DistinctOn = []; Items = [ SqlSelectItem.Wildcard(None, SqlStarChanges.None, span) ]; From = [ source ]; Where = None; GroupBy = []; Having = None; Windows = []; Qualify = None; Span = span }
+                SqlStatement.Describe(table, { With = []; Recursive = false; Body = SqlQueryBody.Select all; OrderBy = []; Limit = None; Ties = false; Offset = None; Span = span })
+
+        member this.Explain() : SqlStatement =
+            this.ExpectWord("EXPLAIN", "")
+            if this.IsWord "ANALYZE" || this.IsWord "ANALYSE" then
+                this.Fail("EXPLAIN ANALYZE is not supported: no times are taken of a plan's steps", this.Peek.Span, "EXPLAIN alone shows the plan, and runs nothing.")
+            let start = this.Peek.Span.Start
+            if this.Tells() then this.Fail($"{this.Peek.Text.ToUpperInvariant()} has no plan", this.Peek.Span, "EXPLAIN stands before a query or a statement that writes rows: EXPLAIN SELECT ..., EXPLAIN UPDATE ....")
+            let statement = if this.StartsQuery 0 then this.QueryOrChange() else this.Statement()
+            let span = this.SpanFrom start
+            match statement with
+            | SqlStatement.Query _
+            | SqlStatement.Copy _
+            | SqlStatement.CreateTableAs _
+            | SqlStatement.Insert _
+            | SqlStatement.Update _
+            | SqlStatement.Delete _
+            | SqlStatement.Merge _ -> ()
+            | SqlStatement.CreateView _ -> this.Fail("A view has no plan of its own: it is planned with the query that reads it", span, "EXPLAIN SELECT * FROM the view shows one.")
+            | _ -> this.Fail("This statement works out no rows, and has no plan", span, "EXPLAIN stands before a query, or INSERT, UPDATE, DELETE, MERGE, COPY and CREATE TABLE ... AS.")
+            SqlStatement.Explain(statement, span)
+
+        /// A query, or a statement that changes a table behind its WITH.
+        member this.QueryOrChange() : SqlStatement =
+            if not (this.IsWord "WITH") then SqlStatement.Query(this.Query())
+            else
+                let start = this.Position
+                this.CommonTables() |> ignore
+                let changes = [ "INSERT"; "UPDATE"; "DELETE"; "MERGE" ] |> List.exists (fun word -> this.IsWord word)
+                this.Rewind start
+                if changes then this.Statement() else SqlStatement.Query(this.Query())
+
+        /// What gives rows.
+        member this.Rows() : SqlStatement =
+            if this.IsWord "SHOW" then this.Show()
+            elif this.IsWord "DESCRIBE" || this.IsWord "DESC" then this.DescribeColumns()
+            elif this.IsWord "EXPLAIN" then this.Explain()
+            else SqlStatement.Query(this.Query())
 
         /// Fails where a query is read and the text is a statement.
         member this.RefuseStatement() =
@@ -2209,7 +2280,7 @@ module internal SqlParser =
 
         member this.Finish(what: string) =
             let ended = this.AcceptSymbol ";"
-            if ended && this.Peek.Kind <> SqlTokenKind.End then this.Fail("A second statement begins here, and one is run at a time", this.Peek.Span, "Run each by a call of its own.")
+            if ended && this.Peek.Kind <> SqlTokenKind.End then this.Fail("A second statement begins here, and one is run at a time", this.Peek.Span, "catalog.Statements(sql) gives the statements of a text one after another, catalog.ExecuteAll(sql) runs them all.")
             if this.Peek.Kind <> SqlTokenKind.End then this.Expected("the end of the text", $"after the {what}")
 
     let private parserWith holes dialect (text: string) parameter =
@@ -2227,13 +2298,27 @@ module internal SqlParser =
         p.Finish "query"
         query
 
-    /// Reads a query whose parameters and `holes` stand for the literals and the lists `parameter` gives for them, and what it reads.
-    let parseQueryWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlQuery * SqlReads =
+    /// Reads a query, or what else gives rows, whose parameters and `holes` stand for the literals and the lists `parameter` gives for them, and what it reads.
+    let parseRowsWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlStatement * SqlReads =
         let p = parserWith holes SqlDialect.Standard text parameter
         p.RefuseStatement()
-        let query = p.Query()
+        let rows = p.Rows()
         p.Finish "query"
-        query, p.Reads
+        rows, p.Reads
+
+    /// Reads the statements of a text, each ended by a `;` but the last, which may be; an empty one is none.
+    let parseAllWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlStatementPart array =
+        let p = parserWith holes SqlDialect.Standard text parameter
+        let statements = ResizeArray<SqlStatementPart>()
+        while p.AcceptSymbol ";" do ()
+        while p.Peek.Kind <> SqlTokenKind.End do
+            p.ReadsNothing()
+            let start = p.Peek.Span.Start
+            let statement = if p.Tells() then p.Rows() elif p.StartsQuery 0 then p.QueryOrChange() else p.Statement [ "SELECT"; "WITH"; "SHOW"; "DESCRIBE"; "EXPLAIN" ]
+            statements.Add { Statement = statement; Span = p.SpanFrom start; Reads = p.Reads }
+            if p.Peek.Kind <> SqlTokenKind.End && not (p.IsSymbol ";") then p.Expected("';' or the end of the text", "after the statement")
+            while p.AcceptSymbol ";" do ()
+        statements.ToArray()
 
     /// Reads a statement that is run, its parameters and holes as those of a query.
     let parseStatementWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlStatement * SqlReads =

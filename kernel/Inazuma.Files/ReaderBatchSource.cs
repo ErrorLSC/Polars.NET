@@ -24,6 +24,16 @@ namespace Kaminari.Inazuma.Files;
 internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyList<TableColumn>? columns, DatasetOptions options, DatasetStatistics statistics, Func<DatasetRead, IDatasetBatchReader> open, Func<bool>? fromEnd = null)
     : DatasetBatchSource(name, dataset, columns, options), ISourceStatistics, IColumnStatisticsSource
 {
+    public override string Kind { get; } = options switch
+    {
+        CsvDatasetOptions => "CSV",
+        JsonDatasetOptions => "JSON",
+        IpcDatasetOptions => "Arrow",
+        AvroDatasetOptions => "Avro",
+        OrcDatasetOptions => "ORC",
+        _ => "files",
+    };
+
     public FSharpOption<long>? EstimatedRows => statistics.EstimatedRows is { } rows ? FSharpOption<long>.Some(rows) : null;
 
     public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => statistics.OfColumn(ColumnOf(column));

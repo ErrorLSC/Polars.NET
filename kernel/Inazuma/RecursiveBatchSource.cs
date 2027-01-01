@@ -28,8 +28,13 @@ internal sealed class RecursiveBatchSource : IBatchSource
     {
         (_table, _options) = (table, options);
         _seed = CompiledQuery.Create(table.Seed.Plan, table.Seed.Sources, options, table.Seed.InOrder);
-        Compile(new(table)); // what the engine does not run of the step is told before a row is read
+        CompiledQuery step = Compile(new(table)); // what the engine does not run of the step is told before a row is read
+        if (options.Explains) Plans = [("the first rows", _seed.Explain()), ("then, until no rows come, of the rows before", step.Explain())];
     }
+
+    public IEnumerable<(string Heading, string Plan)> Plans { get; } = [];
+
+    public string Kind => "recursive";
 
     public string Name => _table.Name;
 
@@ -52,6 +57,8 @@ internal sealed class RecursiveBatchSource : IBatchSource
         public List<RecordBatch> Batches { get; set; } = [];
 
         public string Name => table.Name;
+
+        public string Kind => "the rows before";
 
         public LogicalSchema Schema => table.Schema;
 

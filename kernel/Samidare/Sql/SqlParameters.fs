@@ -130,8 +130,11 @@ module internal SqlParameters =
             invalidArg "parameters" (if sign = "?" then $"The text has {places} ?, and none is for the parameter {extra}." else $"The text does not name the parameter {extra}.")
         parsed
 
-    /// The query of a text, and what it reads.
-    let parse text holes parameters : SqlQuery * SqlReads = parseBy SqlParser.parseQueryWith text holes parameters
+    /// What a text that gives rows says, and what it reads.
+    let parse text holes parameters : SqlStatement * SqlReads = parseBy SqlParser.parseRowsWith text holes parameters
+
+    /// The statements of a text, whose parameters are those of all of them together.
+    let parseAll text holes parameters : SqlStatementPart array = parseBy SqlParser.parseAllWith text holes parameters
 
     /// The statement of a text that is run, and what it reads.
     let parseStatement text holes parameters : SqlStatement * SqlReads = parseBy SqlParser.parseStatementWith text holes parameters

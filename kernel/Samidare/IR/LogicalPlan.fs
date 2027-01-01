@@ -522,7 +522,7 @@ module internal LogicalPlanOps =
         | EnumConversion.IsDefined -> "ISDEFINED"
 
     /// A window's frame as SQL writes it, a RANGE distance in the units of its key; nothing for the whole partition.
-    let rec private formatFrame (frame: WindowFrame) : string =
+    let rec formatFrame (frame: WindowFrame) : string =
         match frame with
         | WindowFrame.Partition -> ""
         | WindowFrame.Excluding(frame, excluded) ->

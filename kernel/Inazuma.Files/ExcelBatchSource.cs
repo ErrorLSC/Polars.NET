@@ -22,6 +22,8 @@ namespace Kaminari.Inazuma.Files;
 internal sealed class ExcelBatchSource(string name, string path, ExcelReadOptions options, Schema sheet, IReadOnlyList<TableColumn>? columns, long? rows)
     : DatasetBatchSource(name, sheet, columns, options: null), ISourceStatistics
 {
+    public override string Kind => "Excel";
+
     private readonly Schema _sheet = sheet;
     private readonly bool _ofMembers = columns is not null;
 

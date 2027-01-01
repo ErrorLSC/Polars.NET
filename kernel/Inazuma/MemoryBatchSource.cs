@@ -36,6 +36,7 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
     DeclaredOrder declaredOrder = DeclaredOrder.Trust, Func<IDisposable>? hold = null) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     private readonly (int Column, string Name, SortKey Order)[] _order = Keys(schema, declaredOrder == DeclaredOrder.Ignore ? [] : order ?? []);
+    private string _name = name;
     private Lazy<string?>? _outOfOrder; // what is wrong with the order said, found by the first read that leans on it
 
     private static (int, string, SortKey)[] Keys(Schema schema, IReadOnlyList<(string Column, SortKey Order)> order)
@@ -64,7 +65,7 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             if (check.Check(batch, keys, out OrderBreak broken)) continue;
             var (_, column, key) = _order[broken.Key];
             string tied = broken.Key == 0 ? "" : $" (the keys before it tie: {string.Join(", ", _order[..broken.Key].Select(static k => $"'{k.Name}'"))})";
-            return $"Row {broken.Row} of '{name}' sorts before the row above it by '{column}'{tied}: {broken.Value} after {broken.Previous}, while the table was said to come sorted by "
+            return $"Row {broken.Row} of '{_name}' sorts before the row above it by '{column}'{tied}: {broken.Value} after {broken.Previous}, while the table was said to come sorted by "
                    + $"'{column}' {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, and the query leans on that (a sort was left out for it, a join merges its sides by it, or groups are made as its rows come). "
                    + "Give the table with DeclaredOrder.Ignore to have the query run without it.";
         }
@@ -110,7 +111,15 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
         static LiteralValue Literal(Int128 value) => value > long.MaxValue ? LiteralValue.NewUInt64((ulong)value) : LiteralValue.NewInt64((long)value);
     }
 
-    public string Name => name;
+    public string Name => _name;
+
+    /// <summary>The same table under another name.</summary>
+    public MemoryBatchSource Named(string other)
+    {
+        MemoryBatchSource named = (MemoryBatchSource)MemberwiseClone();
+        named._name = other;
+        return named;
+    }
 
     public IDisposable? Hold() => hold?.Invoke();
 

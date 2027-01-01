@@ -46,7 +46,9 @@ type internal SqlTableColumn =
       Type: LogicalType
       NotNull: bool
       /// What a row has that is given no value: a function without parameters; None: null.
-      Default: SqlFunction option }
+      Default: SqlFunction option
+      /// The same as it was written.
+      DefaultText: string option }
 
 /// A query whose text is bound each time it is read.
 [<NoEquality; NoComparison>]
@@ -89,6 +91,9 @@ type SqlCatalog() =
     member internal this.PutMade(name: string, columns: SqlTableColumn list, rows: ILogicalTableSource) =
         this.Unregister name |> ignore
         this.Put(name, SqlTable.Made(columns, rows))
+
+    /// What there is, in the order of the names.
+    member internal _.Listed : struct (string * SqlTable) array = [| for name, table in tables -> struct (name, table) |] |> Array.sortWith (fun (struct (a, _)) (struct (b, _)) -> String.CompareOrdinal(a, b))
 
     /// The rows of the tables that SQL made.
     member internal _.MadeRows : ILogicalTableSource seq = tables |> Seq.choose (fun (_, table) -> match table with SqlTable.Made(_, rows) -> Some rows | _ -> None)

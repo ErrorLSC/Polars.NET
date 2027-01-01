@@ -22,6 +22,8 @@ namespace Kaminari.Inazuma.Files;
 internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Trust, IReadOnlyList<TableColumn>? columns = null, string? numbers = null)
     : DatasetBatchSource(name, With(dataset.Schema, numbers), With(columns, numbers), dataset.Options), ISourceStatistics, IColumnStatisticsSource, ISourceOrdering, INumberedRows
 {
+    public override string Kind => "Parquet";
+
     private readonly ParquetDatasetStatistics _statistics = new(dataset);
 
     private static Schema With(Schema schema, string? numbers) => numbers is null ? schema : new([.. schema.FieldsList, new Field(numbers, Int64Type.Default, nullable: false)], schema.Metadata);

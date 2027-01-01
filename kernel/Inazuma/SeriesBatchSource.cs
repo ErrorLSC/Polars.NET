@@ -13,6 +13,8 @@ internal sealed class SeriesBatchSource(SeriesSource series) : IBatchSource
 
     public string Name => series.Name;
 
+    public string Kind => "numbers";
+
     public LogicalSchema Schema => ((ILogicalTableSource)series).Schema;
 
     public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(series, new Schema([.. columns.Select(c => _schema.FieldsList[c])], null), columns);

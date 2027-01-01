@@ -107,6 +107,10 @@ internal interface IBoundQuery
     /// <exception cref="QueryRefusedException">The query does not run, or its elements are made of the rows.</exception>
     PlannedRows Planned();
 
+    /// <summary>What gives the rows the elements are, or are made of.</summary>
+    /// <exception cref="QueryRefusedException">The query does not run.</exception>
+    PlannedRows Beneath();
+
     /// <summary>Its elements in a list of their type; without <paramref name="async"/> the task is done when it returns.</summary>
     ValueTask<IEnumerable> ElementsAsync(bool async, CancellationToken cancellationToken);
 

@@ -547,9 +547,16 @@ type internal SqlAlteration =
     /// None: DROP DEFAULT.
     | Default of SqlIdentifier * SqlExpr option
 
-/// What is run, not read as rows.
+/// What a text says: what gives rows (a query, and what tells of tables and plans), and what is run.
 [<RequireQualifiedAccess>]
 type internal SqlStatement =
+    | Query of SqlQuery
+    /// `SHOW TABLES`.
+    | ShowTables
+    /// `DESCRIBE table | query`: the columns of a query's rows; `table`: the name alone, where one is described.
+    | Describe of table: SqlIdentifier option * SqlQuery
+    /// `EXPLAIN statement`, which is not run.
+    | Explain of SqlStatement * SqlSpan
     | Copy of SqlCopy
     | CreateFunction of SqlFunctionDefinition
     /// `DROP FUNCTION [IF EXISTS] name`.
@@ -565,3 +572,15 @@ type internal SqlStatement =
     | Delete of SqlTarget * where: SqlExpr option
     | Merge of SqlMerge
     | Alter of table: SqlIdentifier * ifExists: bool * SqlAlteration
+
+    /// Whether it gives rows, and is not run.
+    member this.GivesRows =
+        match this with
+        | Query _
+        | ShowTables
+        | Describe _
+        | Explain _ -> true
+        | _ -> false
+
+/// A statement of a text, where it stands there, and what it reads.
+type internal SqlStatementPart = { Statement: SqlStatement; Span: SqlSpan; Reads: SqlReads }

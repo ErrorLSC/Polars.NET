@@ -745,16 +745,32 @@ type internal SqlFilesText(files: Kaminari.Samidare.Sql.SqlFiles, text: string) 
         | Some t -> t
         | None -> raise (this.Error(value.Span, $"There is no type '{value.Text}'", "The types are those of CAST: INTEGER, BIGINT, DOUBLE, DECIMAL(10, 2), VARCHAR, DATE, TIMESTAMP, ..."))
 
-/// A query or a statement as its text is read, before its names are looked up: the files it reads as tables are opened in between.
+/// A query or a statement as its text is read, before its names are looked up: the files it reads as tables are opened in between. `text` may hold others around it.
 [<Sealed>]
-type internal SqlStatementText(text: string, query: Kaminari.Samidare.Sql.SqlQuery option, statement: Kaminari.Samidare.Sql.SqlStatement option, reads: Kaminari.Samidare.Sql.SqlReads) =
+type internal SqlStatementText(text: string, statement: Kaminari.Samidare.Sql.SqlStatement, span: Kaminari.Samidare.Sql.SqlSpan, line: int, reads: Kaminari.Samidare.Sql.SqlReads) =
     member _.Text = text
-    /// The rows it reads: of a query, of COPY.
-    member _.Query = query
-    /// What it runs; None: it is a query.
+    /// Where it stands in the text.
+    member _.Span = span
+    /// The line it begins in, from 1.
+    member _.Line = line
     member _.Statement = statement
-    member _.IsCopy = (match statement with Some(Kaminari.Samidare.Sql.SqlStatement.Copy _) -> true | _ -> false)
-    member _.Merge = (match statement with Some(Kaminari.Samidare.Sql.SqlStatement.Merge merge) -> Some merge | _ -> None)
+    member _.GivesRows = statement.GivesRows
+    /// The rows it reads: of a query, of COPY, of what is described.
+    member _.Query =
+        match statement with
+        | Kaminari.Samidare.Sql.SqlStatement.Query query
+        | Kaminari.Samidare.Sql.SqlStatement.Describe(_, query) -> Some query
+        | Kaminari.Samidare.Sql.SqlStatement.Copy copy -> Some copy.Query
+        | _ -> None
+    member _.ShowsTables = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowTables -> true | _ -> false)
+    member _.Describes = (match statement with Kaminari.Samidare.Sql.SqlStatement.Describe _ -> true | _ -> false)
+    /// The statement whose plan is asked for.
+    member _.Explained =
+        match statement with
+        | Kaminari.Samidare.Sql.SqlStatement.Explain(explained, place) -> Some(SqlStatementText(text, explained, place, line, reads))
+        | _ -> None
+    member _.IsCopy = (match statement with Kaminari.Samidare.Sql.SqlStatement.Copy _ -> true | _ -> false)
+    member _.Merge = (match statement with Kaminari.Samidare.Sql.SqlStatement.Merge merge -> Some merge | _ -> None)
     member _.Reads = reads
     /// What is wrong at a place of the text, with a suggestion or null.
     member _.Error(span: Kaminari.Samidare.Sql.SqlSpan, reason: string, suggestion: string) = Kaminari.Samidare.Sql.SqlException(reason, text, span, Option.ofObj suggestion)
@@ -794,10 +810,21 @@ type SqlFrontend =
         Depth.guarded (fun () ->
             if isRun then
                 let statement, reads = Kaminari.Samidare.Sql.SqlParameters.parseStatement text holes parameters
-                SqlStatementText(text, (match statement with Kaminari.Samidare.Sql.SqlStatement.Copy copy -> Some copy.Query | _ -> None), Some statement, reads)
+                SqlStatementText(text, statement, { Start = 0; Length = text.Length }, 1, reads)
             else
-                let query, reads = Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
-                SqlStatementText(text, Some query, None, reads))
+                let rows, reads = Kaminari.Samidare.Sql.SqlParameters.parse text holes parameters
+                SqlStatementText(text, rows, { Start = 0; Length = text.Length }, 1, reads))
+
+    /// Reads the statements of a text, as `Read` reads one; the parameters are of all of them together.
+    static member internal ReadAll
+        (text: string, holes: Kaminari.Samidare.Sql.SqlHole array, parameters: System.Collections.Generic.IReadOnlyList<struct (string * obj)>) : SqlStatementText array =
+        Depth.guarded (fun () ->
+            // (The lines are counted once, from one statement to the next.)
+            let mutable line, counted = 1, 0
+            [| for part in Kaminari.Samidare.Sql.SqlParameters.parseAll text holes parameters do
+                   line <- line + text.AsSpan(counted, part.Span.Start - counted).Count '\n'
+                   counted <- part.Span.Start
+                   SqlStatementText(text, part.Statement, part.Span, line, part.Reads) |])
 
     /// The catalog as one statement reads it. `opened`: the files that texts read, its own and those of the views it reads, as tables. `listTable` makes a table of one column of many values
     /// given as a list (an array of string, int, int64 or DateOnly, or of their nullable forms), or null where it makes none.
@@ -825,12 +852,34 @@ type SqlFrontend =
     /// The rows of a `COPY ... TO`, where they go and the options written; otherwise as `Table`.
     static member internal Copy(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : SqlCopyStatement =
         match statement.Statement with
-        | Some(Kaminari.Samidare.Sql.SqlStatement.Copy copy) -> SqlCopyStatement(SqlFrontend.Table(reading, statement), copy, statement.Text)
+        | Kaminari.Samidare.Sql.SqlStatement.Copy copy -> SqlCopyStatement(SqlFrontend.Table(reading, statement), copy, statement.Text)
         | _ -> invalidOp "[Samidare Bug] The statement is no COPY."
 
     /// What a statement that is neither COPY nor MERGE makes of a table, or null: what it changes of the catalog is changed then. Fails with SqlException where it cannot, and changes nothing.
     static member internal Change(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : Kaminari.Samidare.Sql.SqlChange option =
-        Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.change reading statement.Text statement.Reads statement.Statement.Value)
+        Depth.guarded (fun () -> Kaminari.Samidare.Sql.SqlChanges.change reading statement.Text statement.Reads statement.Statement)
+
+    /// What there is in the catalog, by name: a table SQL made (TABLE), a view (VIEW), or what the program added (ADDED).
+    static member internal Listed(catalog: Kaminari.Samidare.Sql.SqlCatalog) : struct (string * string) array =
+        catalog.Listed
+        |> Array.map (fun (struct (name, table)) ->
+            match table with
+            | Kaminari.Samidare.Sql.SqlTable.Made _ -> struct (name, "TABLE")
+            | Kaminari.Samidare.Sql.SqlTable.View _ -> struct (name, "VIEW")
+            | Kaminari.Samidare.Sql.SqlTable.Given _ -> struct (name, "ADDED"))
+
+    /// The columns that DESCRIBE tells of: each name, its type, whether it may hold a null, and its DEFAULT as it was written, or null.
+    static member internal Described(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : struct (string * string * bool * string) array =
+        let made =
+            match statement.Statement with
+            | Kaminari.Samidare.Sql.SqlStatement.Describe(Some name, _) ->
+                match reading.Catalog.Find name with
+                | [ _, Kaminari.Samidare.Sql.SqlTable.Made(columns, _) ] -> Some columns
+                | _ -> None
+            | _ -> None
+        match made with
+        | Some columns -> [| for c in columns -> struct (c.Name, Kaminari.Samidare.Sql.SqlTypes.display c.Type, not c.NotNull, Option.toObj c.DefaultText) |]
+        | None -> [| for f in SqlFrontend.Table(reading, statement).Schema.Fields -> struct (f.Name, Kaminari.Samidare.Sql.SqlTypes.display f.DataType, f.Nullable, null) |]
 
     /// The rows that a MERGE meets its table with, and with those, read, what it makes of the table (SqlChanges.merged).
     static member internal MergeSource(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : PlannedTable =

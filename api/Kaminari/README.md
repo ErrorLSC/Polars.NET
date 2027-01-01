@@ -221,6 +221,27 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   * `MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *` goes by the names of the columns, and a row of `t` that meets several of `s` fails where it would be updated, as in Spark (DuckDB goes by
     places, and takes any of them).
   * There are no keys, transactions of several statements, `RETURNING` and `UPDATE ... FROM`: the error says what to write instead.
+* **Texts of several statements**: `catalog.ExecuteAll(File.ReadAllText("schema.sql"))` runs them all; `foreach (SqlStatement s in catalog.Statements(text, ("day", day)))` has them one by one, each to read (`s.GivesRows`, `s.Query()`) or to
+  run (`s.Execute()`), with its `Text` and `Line`. The whole text is read before anything is run, and places in errors are those of the whole text. The tables are looked up as each is run, so a statement finds what those before it made.
+  The first that fails ends `ExecuteAll`, and what ran before it stays; a text with a `SELECT` in it, whose rows nobody would read, is refused before it begins. F# writes values as parameters (`@day`): an interpolated text there puts them into the SQL.
+* **What there is, in SQL**: `SHOW TABLES` (`name`, and `kind`: `TABLE` made by SQL, `VIEW`, or `ADDED` by the program and only read), and `DESCRIBE t`, `DESCRIBE SELECT ...`, `DESCRIBE 'a.parquet'` (`column_name`, `column_type`, `null`, `default`).
+  They give rows, as a query does: `catalog.Query("SHOW TABLES").Show()`.
+* **How a query is run**: `query.Explain()`, in LINQ as of SQL, or `EXPLAIN SELECT ...`, a line of it in each row. Nothing is run. It has the joins in their order, and of each table which columns are read and by which filter its files are.
+
+  ```
+  Limit 5
+  └── Sort by total DESC
+      └── Group by city: total = sum(amount)
+          └── Inner join on id = shop_id
+              ├── Scan shops (memory, 50 rows): id, city
+              └── Scan sales (Parquet, 1000000 rows): shop_id, amount
+                    filtered as it is read: day >= DATE '2026-06-01'
+  ```
+
+  * `EXPLAIN` before `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY` and `CREATE TABLE ... AS` shows how their rows are worked out, and changes nothing. (`MERGE` reads its source once, before the plan shown, which has it where it is used.) There is no `EXPLAIN ANALYZE`.
+  * `Count()`, `Sum(..)` and the like run where they are written: explain the query before them.
+  * Columns of one name that are read side by side are told apart by their tables (`shops.id`), or by a number where those do not do it: `city#1`, `city#2`, first given on a line `Names: city#1 = city`.
+  * It is for people to read; another version may write it otherwise.
 * **Views in SQL**: `CREATE VIEW v AS SELECT ...` keeps the text of a query, read anew each time: rows inserted later are seen, and files it names are listed again. A table it reads may be altered or dropped: the view then
   says so when it is read, and works again once there is such a table. (`catalog.Add("v", catalog.Query(..))` is of the rows there were.)
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
@@ -350,6 +371,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 | `Files/FileColumns.cs` | A planned query bound with the columns of a file: names, UUIDs, marks, the order it declares |
 | `Files/FileFormats.cs`, `Files/FileWrites.cs` | The formats' writers as a run drives them; one file whole or not at all, a stream, a dataset |
 | `Sql/SqlCatalog.cs`, `Sql/SqlCatalog.Changes.cs` | `SqlCatalog`: the tables and functions of SQL queries by name; the tables that SQL makes, and the statements that change them (as queries: `Samidare/Sql/SqlChanges.fs`) |
+| `Sql/SqlStatement.cs` | `SqlStatement`: one of a text of several |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
 | `Linq/Windows/` | `Window`, `Over` and the functions of values: names alone, which the compiler reads (`Samidare/Translators/ValueWindows.fs`) |
@@ -359,7 +381,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 | `Linq/AsyncQueryExtensions.cs` | The awaited forms |
 | `Linq/ElementCode.cs` | What is made for a type of elements or groups known only as a query runs |
 | `Generated/QueryTypes.cs` | What generated code tells of these types, for an app without dynamic code |
-| `PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value |
+| `PlanRun.cs` | A plan bound for the engine, and what it gives read as rows or as one value; its text (`Inazuma/Binding/PlanReads.cs`, `Samidare/Facade/PlanText.fs`) |
 | `EngineBackend.cs` | The engine as the compiler sees it: its capabilities, and collections in memory as tables |
 | `StoredOrder.cs` | The order a caller says the rows are stored in, compiled from the query that says it |
 | `RowsSource.cs` | An enumerable as a table the engine reads (`IBatchSource`), a batch at a time |
@@ -372,5 +394,5 @@ facade and by LINQ to Objects; one that is refused is listed with its reasons in
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
 runs over a SQL query over a view too, as rows of a type. `WriteTests.cs` writes the rows of every shape in each format and reads them again, and has the rules of what is written. `DataFrameTests.cs`, `ShowTests.cs`, `SummaryTests.cs` and `ExchangeTests.cs` have the rules of frames.
-`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlTableTests.cs` those of tables and views made in SQL, `SqlParameterTests.cs` those of parameters. `tests/Kaminari.Aot.Tests` publishes the
+`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlTableTests.cs` those of tables and views made in SQL, `SqlParameterTests.cs` those of parameters, `SqlStatementsTests.cs` those of texts of several statements, `ExplainTests.cs` those of plans as text. `tests/Kaminari.Aot.Tests` publishes the
 same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.

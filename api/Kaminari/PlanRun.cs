@@ -31,6 +31,13 @@ internal static class PlanRun
     public static CompiledQuery Create(LogicalPlan plan, IEnumerable<SourceBinding> sources, EngineOptions? options, int[]? inOrder = null) =>
         CompiledQuery.Create(plan, [.. sources.Select(static source => source is SourceBinding.InMemory rows ? SourceBinding.NewTable(RowsSource.Of(rows.rows, rows.elementType)) : source)], options, inOrder);
 
+    /// <summary>The plan as the engine runs it, as text. Nothing is read.</summary>
+    /// <param name="rows">What gives the rows.</param>
+    /// <param name="above">What the plan is of, in a line above it; null: nothing is said.</param>
+    /// <exception cref="QueryRefusedException">The engine does not run a part of it.</exception>
+    public static string Explain(PlannedRows rows, string? above = null) =>
+        Bind(rows.Plan, rows.Sources, (rows.Options ?? EngineOptions.Default) with { Explains = true }, rows.InOrder).Explain(above);
+
     /// <summary>The rows of a run, read as they are asked for; given up before the end, the run ends there.</summary>
     public static IEnumerable<T> Rows<T>(CompiledQuery query, RowReading reading) => Rows<T>(query.Execute, reading);
 

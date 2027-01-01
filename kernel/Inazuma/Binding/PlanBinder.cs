@@ -37,6 +37,9 @@ internal sealed partial class PlanBinder
         /// <summary>What the source filters its rows by itself.</summary>
         public ScalarExpr? Filter { get; set; }
 
+        /// <summary>The node that reads it, where what is read is to be told (<see cref="PlanReads"/>).</summary>
+        public LogicalPlan? Scan { get; set; }
+
         /// <summary>The slot of that source.</summary>
         public int Slot { get; set; } = -1;
 
@@ -117,13 +120,13 @@ internal sealed partial class PlanBinder
         {
             Draft first = new(unsupported)
             {
-                Expressions = Expressions.TakeFirst(limit + 1), Columns = Columns, Source = Source, Filter = Filter, Slot = Slot, InOrder = InOrder, FromEnd = FromEnd,
+                Expressions = Expressions.TakeFirst(limit + 1), Columns = Columns, Source = Source, Filter = Filter, Scan = Scan, Slot = Slot, InOrder = InOrder, FromEnd = FromEnd,
                 Merge = Merge, Grouped = Grouped, Turned = Turned, Limited = Limited, Reads = Reads, Inputs = Inputs, Part = Part, Joins = Joins,
             };
             first.Limits.AddRange(Limits);
             first.Kept.AddRange(Kept.Where(k => first.Expressions.Steps.Contains(k.Step)));
             Kept.RemoveAll(first.Kept.Contains);
-            (Source, Filter, Slot, InOrder, FromEnd, Merge, Grouped, Turned, Limited, Reads, Inputs, Part) = (null, null, -1, false, false, null, null, null, first, null, [], BuildRows.All);
+            (Source, Filter, Scan, Slot, InOrder, FromEnd, Merge, Grouped, Turned, Limited, Reads, Inputs, Part) = (null, null, null, -1, false, false, null, null, null, first, null, [], BuildRows.All);
             Columns = [];
             foreach (int register in first.Columns.Select(static c => c.Register).Concat(first.Expressions.Steps.Select(static s => s.Writes)).Where(static r => r >= 0).Distinct()) Read(register);
         }
@@ -144,6 +147,7 @@ internal sealed partial class PlanBinder
     }
 
     private readonly IReadOnlyList<SourceBinding> _sources;
+    private PlanReads? _reads; // what is told of the scans and the filters, if it is asked for
     private IBatchSource? _round; // the source with other rows each time the plan is run, if one is
     private readonly List<string> _unsupported = [];
     private readonly Dictionary<int, int> _uses = []; // of each Shared subplan, by id
@@ -184,7 +188,7 @@ internal sealed partial class PlanBinder
     private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight, NearestKeys? Nearest = null);
 
     /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs, no grouping done as its rows come and no sort left out.</summary>
-    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, out int, bool, IBatchSource)"/>
+    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int, out int, bool, IBatchSource, PlanReads)"/>
     public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null) =>
         Bind(plan, sources, build, inOrder, merge: false, group: false, out _, out _, out _, out _);
 
@@ -200,9 +204,10 @@ internal sealed partial class PlanBinder
     /// <param name="numbered">How many numberings aggregates of the rows of one value each find their states by (<see cref="CompiledQuery.Numbered"/>).</param>
     /// <param name="threads">Whether several threads will run it: what comes behind a limit is then cut off from it where it would keep them from the work (<see cref="CutLimits"/>).</param>
     /// <param name="round">The source with other rows each time the plan is run (<see cref="LastingStages"/>): a join builds the side that does not read it, where it may; null: none is.</param>
+    /// <param name="reads">Is told what is read of each source, and by which filter; null: no one asks.</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     /// <exception cref="ArgumentException">A source to be read in the order it says is none of the plan's, or says no order.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped, out int numbered, bool threads = false, IBatchSource? round = null)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped, out int numbered, bool threads = false, IBatchSource? round = null, PlanReads? reads = null)
     {
         inOrder ??= [];
         foreach (int slot in inOrder)
@@ -215,7 +220,8 @@ internal sealed partial class PlanBinder
                 throw new ArgumentException($"The plan leans on the order the rows of '{table.Name}' come in, but that source says none: the plan was made for another source.", nameof(inOrder));
         }
         plan = FieldReads.apply(plan);
-        PlanBinder binder = new(sources, build, inOrder, merge, group, threads) { _round = round };
+        if (reads is not null) reads.Plan = plan = PlanText.distinctNodes(plan);
+        PlanBinder binder = new(sources, build, inOrder, merge, group, threads) { _round = round, _reads = reads };
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
@@ -299,6 +305,7 @@ internal sealed partial class PlanBinder
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));
             foreach (Draft input in draft.Inputs) next.Add(input, draft);
             pipelines.Add(draft, pipeline);
+            if (draft.Scan is not null) _reads?.Pipelines[draft.Scan] = pipeline;
         }
         ILookup<Draft, Draft> ofEnd = drafts.ToLookup(End);
         return [.. ends.Select(StageOf)];
@@ -373,6 +380,7 @@ internal sealed partial class PlanBinder
             case LogicalPlan.Scan scan:
             {
                 Bound? table = Scan(scan.source, scan.schema);
+                if (_reads is not null) table?.Draft.Scan = scan;
                 return table is not null && _window is var (skip, take) ? Limited(table, skip, take) : table;
             }
 
@@ -394,7 +402,9 @@ internal sealed partial class PlanBinder
                     if (taken[0] is { } over) Keep(all, over);
                     return Without(all, input.Scope.Columns.Count);
                 }
-                if (LeftBySource(input, filter.predicate) is { } left) Keep(input, left);
+                ScalarExpr? left = LeftBySource(input, filter.predicate);
+                _reads?.Left[filter] = left;
+                if (left is not null) Keep(input, left);
                 return input;
 
                 // The rows a predicate is true for, where it is supported (else noted).

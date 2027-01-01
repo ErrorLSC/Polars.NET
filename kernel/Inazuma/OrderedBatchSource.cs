@@ -17,6 +17,10 @@ internal sealed class OrderedBatchSource(IBatchSource table, FSharpList<ColumnOr
 
     public string Name => table.Name;
 
+    public string Kind => table.Kind;
+
+    public IEnumerable<(string Heading, string Plan)> Plans => table.Plans;
+
     public LogicalSchema Schema => table.Schema;
 
     public FSharpOption<long>? EstimatedRows => (table as ISourceStatistics)?.EstimatedRows;

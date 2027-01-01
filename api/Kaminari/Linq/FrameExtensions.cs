@@ -17,6 +17,18 @@ public static class FrameExtensions
     public static async Task<DataFrame<T>> ToDataFrameAsync<T>(this IQueryable<T> source, CancellationToken cancellationToken = default) => await CollectAsync(source, async: true, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
+    /// How the engine runs the query, as text, a line for each step beneath the one that takes its rows: the joins in their order, and of each table the columns that are read and the filter its files are read by.
+    /// Nothing is run: of a query that ends in one value (<c>Count</c>, <c>Sum</c>) the text is that of the rows before it. It is for people to read: the text is no format, and another version may write it otherwise.
+    /// <code>
+    /// Console.WriteLine(sales.Where(s => s.Day >= day).GroupBy(s => s.Shop).Select(g => new { g.Key, Total = g.Sum(s => s.Amount) }).Explain());
+    /// </code>
+    /// </summary>
+    /// <param name="source">The query.</param>
+    /// <exception cref="InvalidOperationException">The query is another provider's.</exception>
+    /// <exception cref="NotSupportedException">The query cannot run in the engine as a whole.</exception>
+    public static string Explain<T>(this IQueryable<T> source) => PlanRun.Explain(AsyncQueryExtensions.Of(source).Beneath());
+
+    /// <summary>
     /// Runs the query for its first rows, and writes them to the console as a table, below their columns' names and types: no more is read than they need. Where it is wider than the
     /// console, long values are cut and columns in the middle left out. Of a frame the last rows are shown too (<see cref="DataFrame{T}.Show"/>).
     /// </summary>

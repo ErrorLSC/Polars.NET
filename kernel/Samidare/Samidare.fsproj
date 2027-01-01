@@ -156,6 +156,7 @@
     <Compile Include="ScalarPlanner.fs" />
     <Compile Include="Pipeline/Folds.fs" />
     <Compile Include="Facade/Interop.fs" />
+    <Compile Include="Facade/PlanText.fs" />
     <Compile Include="Facade/Facade.fs" />
   </ItemGroup>
 
