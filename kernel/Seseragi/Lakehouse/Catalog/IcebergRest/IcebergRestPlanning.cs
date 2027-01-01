@@ -31,10 +31,6 @@ internal sealed partial class IcebergRestClient
 
     /// <summary>Asks the catalog to plan a scan of a table (the request's members written by <paramref name="request"/>).</summary>
     /// <exception cref="CatalogException">The catalog does not plan scans, refused, or could not be reached.</exception>
-    public IcebergPlanAnswer PlanTableScan(string[] ns, string table, TableMetadata metadata, Action<Utf8JsonWriter> request) =>
-        DualMode.Sync(PlanTableScanAsync(ns, table, metadata, request, async: false, default));
-
-    /// <inheritdoc cref="PlanTableScan"/>
     public async ValueTask<IcebergPlanAnswer> PlanTableScanAsync(string[] ns, string table, TableMetadata metadata, Action<Utf8JsonWriter> request, bool async, CancellationToken cancellationToken)
     {
         Session session = await RequireAsync(async, cancellationToken, PlanTableScanEndpoint, "scan planning (the table asks for it: scan-planning-mode=server)").ConfigureAwait(false);
@@ -45,10 +41,6 @@ internal sealed partial class IcebergRestClient
 
     /// <summary>The result of an asynchronous plan.</summary>
     /// <exception cref="CatalogException">The catalog does not serve it, refused (a plan it no longer knows: 404), or could not be reached.</exception>
-    public IcebergPlanAnswer FetchPlanningResult(string[] ns, string table, TableMetadata metadata, string planId) =>
-        DualMode.Sync(FetchPlanningResultAsync(ns, table, metadata, planId, async: false, default));
-
-    /// <inheritdoc cref="FetchPlanningResult"/>
     public async ValueTask<IcebergPlanAnswer> FetchPlanningResultAsync(string[] ns, string table, TableMetadata metadata, string planId, bool async, CancellationToken cancellationToken)
     {
         Session session = await RequireAsync(async, cancellationToken, FetchPlanningResultEndpoint, "the results of asynchronous scan planning").ConfigureAwait(false);
@@ -58,10 +50,6 @@ internal sealed partial class IcebergRestClient
 
     /// <summary>The tasks of a plan task.</summary>
     /// <exception cref="CatalogException">The catalog does not serve it, refused, or could not be reached.</exception>
-    public IcebergPlanAnswer FetchScanTasks(string[] ns, string table, TableMetadata metadata, string planTask) =>
-        DualMode.Sync(FetchScanTasksAsync(ns, table, metadata, planTask, async: false, default));
-
-    /// <inheritdoc cref="FetchScanTasks"/>
     public async ValueTask<IcebergPlanAnswer> FetchScanTasksAsync(string[] ns, string table, TableMetadata metadata, string planTask, bool async, CancellationToken cancellationToken)
     {
         Session session = await RequireAsync(async, cancellationToken, FetchScanTasksEndpoint, "the scan tasks of a plan").ConfigureAwait(false);
@@ -73,10 +61,6 @@ internal sealed partial class IcebergRestClient
 
     /// <summary>Cancels a plan (its state released on the server); a plan the server no longer knows is no error.</summary>
     /// <exception cref="CatalogException">The catalog refused otherwise or could not be reached.</exception>
-    public void CancelPlanning(string[] ns, string table, string planId) =>
-        DualMode.Sync(CancelPlanningAsync(ns, table, planId, async: false, default));
-
-    /// <inheritdoc cref="CancelPlanning"/>
     public async ValueTask CancelPlanningAsync(string[] ns, string table, string planId, bool async, CancellationToken cancellationToken)
     {
         Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);

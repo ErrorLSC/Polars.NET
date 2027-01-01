@@ -37,9 +37,6 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
         ("application_credentials", ["google_application_credentials", "application_credentials"]),
         ("skip_signature", ["google_skip_signature", "skip_signature"]));
 
-    /// <summary>The canonical key of a configuration key, or null when object_store would not know it.</summary>
-    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key);
-
     /// <summary>
     /// The settings, or null with the reason when they need something this client does not implement (credentials of
     /// other kinds than service accounts and gcloud users, https:// proxies, settings it does not serve), or credentials

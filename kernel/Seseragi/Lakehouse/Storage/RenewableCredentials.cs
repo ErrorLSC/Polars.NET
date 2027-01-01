@@ -62,9 +62,6 @@ public sealed class RenewableCredentials
     private static Func<bool, CancellationToken, ValueTask<VendedCredentials>> Blocking(Func<VendedCredentials> fetch) =>
         (_, _) => ValueTask.FromResult(fetch());
 
-    /// <summary>Whether the credentials held need no renewal now (asking does not fetch).</summary>
-    internal bool Fresh(out VendedCredentials? current) => _renewing.Fresh(out current);
-
     /// <summary>The credentials of one store, made from the vended ones each time those change.</summary>
     internal sealed class Projection<T>(RenewableCredentials source, Func<IReadOnlyDictionary<string, string>, T> make)
         : CredentialSource<T> where T : class

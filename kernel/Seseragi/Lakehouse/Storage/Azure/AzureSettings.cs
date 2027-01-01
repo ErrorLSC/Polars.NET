@@ -74,9 +74,6 @@ internal sealed record AzureSettings(string ServiceUrl, string Account, AzureAut
         ("fabric_session_token", ["azure_fabric_session_token", "fabric_session_token"]),
         ("fabric_cluster_identifier", ["azure_fabric_cluster_identifier", "fabric_cluster_identifier"]));
 
-    /// <summary>The canonical Azure key of a configuration key, or null when object_store would not know it.</summary>
-    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key);
-
     /// <summary>
     /// The settings for a container, or null with the reason when they need something this client does not
     /// implement (Microsoft Fabric endpoints and tokens, https:// proxies, settings it does not serve).

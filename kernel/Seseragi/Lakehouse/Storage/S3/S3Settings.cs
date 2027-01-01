@@ -11,7 +11,7 @@ namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
 /// keys means the same here as in an engine built on that library. Settings this client does not implement leave
 /// the location to another implementation (see <see cref="Resolve"/>).
 /// </summary>
-internal sealed record S3Settings(
+internal sealed partial record S3Settings(
     string BucketEndpoint, string Region, CredentialSource<AwsCredential>? Credential, S3Headers? Headers = null, HttpOptions? Http = null,
     bool? UnsignedPayload = null)
 {
@@ -85,9 +85,6 @@ internal sealed record S3Settings(
         return (settings, reason);
     }
 
-    /// <summary>The canonical S3 key of a configuration key, or null when object_store would ignore it.</summary>
-    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key);
-
     /// <summary>
     /// The settings for bucket <paramref name="bucket"/>, or null with the reason when they need something this
     /// client does not implement (S3 Express, https:// proxies, checksums, conditional puts other than ETags, ...).
@@ -141,7 +138,7 @@ internal sealed record S3Settings(
             ?? fromEnvironment.GetValueOrDefault("default_region");
         if (region is null && awsConfigFile is not null)
         {
-            Match match = Regex.Match(awsConfigFile, @"region\s*=\s*([^\r\n]*)");
+            Match match = RegionEntry().Match(awsConfigFile);
             if (match.Success) region = match.Groups[1].Value;
         }
         region ??= explicitKeys.GetValueOrDefault("default_region");
@@ -196,22 +193,30 @@ internal sealed record S3Settings(
     internal static Dictionary<string, string> CredentialsFile(string? text, IReadOnlyDictionary<string, string> fromEnvironment)
     {
         var found = new Dictionary<string, string>(StringComparer.Ordinal);
-        (string Key, string Pattern)[] entries =
-        [
-            ("access_key_id", @"aws_access_key_id\s*=\s*([^\r\n]*)"),
-            ("secret_access_key", @"aws_secret_access_key\s*=\s*([^\r\n]*)"),
-            ("token", @"aws_session_token\s*=\s*([^\r\n]*)"),
-        ];
+        (string Key, Regex Entry)[] entries =
+            [("access_key_id", AccessKeyEntry()), ("secret_access_key", SecretEntry()), ("token", TokenEntry())];
         if (text is null || entries.All(e => fromEnvironment.ContainsKey(e.Key))) return found;
-        foreach (var (key, pattern) in entries)
+        foreach (var (key, entry) in entries)
         {
             if (fromEnvironment.ContainsKey(key)) continue;
-            Match match = Regex.Match(text, pattern);
+            Match match = entry.Match(text);
             if (!match.Success) break;
             found[key] = match.Groups[1].Value;
         }
         return found;
     }
+
+    [GeneratedRegex(@"region\s*=\s*([^\r\n]*)")]
+    private static partial Regex RegionEntry();
+
+    [GeneratedRegex(@"aws_access_key_id\s*=\s*([^\r\n]*)")]
+    private static partial Regex AccessKeyEntry();
+
+    [GeneratedRegex(@"aws_secret_access_key\s*=\s*([^\r\n]*)")]
+    private static partial Regex SecretEntry();
+
+    [GeneratedRegex(@"aws_session_token\s*=\s*([^\r\n]*)")]
+    private static partial Regex TokenEntry();
 
     /// <summary>
     /// The credentials, chosen as the object_store library chooses them: static keys; a web identity token with a
