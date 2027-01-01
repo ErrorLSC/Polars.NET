@@ -98,14 +98,7 @@ public static class IdentityColumns
             [AllowExplicitInsertKey] = allowExplicitInsert ? "true" : "false",
             [StartKey] = start.ToString(CultureInfo.InvariantCulture),
         };
-        return new StructField
-        {
-            Name = field.Name,
-            Type = field.Type,
-            Nullable = field.Nullable,
-            Metadata = metadata,
-            JsonMetadataKeys = new HashSet<string>(field.JsonMetadataKeys) { StepKey, AllowExplicitInsertKey, StartKey },
-        };
+        return field.With(metadata: metadata, jsonKeys: [StepKey, AllowExplicitInsertKey, StartKey]);
     }
 
     /// <summary>
@@ -125,14 +118,7 @@ public static class IdentityColumns
             {
                 [HighWaterMarkKey] = mark.ToString(CultureInfo.InvariantCulture),
             };
-            return new StructField
-            {
-                Name = field.Name,
-                Type = field.Type,
-                Nullable = field.Nullable,
-                Metadata = values,
-                JsonMetadataKeys = new HashSet<string>(field.JsonMetadataKeys) { HighWaterMarkKey },
-            };
+            return field.With(metadata: values, jsonKeys: [HighWaterMarkKey]);
         })];
         return metadata.With(new StructType(fields).ToJson());
     }

@@ -13,6 +13,36 @@ public abstract class DeltaType
 
     /// <summary>The type as the schema JSON writes it when it is a plain name, else a readable rendering.</summary>
     public abstract override string ToString();
+
+    /// <summary>
+    /// The fields of structs in the type at any depth, each before those inside it, with the names down to it (<c>element</c>, <c>key</c> and <c>value</c> through arrays and maps).
+    /// </summary>
+    internal IEnumerable<(string[] Path, StructField Field)> AllFields() => FieldsUnder([]);
+
+    private IEnumerable<(string[] Path, StructField Field)> FieldsUnder(string[] path) => this switch
+    {
+        StructType s => s.Fields.SelectMany(f => ((string[] Path, StructField Field)[])[([.. path, f.Name], f), .. f.Type.FieldsUnder([.. path, f.Name])]),
+        ArrayType a => a.ElementType.FieldsUnder([.. path, "element"]),
+        MapType m => [.. m.KeyType.FieldsUnder([.. path, "key"]), .. m.ValueType.FieldsUnder([.. path, "value"])],
+        _ => [],
+    };
+
+    /// <summary>
+    /// The type with its struct's fields as <paramref name="change"/> gives them, those of structs in its arrays and maps too, one after the other as the schema has them (a map's keys before
+    /// its values). What is inside a field is for <paramref name="change"/> to change.
+    /// </summary>
+    internal DeltaType WithFields(Func<StructField, StructField> change) => WithFields([], (_, field) => change(field));
+
+    /// <summary><see cref="WithFields(Func{StructField, StructField})"/>, each field with the names down to it, as <see cref="AllFields"/> gives them.</summary>
+    /// <param name="path">The names down to this type.</param>
+    /// <param name="change">Gives the field there is to be for one.</param>
+    internal DeltaType WithFields(string[] path, Func<string[], StructField, StructField> change) => this switch
+    {
+        StructType s => new StructType([.. s.Fields.Select(f => change([.. path, f.Name], f))]),
+        ArrayType a => new ArrayType(a.ElementType.WithFields([.. path, "element"], change), a.ContainsNull),
+        MapType m => new MapType(m.KeyType.WithFields([.. path, "key"], change), m.ValueType.WithFields([.. path, "value"], change), m.ValueContainsNull),
+        _ => this,
+    };
 }
 
 /// <summary>A type written as a bare name: <c>string</c>, <c>long</c>, <c>timestamp_ntz</c> and so on.</summary>
@@ -105,10 +135,11 @@ public sealed class StructField
     /// </summary>
     public IReadOnlySet<string> JsonMetadataKeys { get; init; } = EmptySet;
 
-    /// <summary>The same field with the parts given replaced (null: kept).</summary>
-    internal StructField With(string? name = null, DeltaType? type = null, bool? nullable = null, IReadOnlyDictionary<string, string>? metadata = null) => new()
+    /// <summary>The same field with the parts given replaced (null: kept); <paramref name="jsonKeys"/> are added to <see cref="JsonMetadataKeys"/>.</summary>
+    internal StructField With(string? name = null, DeltaType? type = null, bool? nullable = null, IReadOnlyDictionary<string, string>? metadata = null, string[]? jsonKeys = null) => new()
     {
-        Name = name ?? Name, Type = type ?? Type, Nullable = nullable ?? Nullable, Metadata = metadata ?? Metadata, JsonMetadataKeys = JsonMetadataKeys,
+        Name = name ?? Name, Type = type ?? Type, Nullable = nullable ?? Nullable, Metadata = metadata ?? Metadata,
+        JsonMetadataKeys = jsonKeys is null ? JsonMetadataKeys : (HashSet<string>)[.. JsonMetadataKeys, .. jsonKeys],
     };
 
     private static readonly IReadOnlySet<string> EmptySet = FrozenSet<string>.Empty;

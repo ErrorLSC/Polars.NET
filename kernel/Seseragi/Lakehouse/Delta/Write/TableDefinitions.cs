@@ -19,7 +19,7 @@ internal static class TableDefinitions
     private static ProtocolAction TypesAndProperties(StructType schema, IReadOnlyDictionary<string, string> configuration)
     {
         bool On(string key) => TableFeatures.IsTrue(configuration, key);
-        bool ntz = AnyType(schema, t => t is PrimitiveType { Name: PrimitiveType.TimestampNtz });
+        bool ntz = SchemaEvolution.HasNtz(schema);
         bool vectors = On(TableFeatures.EnableDeletionVectorsKey);
         bool changeFeed = On(ChangeFeed.EnableKey);
         bool mapping = TableFeatures.ColumnMappingModeOf(configuration) != ColumnMappingMode.None;
@@ -106,17 +106,9 @@ internal static class TableDefinitions
 
     /// <summary>A new table's properties: with row tracking on, the names of its materialized columns too (as Spark).</summary>
     private static IReadOnlyDictionary<string, string> WithRowTrackingNames(IReadOnlyDictionary<string, string> configuration) =>
-        configuration.TryGetValue(RowTracking.EnableKey, out string? on) && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase)
+        TableFeatures.IsTrue(configuration, RowTracking.EnableKey)
             ? RowTracking.WithMaterializedColumnNames(configuration)
             : configuration;
-
-    private static bool AnyType(DeltaType type, Func<DeltaType, bool> test) => test(type) || type switch
-    {
-        StructType s => s.Fields.Any(f => AnyType(f.Type, test)),
-        ArrayType a => AnyType(a.ElementType, test),
-        MapType m => AnyType(m.KeyType, test) || AnyType(m.ValueType, test),
-        _ => false,
-    };
 
     /// <summary>Refuses partition columns the data lacks or whose type cannot partition a table.</summary>
     public static void CheckPartitionColumns(StructType schema, string[] partitions)
@@ -178,39 +170,15 @@ internal static class TableDefinitions
         if (existing.Files.Count == 0
             || TableFeatures.ColumnMappingModeOf(existing.Metadata) == ColumnMappingMode.None
             || TableFeatures.ColumnMappingModeOf(replacement) == ColumnMappingMode.None
-            || !(replacement.Configuration.TryGetValue(ChangeFeed.EnableKey, out string? on) && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase)))
+            || !TableFeatures.IsTrue(replacement.Configuration, ChangeFeed.EnableKey))
             return;
-        var kept = new HashSet<string>(StringComparer.Ordinal);
-        Walk(schema, "", (field, _) => kept.Add(field.PhysicalName));
-        List<string> dropped = [];
-        Walk(existing.Schema, "", (field, path) => { if (!kept.Contains(field.PhysicalName)) dropped.Add(path); });
-        if (dropped.Count == 0) return;
+        var kept = schema.AllFields().Select(static f => f.Field.PhysicalName).ToHashSet(StringComparer.Ordinal);
+        string[] dropped = [.. existing.Schema.AllFields().Where(f => !kept.Contains(f.Field.PhysicalName)).Select(static f => string.Join('.', f.Path))];
+        if (dropped.Length == 0) return;
         throw new DeltaException(
             $"Operation \"{operation}\" is not allowed when the table has enabled change data feed (CDF) and has undergone schema changes " +
             $"using DROP COLUMN or RENAME COLUMN: the new schema drops or renames {string.Join(", ", dropped.Select(p => $"'{p}'"))} " +
             "(a column whose name or type changes counts as dropped). Keep those columns as they are, or delete the table's rows first.");
-
-        static void Walk(DeltaType type, string path, Action<StructField, string> visit)
-        {
-            switch (type)
-            {
-                case StructType s:
-                    foreach (StructField field in s.Fields)
-                    {
-                        string at = path.Length == 0 ? field.Name : $"{path}.{field.Name}";
-                        visit(field, at);
-                        Walk(field.Type, at, visit);
-                    }
-                    break;
-                case ArrayType a:
-                    Walk(a.ElementType, path + ".element", visit);
-                    break;
-                case MapType m:
-                    Walk(m.KeyType, path + ".key", visit);
-                    Walk(m.ValueType, path + ".value", visit);
-                    break;
-            }
-        }
     }
 
     /// <summary>The table's protocol raised to support what <paramref name="needed"/> supports; never lowered.</summary>

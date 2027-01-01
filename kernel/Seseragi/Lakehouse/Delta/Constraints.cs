@@ -59,13 +59,7 @@ public static class Constraints
     }
 
     /// <summary>Whether a field inside the type (at any depth) has the metadata key.</summary>
-    private static bool HasNested(DeltaType type, string key) => type switch
-    {
-        StructType s => s.Fields.Any(f => f.Metadata.ContainsKey(key) || HasNested(f.Type, key)),
-        ArrayType a => HasNested(a.ElementType, key),
-        MapType m => HasNested(m.KeyType, key) || HasNested(m.ValueType, key),
-        _ => false,
-    };
+    private static bool HasNested(DeltaType type, string key) => type.AllFields().Any(f => f.Field.Metadata.ContainsKey(key));
 
     /// <summary>The name Spark reports a generated column's check under.</summary>
     public const string GeneratedColumnName = "Generated Column";

@@ -17,7 +17,7 @@ for writes, merges and DDL, and column names as Spark writes them.
 | File | What it holds |
 |---|---|
 | `DeltaArrow.cs` | The Arrow types a table's columns are read in; the ids of mapped columns on them, and by the names files have. |
-| `DeltaType.cs` | `DeltaType`, `PrimitiveType`, `DecimalType`, `ArrayType`, `MapType`, `StructField`, `StructType`: the schema model, field metadata kept as read, column-mapping id and physical name. |
+| `DeltaType.cs` | `DeltaType`, `PrimitiveType`, `DecimalType`, `ArrayType`, `MapType`, `StructField`, `StructType`: the schema model, field metadata kept as read, column-mapping id and physical name; the fields at any depth, read (`AllFields`) or changed (`WithFields`). |
 | `ParquetTypes.cs` | The type a leaf of a Parquet file's schema is read as (CONVERT, and which files hold an older type). |
 | `SchemaEvolution.cs` | Schema changes for writes, merges and DDL: casts, type widening (with `delta.typeChanges`), mergeSchema, overwrite and REPLACE schemas, column-mapping ids, IcebergCompat nested ids, the timestampNtz feature. |
 | `ColumnNames.cs` | Column names split, quoted for table properties, and shown as `commitInfo` shows them. |

@@ -124,27 +124,35 @@ public static class SchemaEvolution
         StructType table = StructType.Parse(metadata.SchemaString);
         bool widening = WideningEnabled(metadata, protocol);
         ColumnMappingMode mapping = TableFeatures.ColumnMappingModeOf(metadata);
-        int maxId = MaxColumnId(metadata, table);
 
-        var context = new MergeContext(evolve, widening, mapping, allowMissingColumns, maxId, data);
+        var context = new MergeContext(evolve, widening, mapping, allowMissingColumns, new ColumnIds(MaxColumnId(metadata, table)), data);
         var merged = (StructType)MergeStruct(table, incoming, context, path: null);
         bool schemaChanged = context.Changed;
-        maxId = context.MaxId;
         if (schemaChanged) EnsureSupported(protocol, merged);
-        changed = schemaChanged ? WithSchema(metadata, merged, mapping == ColumnMappingMode.None ? null : maxId) : null;
+        changed = schemaChanged ? WithSchema(metadata, merged, mapping == ColumnMappingMode.None ? null : context.Ids.Last) : null;
         // The schema as committed: under IcebergCompat, new list and map fields got their nested ids there.
         return changed is null ? merged : StructType.Parse(changed.SchemaString);
     }
 
 
-    private sealed class MergeContext(bool evolve, bool widening, ColumnMappingMode mapping, bool allowMissing, int maxId, string data)
+    /// <summary>The column ids given out under column mapping, one after the other.</summary>
+    private sealed class ColumnIds(int last)
+    {
+        /// <summary>The highest one so far.</summary>
+        public int Last { get; private set; } = last;
+
+        /// <summary>The next one, as field metadata has it.</summary>
+        public string Next() => (++Last).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private sealed class MergeContext(bool evolve, bool widening, ColumnMappingMode mapping, bool allowMissing, ColumnIds ids, string data)
     {
         public string Data { get; } = data;
         public bool Evolve { get; } = evolve;
         public bool Widening { get; } = widening;
         public ColumnMappingMode Mapping { get; } = mapping;
         public bool AllowMissing { get; } = allowMissing;
-        public int MaxId = maxId;
+        public ColumnIds Ids { get; } = ids;
         public bool Changed;
     }
 
@@ -179,7 +187,7 @@ public static class SchemaEvolution
             foreach (StructField field in added)
             {
                 var plain = new StructField { Name = field.Name, Type = Nullable(field.Type), Nullable = true };
-                fields.Add(context.Mapping == ColumnMappingMode.None ? plain : Mapped(plain, ref context.MaxId));
+                fields.Add(context.Mapping == ColumnMappingMode.None ? plain : Mapped(plain, context.Ids));
             }
             context.Changed = true;
         }
@@ -314,11 +322,9 @@ public static class SchemaEvolution
     public static MetadataAction Replace(MetadataAction metadata, StructType schema, IReadOnlyList<string> partitionColumns)
     {
         ColumnMappingMode mapping = TableFeatures.ColumnMappingModeOf(metadata);
-        int maxId = MaxColumnId(metadata, StructType.Parse(metadata.SchemaString));
-        StructType fresh = mapping == ColumnMappingMode.None
-            ? schema
-            : new StructType([.. schema.Fields.Select(f => Mapped(Unmapped(f), ref maxId))]);
-        return WithSchema(metadata, fresh, mapping == ColumnMappingMode.None ? null : maxId).With(partitionColumns: partitionColumns);
+        var ids = new ColumnIds(MaxColumnId(metadata, StructType.Parse(metadata.SchemaString)));
+        StructType fresh = mapping == ColumnMappingMode.None ? schema : new StructType([.. schema.Fields.Select(f => Mapped(Unmapped(f), ids))]);
+        return WithSchema(metadata, fresh, mapping == ColumnMappingMode.None ? null : ids.Last).With(partitionColumns: partitionColumns);
     }
 
     /// <summary>
@@ -334,75 +340,35 @@ public static class SchemaEvolution
         ColumnMappingMode mapping = TableFeatures.ColumnMappingModeOf(metadata);
         if (mapping == ColumnMappingMode.None) return Replace(metadata, schema, partitionColumns);
         StructType old = StructType.Parse(previous.SchemaString);
-        int maxId = Math.Max(MaxColumnId(metadata, StructType.Parse(metadata.SchemaString)), MaxColumnId(previous, old));
+        var ids = new ColumnIds(Math.Max(MaxColumnId(metadata, StructType.Parse(metadata.SchemaString)), MaxColumnId(previous, old)));
         var kept = new Dictionary<string, StructField>(StringComparer.OrdinalIgnoreCase);
-        if (TableFeatures.ColumnMappingModeOf(previous) == mapping) Index(old, "", kept);
-        var fresh = (StructType)Remapped(WithoutColumnMapping(schema), "", kept, ref maxId);
-        return WithSchema(metadata, fresh, maxId).With(partitionColumns: partitionColumns);
-
-        // Every mapped field of the previous schema, by path.
-        static void Index(DeltaType type, string path, Dictionary<string, StructField> fields)
+        if (TableFeatures.ColumnMappingModeOf(previous) == mapping)
         {
-            switch (type)
-            {
-                case StructType s:
-                    foreach (StructField field in s.Fields)
-                    {
-                        string at = path + "." + field.Name;
-                        if (field.FieldId is not null && field.Metadata.ContainsKey(StructField.PhysicalNameKey)) fields[at] = field;
-                        Index(field.Type, at, fields);
-                    }
-                    break;
-                case ArrayType a:
-                    Index(a.ElementType, path + ".element", fields);
-                    break;
-                case MapType m:
-                    Index(m.KeyType, path + ".key", fields);
-                    Index(m.ValueType, path + ".value", fields);
-                    break;
-            }
+            // Every mapped field of the previous schema, by path.
+            foreach (var (path, field) in old.AllFields())
+                if (field.FieldId is not null && field.Metadata.ContainsKey(StructField.PhysicalNameKey)) kept[string.Join('.', path)] = field;
         }
+        var fresh = (StructType)WithoutColumnMapping(schema).WithFields([], Remapped);
+        return WithSchema(metadata, fresh, ids.Last).With(partitionColumns: partitionColumns);
 
-        static DeltaType Remapped(DeltaType type, string path, Dictionary<string, StructField> kept, ref int maxId)
+        StructField Remapped(string[] path, StructField field)
         {
-            switch (type)
+            var mapped = new Dictionary<string, string>(field.Metadata);
+            bool nests = false;
+            if (kept.TryGetValue(string.Join('.', path), out StructField? before) && TypeJson(UnmappedType(before.Type)) == TypeJson(field.Type))
             {
-                case StructType s:
-                    var fields = new List<StructField>(s.Fields.Count);
-                    foreach (StructField field in s.Fields)
-                    {
-                        string at = path + "." + field.Name;
-                        var metadata = new Dictionary<string, string>(field.Metadata);
-                        if (kept.TryGetValue(at, out StructField? before) && TypeJson(UnmappedType(before.Type)) == TypeJson(field.Type))
-                        {
-                            metadata[StructField.ColumnIdKey] = before.Metadata[StructField.ColumnIdKey];
-                            metadata[StructField.PhysicalNameKey] = before.Metadata[StructField.PhysicalNameKey];
-                            // Its list elements and map entries keep their ids too (as Spark carries them over).
-                            if (before.Metadata.TryGetValue(IcebergCompat.NestedIdsKey, out string? nested)) metadata[IcebergCompat.NestedIdsKey] = nested;
-                        }
-                        else
-                        {
-                            metadata[StructField.ColumnIdKey] = (++maxId).ToString(CultureInfo.InvariantCulture);
-                            metadata[StructField.PhysicalNameKey] = $"col-{Guid.NewGuid()}";
-                        }
-                        fields.Add(new StructField
-                        {
-                            Name = field.Name, Type = Remapped(field.Type, at, kept, ref maxId), Nullable = field.Nullable,
-                            Metadata = metadata,
-                            JsonMetadataKeys = metadata.ContainsKey(IcebergCompat.NestedIdsKey)
-                                ? new HashSet<string>(field.JsonMetadataKeys) { IcebergCompat.NestedIdsKey }
-                                : field.JsonMetadataKeys,
-                        });
-                    }
-                    return new StructType(fields);
-                case ArrayType a:
-                    return new ArrayType(Remapped(a.ElementType, path + ".element", kept, ref maxId), a.ContainsNull);
-                case MapType m:
-                    DeltaType key = Remapped(m.KeyType, path + ".key", kept, ref maxId);
-                    return new MapType(key, Remapped(m.ValueType, path + ".value", kept, ref maxId), m.ValueContainsNull);
-                default:
-                    return type;
+                mapped[StructField.ColumnIdKey] = before.Metadata[StructField.ColumnIdKey];
+                mapped[StructField.PhysicalNameKey] = before.Metadata[StructField.PhysicalNameKey];
+                // Its list elements and map entries keep their ids too (as Spark carries them over).
+                nests = before.Metadata.TryGetValue(IcebergCompat.NestedIdsKey, out string? nested);
+                if (nests) mapped[IcebergCompat.NestedIdsKey] = nested!;
             }
+            else
+            {
+                mapped[StructField.ColumnIdKey] = ids.Next();
+                mapped[StructField.PhysicalNameKey] = $"col-{Guid.NewGuid()}";
+            }
+            return field.With(type: field.Type.WithFields(path, Remapped), metadata: mapped, jsonKeys: nests ? [IcebergCompat.NestedIdsKey] : null);
         }
 
         // A type as JSON, so that two are compared whole (nested names, nullability, field metadata).
@@ -417,37 +383,16 @@ public static class SchemaEvolution
     public static MetadataAction WithNameMapping(MetadataAction metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);
-        int maxId = MaxColumnId(metadata, StructType.Parse(metadata.SchemaString));
-        var schema = (StructType)Named(StructType.Parse(metadata.SchemaString), ref maxId);
-        return WithSchema(metadata, schema, maxId);
+        StructType schema = StructType.Parse(metadata.SchemaString);
+        var ids = new ColumnIds(MaxColumnId(metadata, schema));
+        return WithSchema(metadata, (StructType)schema.WithFields(Named), ids.Last);
 
-        static DeltaType Named(DeltaType type, ref int maxId)
+        StructField Named(StructField field)
         {
-            switch (type)
-            {
-                case StructType s:
-                    var fields = new List<StructField>(s.Fields.Count);
-                    foreach (StructField field in s.Fields)
-                    {
-                        var fieldMetadata = new Dictionary<string, string>(field.Metadata);
-                        if (!fieldMetadata.ContainsKey(StructField.ColumnIdKey))
-                            fieldMetadata[StructField.ColumnIdKey] = (++maxId).ToString(CultureInfo.InvariantCulture);
-                        fieldMetadata.TryAdd(StructField.PhysicalNameKey, field.Name);
-                        fields.Add(new StructField
-                        {
-                            Name = field.Name, Type = Named(field.Type, ref maxId), Nullable = field.Nullable,
-                            Metadata = fieldMetadata, JsonMetadataKeys = field.JsonMetadataKeys,
-                        });
-                    }
-                    return new StructType(fields);
-                case ArrayType a:
-                    return new ArrayType(Named(a.ElementType, ref maxId), a.ContainsNull);
-                case MapType m:
-                    DeltaType key = Named(m.KeyType, ref maxId);
-                    return new MapType(key, Named(m.ValueType, ref maxId), m.ValueContainsNull);
-                default:
-                    return type;
-            }
+            var mapped = new Dictionary<string, string>(field.Metadata);
+            if (!mapped.ContainsKey(StructField.ColumnIdKey)) mapped[StructField.ColumnIdKey] = ids.Next();
+            mapped.TryAdd(StructField.PhysicalNameKey, field.Name);
+            return field.With(type: field.Type.WithFields(Named), metadata: mapped);
         }
     }
 
@@ -462,12 +407,7 @@ public static class SchemaEvolution
         List<KeyValuePair<string, string>> entry = [new("toType", to.ToString()), new("fromType", from.ToString())];
         if (fieldPath is not null) entry.Add(new("fieldPath", fieldPath));
         string changes = JsonText.Append(history, [.. entry]);
-        var metadata = new Dictionary<string, string>(field.Metadata) { [TypeChangesKey] = changes };
-        return new StructField
-        {
-            Name = field.Name, Type = field.Type, Nullable = field.Nullable, Metadata = metadata,
-            JsonMetadataKeys = new HashSet<string>(field.JsonMetadataKeys) { TypeChangesKey },
-        };
+        return field.With(metadata: new Dictionary<string, string>(field.Metadata) { [TypeChangesKey] = changes }, jsonKeys: [TypeChangesKey]);
     }
 
     /// <summary>
@@ -480,66 +420,21 @@ public static class SchemaEvolution
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentNullException.ThrowIfNull(schema);
         if (TableFeatures.ColumnMappingModeOf(metadata) == ColumnMappingMode.None) return WithSchema(metadata, schema, null);
-        int maxId = MaxColumnId(metadata, StructType.Parse(metadata.SchemaString));
-        var mapped = (StructType)MapNew(schema, ref maxId);
-        return WithSchema(metadata, mapped, maxId);
+        var ids = new ColumnIds(MaxColumnId(metadata, StructType.Parse(metadata.SchemaString)));
+        return WithSchema(metadata, (StructType)schema.WithFields(MapNew), ids.Last);
 
-        static DeltaType MapNew(DeltaType type, ref int maxId)
-        {
-            switch (type)
-            {
-                case StructType s:
-                    var fields = new List<StructField>(s.Fields.Count);
-                    foreach (StructField field in s.Fields)
-                        fields.Add(field.FieldId is null
-                            ? Mapped(field, ref maxId)
-                            : new StructField
-                            {
-                                Name = field.Name, Type = MapNew(field.Type, ref maxId), Nullable = field.Nullable,
-                                Metadata = field.Metadata, JsonMetadataKeys = field.JsonMetadataKeys,
-                            });
-                    return new StructType(fields);
-                case ArrayType a:
-                    return new ArrayType(MapNew(a.ElementType, ref maxId), a.ContainsNull);
-                case MapType m:
-                    DeltaType key = MapNew(m.KeyType, ref maxId);
-                    return new MapType(key, MapNew(m.ValueType, ref maxId), m.ValueContainsNull);
-                default:
-                    return type;
-            }
-        }
+        StructField MapNew(StructField field) => field.FieldId is null ? Mapped(field, ids) : field.With(type: field.Type.WithFields(MapNew));
     }
 
-    /// <summary>A new field under column mapping: the next id and a fresh physical name; nested struct fields too.</summary>
-    private static StructField Mapped(StructField field, ref int maxId)
+    /// <summary>A new field under column mapping: the next id and a fresh physical name; then the struct fields inside it, at any depth, in Spark's order.</summary>
+    private static StructField Mapped(StructField field, ColumnIds ids)
     {
-        maxId++;
         var metadata = new Dictionary<string, string>(field.Metadata)
         {
-            [StructField.ColumnIdKey] = maxId.ToString(CultureInfo.InvariantCulture),
+            [StructField.ColumnIdKey] = ids.Next(),
             [StructField.PhysicalNameKey] = $"col-{Guid.NewGuid()}",
         };
-        DeltaType type = MappedType(field.Type, ref maxId);
-        return new StructField { Name = field.Name, Type = type, Nullable = field.Nullable, Metadata = metadata, JsonMetadataKeys = field.JsonMetadataKeys };
-    }
-
-    /// <summary>The struct fields inside a type, at any depth (array elements, map keys and values), mapped in Spark's order.</summary>
-    private static DeltaType MappedType(DeltaType type, ref int maxId)
-    {
-        switch (type)
-        {
-            case StructType s:
-                var inner = new List<StructField>(s.Fields.Count);
-                foreach (StructField child in s.Fields) inner.Add(Mapped(child, ref maxId));
-                return new StructType(inner);
-            case ArrayType a:
-                return new ArrayType(MappedType(a.ElementType, ref maxId), a.ContainsNull);
-            case MapType m:
-                DeltaType key = MappedType(m.KeyType, ref maxId);
-                return new MapType(key, MappedType(m.ValueType, ref maxId), m.ValueContainsNull);
-            default:
-                return type;
-        }
+        return field.With(type: field.Type.WithFields(f => Mapped(f, ids)), metadata: metadata);
     }
 
     /// <summary>The schema without column mapping: no column ids or physical names on any field.</summary>
@@ -548,30 +443,16 @@ public static class SchemaEvolution
     private static StructField Unmapped(StructField field)
     {
         var metadata = field.Metadata.Where(kv => kv.Key is not (StructField.ColumnIdKey or StructField.PhysicalNameKey or IcebergCompat.NestedIdsKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
-        return new StructField { Name = field.Name, Type = UnmappedType(field.Type), Nullable = field.Nullable, Metadata = metadata, JsonMetadataKeys = field.JsonMetadataKeys };
+        return field.With(type: UnmappedType(field.Type), metadata: metadata);
     }
 
-    private static DeltaType UnmappedType(DeltaType type) => type switch
-    {
-        StructType s => new StructType([.. s.Fields.Select(Unmapped)]),
-        ArrayType a => new ArrayType(UnmappedType(a.ElementType), a.ContainsNull),
-        MapType m => new MapType(UnmappedType(m.KeyType), UnmappedType(m.ValueType), m.ValueContainsNull),
-        _ => type,
-    };
+    private static DeltaType UnmappedType(DeltaType type) => type.WithFields(Unmapped);
 
     private static int MaxColumnId(MetadataAction metadata, StructType schema)
     {
         int max = metadata.Configuration.TryGetValue(MaxColumnIdKey, out string? text) && int.TryParse(text, out int value) ? value : 0;
-        return Math.Max(max, MaxIdIn(schema));
-
-        static int MaxIdIn(DeltaType type) => type switch
-        {
-            StructType s => s.Fields.Select(f => Math.Max(Math.Max(f.FieldId ?? 0, IcebergCompat.NestedIds(f).Values.DefaultIfEmpty(0).Max()), MaxIdIn(f.Type)))
-                .DefaultIfEmpty(0).Max(),
-            ArrayType a => MaxIdIn(a.ElementType),
-            MapType m => Math.Max(MaxIdIn(m.KeyType), MaxIdIn(m.ValueType)),
-            _ => 0,
-        };
+        foreach (var (_, field) in schema.AllFields()) max = Math.Max(Math.Max(max, field.FieldId ?? 0), IcebergCompat.NestedIds(field).Values.DefaultIfEmpty(0).Max());
+        return max;
     }
 
     /// <summary>
@@ -613,11 +494,7 @@ public static class SchemaEvolution
                     order.AddRange(ids.Keys.Where(k => !had.ContainsKey(k)));
                     string text = JsonText.NumberObject([.. order.Select(k => new KeyValuePair<string, long>(k, ids[k]))]);
                     var metadata = new Dictionary<string, string>(field.Metadata) { [IcebergCompat.NestedIdsKey] = text };
-                    fields.Add(new StructField
-                    {
-                        Name = field.Name, Type = inner, Nullable = field.Nullable, Metadata = metadata,
-                        JsonMetadataKeys = new HashSet<string>(field.JsonMetadataKeys) { IcebergCompat.NestedIdsKey },
-                    });
+                    fields.Add(field.With(type: inner, metadata: metadata, jsonKeys: [IcebergCompat.NestedIdsKey]));
                 }
                 return new StructType(fields);
             case ArrayType a:

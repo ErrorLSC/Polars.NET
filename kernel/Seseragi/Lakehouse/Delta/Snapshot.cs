@@ -180,25 +180,12 @@ public sealed class Snapshot
     }
 
     /// <summary>Under column mapping every field, nested ones included, must carry a physical name and an id.</summary>
-    private static void EnsureMapped(DeltaType type)
+    private static void EnsureMapped(StructType schema)
     {
-        switch (type)
+        foreach (var (_, field) in schema.AllFields())
         {
-            case StructType s:
-                foreach (StructField field in s.Fields)
-                {
-                    if (!field.Metadata.ContainsKey(StructField.PhysicalNameKey) || field.FieldId is null)
-                        throw new DeltaException($"The table uses column mapping but the column '{field.Name}' has no physical name or id.");
-                    EnsureMapped(field.Type);
-                }
-                break;
-            case ArrayType a:
-                EnsureMapped(a.ElementType);
-                break;
-            case MapType m:
-                EnsureMapped(m.KeyType);
-                EnsureMapped(m.ValueType);
-                break;
+            if (!field.Metadata.ContainsKey(StructField.PhysicalNameKey) || field.FieldId is null)
+                throw new DeltaException($"The table uses column mapping but the column '{field.Name}' has no physical name or id.");
         }
     }
 
