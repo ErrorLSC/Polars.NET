@@ -32,6 +32,11 @@ module internal SqlTexts =
         let most = if name = "regexp_replace" || name.StartsWith("regexp_extract", StringComparison.Ordinal) then 4 else 3
         let least = if name = "regexp_replace" then 3 else 2
         if args.Length < least || args.Length > most then fail binder span $"{name}() takes {least} to {most} arguments, not {args.Length}" None
+        // (regexp_extract(x, pattern, 'i'): the options, of the whole match.)
+        let optionsAt =
+            match name, args with
+            | ("regexp_extract" | "regexp_extract_all"), [ _; _; { Expr = ScalarExpr.Literal(LiteralValue.String _) } ] -> 2
+            | _ -> most - 1
         let literal (i: int) (what: string) =
             match args.[i].Expr with
             | ScalarExpr.Literal(LiteralValue.String t) -> t
@@ -46,8 +51,8 @@ module internal SqlTexts =
         let isExtract = name.StartsWith("regexp_extract", StringComparison.Ordinal)
         if args |> List.exists (fun a -> SqlTypes.isNull a.Type) then nullOf returned
         else
-            let options = if args.Length = most then literal (most - 1) "The options" else ""
-            let optionsSpan = if args.Length = most then call.Arguments.[most - 1].Span else span
+            let options = if args.Length > optionsAt then literal optionsAt "The options" else ""
+            let optionsSpan = if args.Length > optionsAt then call.Arguments.[optionsAt].Span else span
             let mutable read = { IgnoresCase = false; DotIsAny = false }
             let mutable isPlain = false
             let mutable everywhere = false
@@ -65,7 +70,7 @@ module internal SqlTexts =
                 | _ -> fail binder optionsSpan $"{name}() has no option {c}" (Some "i ignores case, c does not, s has . match a line feed too, l takes the pattern as plain text, and g replaces every match.")
             /// The group asked for: 0 the whole match; or the names several are given.
             let group, names =
-                if not isExtract || args.Length < 3 then 0, []
+                if not isExtract || args.Length < 3 || optionsAt = 2 then 0, []
                 else
                     match args.[2].Expr, call.Arguments.[2].Kind with
                     | ScalarExpr.Literal(LiteralValue.Int32 n), _ when n >= 0 -> n, []
@@ -351,3 +356,25 @@ module internal SqlTexts =
         | SqlTypeClass.String -> textSlice binder list low high
         | SqlTypeClass.Null -> nullOf LogicalTypes.Null
         | _ -> fail binder span $"A slice reads a list's items or a text's characters; {SqlTypes.display list.Type} is neither" None
+
+    /// `x[low:high:step]`, `list_slice(x, low, high, step)`: of the slice each step-th item, its first one on; with a step below 0 from the one
+    /// numbered `low` down to the one numbered `high` (`x[:-:-1]`: the list from its end to its beginning).
+    let steppedSlice (binder: SqlBinder) (span: SqlSpan) (list: SqlValue) (low: (SqlSpan * SqlValue) option) (high: (SqlSpan * SqlValue) option) (stepSpan: SqlSpan, step: SqlValue) : SqlValue =
+        match whole binder stepSpan "A slice's step" step with
+        | ScalarExpr.Literal(LiteralValue.Null _) -> nullOf list.Type
+        | ScalarExpr.Literal(LiteralValue.Int64 0L) -> fail binder stepSpan "A slice's step is not 0" (Some "1 takes every item, 2 every second one, -1 every one from the last to the first.")
+        | ScalarExpr.Literal(LiteralValue.Int64 by) when by <> Int64.MinValue ->
+            match SqlTypes.classify list.Type with
+            | SqlTypeClass.List itemType ->
+                let part = if by > 0L then slice binder span list low high else slice binder span list high low
+                let part = if by > 0L then part.Expr else ScalarExpr.Function(ScalarFunction.ListReverse, [ part.Expr ], part.Type)
+                if abs by = 1L then value part list.Type
+                else
+                    let numbered = (sideBySide [ ItemField, part, itemType ] (Some NumberField)).Expr
+                    let number = less (fieldOf (ScalarExpr.Column "") (NumberField, LogicalTypes.Int64)) 1L
+                    let isTaken = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Binary(BinaryOp.Modulo, number, lit (LiteralValue.Int64(abs by))), lit (LiteralValue.Int64 0L))
+                    let taken = ScalarExpr.Function(ScalarFunction.ListFilter, [ numbered; isTaken ], LogicalType.Unknown)
+                    value (ScalarExpr.Function(ScalarFunction.ListEval, [ taken; fieldOf (ScalarExpr.Column "") (ItemField, itemType) ], list.Type)) list.Type
+            | SqlTypeClass.String -> fail binder stepSpan "A slice of a text has no step" (Some "Take its characters as a list, and join them: array_to_string(string_split(x, '')[1:9:2], '').")
+            | _ -> slice binder span list low high
+        | _ -> fail binder stepSpan "A slice's step is a whole number written as a literal" None

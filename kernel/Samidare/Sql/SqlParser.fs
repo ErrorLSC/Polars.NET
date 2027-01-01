@@ -30,7 +30,7 @@ module internal SqlParser =
     /// Words read with a parenthesis behind them as something else than a function's name, or as a function whose arguments have a grammar of their own, that are not reserved.
     let ownFunctions =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
-            [ "any"; "some"; "columns"; "values"; "rollup"; "cube"; "array"; "interval"; "position"; "extract"; "range"; "generate_series"; "struct_pack"; "struct_insert"; "percentile_cont"; "percentile_disc" ],
+            [ "any"; "some"; "columns"; "values"; "rollup"; "cube"; "array"; "interval"; "row"; "position"; "extract"; "range"; "generate_series"; "struct_pack"; "struct_insert"; "percentile_cont"; "percentile_disc" ],
             StringComparer.OrdinalIgnoreCase)
 
     /// The edit distance of two words, ignoring case (insertions, deletions, substitutions, adjacent swaps).
@@ -1190,13 +1190,16 @@ module internal SqlParser =
                 if opening = "." then
                     e <- this.Node(SqlExprKind.Field(e, this.Identifier "as a field"), start)
                 elif opening = "[" then
-                    // `x[key]`, or a slice: `x[low:high]`, `x[:high]`, `x[low:]`.
+                    // `x[key]`, or a slice: `x[low:high]`, `x[:high]`, `x[low:]`, and with a step `x[low:high:step]`, `x[:-:step]` (to the end).
                     let low = if this.IsSymbol ":" then None else Some(this.Expression())
                     if this.IsSymbol ":" && dialect.IsSpark then this.Fail("Slices are not supported", this.Peek.Span)
                     if this.AcceptSymbol ":" then
-                        let high = if this.IsSymbol "]" then None else Some(this.Expression())
+                        let isOpen = this.IsSymbol "-" && (this.IsSymbol(":", 1) || this.IsSymbol("]", 1))
+                        if isOpen then this.Advance() |> ignore
+                        let high = if isOpen || this.IsSymbol "]" then None else Some(this.Expression())
+                        let step = if this.AcceptSymbol ":" then Some(this.Expression()) else None
                         if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the slice")
-                        e <- this.Node(SqlExprKind.Slice(e, low, high), start)
+                        e <- this.Node(SqlExprKind.Slice(e, low, high, step), start)
                     else
                         if not (this.AcceptSymbol "]") then this.Expected("']'", "to close the subscript")
                         e <- this.Node(SqlExprKind.Subscript(e, low.Value), start)
@@ -1423,6 +1426,10 @@ module internal SqlParser =
                         [ this.Expression(); search ])
                 let name = [ { Text = "strpos"; Quoted = false; Span = word.Span } ]
                 this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
+            // ROW(a, b): the values (a, b) are, and of one value too.
+            | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "ROW" && this.IsSymbol("(", 1) ->
+                this.Advance() |> ignore
+                this.Node(SqlExprKind.Row(this.Parenthesized(fun () -> this.CommaList(fun () -> this.Expression()))), start)
             | SqlTokenKind.Word when this.IsWord "EXTRACT" && this.IsSymbol("(", 1) ->
                 this.Advance() |> ignore
                 let field, expr =

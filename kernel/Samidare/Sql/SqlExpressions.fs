@@ -32,7 +32,9 @@ module internal SqlExpressions =
     let private scalarNames =
         Set.unionMany (vectorNames :: List.map fst valueFunctions)
         + set [ "array_apply"; "array_filter"; "array_transform"; "array_zip"; "grouping"; "if"; "iif"; "list_apply"; "list_filter"; "list_transform"; "list_zip"
-                "unnest" ]
+                "unnest"; "add"; "subtract"; "multiply"; "date_add"; "like_escape"; "not_like_escape"; "ilike_escape"; "not_ilike_escape"; "constant_or_null"
+                "array_extract"; "list_extract"; "list_element"; "list_value"; "array_value" ]
+        + set otherNames.Keys
 
     /// The names of SQL's own functions.
     let private ownNames = Set.unionMany [ aggregateNames; rankNames; navigationNames; distributionNames; scalarNames ]
@@ -514,9 +516,11 @@ module internal SqlExpressions =
                 // (Of a NULL struct too it is a struct: its fields are NULL.)
                 structValue ((had |> List.map (fun (n, t) -> n, value (fieldOf whole.Expr (n, t)) t)) @ (fields |> List.map (fun (name, v) -> name.Text, bind binder v)))
             | _ -> fail binder target.Span $"struct_insert() takes a struct, not {SqlTypes.display whole.Type}" None
-        | SqlExprKind.Slice(target, low, high) ->
+        | SqlExprKind.Slice(target, low, high, step) ->
             let bound (e: SqlExpr option) = e |> Option.map (fun e -> e.Span, bind binder e)
-            slice binder span (bind binder target) (bound low) (bound high)
+            match step with
+            | None -> slice binder span (bind binder target) (bound low) (bound high)
+            | Some step -> steppedSlice binder span (bind binder target) (bound low) (bound high) (step.Span, bind binder step)
         | SqlExprKind.ListParameter list ->
             match itemsOf e with
             | items when items |> List.forall (fun i -> match i.Kind with SqlExprKind.Literal SqlLiteral.Null -> true | _ -> false) ->
@@ -779,6 +783,8 @@ module internal SqlExpressions =
             match functionName call with
             | Some n -> n
             | None -> fail binder span "Qualified function names are not supported" None
+        // (count() is count( * ).)
+        let call = if name = "count" && call.Arguments.IsEmpty && not call.Distinct then { call with Star = true } else call
         if call.IgnoreNulls && not (navigationNames.Contains name) then
             fail binder span $"IGNORE NULLS is for lag(), lead(), first_value(), last_value() and nth_value(), not {name}()" None
         // FILTER (WHERE condition): the aggregate reads its argument on the rows the condition holds for and a null on
@@ -836,7 +842,32 @@ module internal SqlExpressions =
             match call.Arguments with
             | [ condition; whenTrue; otherwise ] when not call.Distinct -> bindNode binder { Kind = SqlExprKind.Case(None, [ condition, whenTrue ], Some otherwise); Span = span }
             | args -> fail binder span $"{name}() takes a condition and two values, not {args.Length} argument(s)" (Some $"Write {name}(condition, value, other value).")
-        | None -> scalarFunction binder span name call
+        | None ->
+            match written span name call with
+            | Some e -> bindNode binder e
+            | None -> scalarFunction binder span name call
+
+    /// The call of a function that is another name for what has signs or words of its own: `add(a, b)` is a + b. None where it is none of them, or has other arguments.
+    and private written (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlExpr option =
+        let node (kind: SqlExprKind) = Some { Kind = kind; Span = span }
+        match name, call.Arguments with
+        | _ when call.Distinct || call.Star -> None
+        | ("add" | "date_add"), [ a; b ] -> node (SqlExprKind.Binary(SqlBinaryOp.Add, a, b))
+        | "subtract", [ a; b ] -> node (SqlExprKind.Binary(SqlBinaryOp.Subtract, a, b))
+        | "multiply", [ a; b ] -> node (SqlExprKind.Binary(SqlBinaryOp.Multiply, a, b))
+        | "add", [ a ] -> node (SqlExprKind.Unary(SqlUnaryOp.Plus, a))
+        | "subtract", [ a ] -> node (SqlExprKind.Unary(SqlUnaryOp.Negate, a))
+        | ("like_escape" | "not_like_escape"), [ x; pattern; escape ] -> node (SqlExprKind.Like(x, pattern, Some escape, name.StartsWith "not"))
+        | ("ilike_escape" | "not_ilike_escape"), [ x; pattern; escape ] -> node (SqlExprKind.ILike(x, pattern, Some escape, name.StartsWith "not"))
+        | "constant_or_null", x :: (_ :: _ as others) ->
+            let anyNull =
+                others
+                |> List.map (fun other -> { Kind = SqlExprKind.IsNull(other, false); Span = other.Span })
+                |> List.reduce (fun a b -> { Kind = SqlExprKind.Binary(SqlBinaryOp.Or, a, b); Span = span })
+            node (SqlExprKind.Case(None, [ anyNull, { Kind = SqlExprKind.Literal SqlLiteral.Null; Span = span } ], Some x))
+        | ("list_extract" | "list_element" | "array_extract"), [ x; key ] -> node (SqlExprKind.Subscript(x, key))
+        | "list_value", items -> node (SqlExprKind.ArrayLiteral items)
+        | _ -> None
 
     /// `single(x)`: the one value of the group that is not NULL, NULL where there is none. More than one fails the query, and says of which group. (No
     /// function of standard SQL's: Calcite has it as SINGLE_VALUE, .NET as Single().)
@@ -1801,6 +1832,11 @@ module internal SqlExpressions =
                 itemOf bound
             | _, _, second :: _ -> fail binder second.Span "UNNEST in SELECT takes one list" (Some "Lists unnested beside each other lie side by side: SELECT unnest(a), unnest(b).")
             | _ -> fail binder span "UNNEST takes a list" None
+        elif name = "array_value" then
+            // A list of as many items as it is given, which its type says.
+            let made = bindNode binder { Kind = SqlExprKind.ArrayLiteral call.Arguments; Span = span }
+            let t = SqlTypes.listOfSize (LogicalTypes.tryItem made.Type).Value call.Arguments.Length
+            value (ScalarExpr.Cast(made.Expr, t, true)) t
         elif vectorNames.Contains name then
             if call.Arguments.Length <> 2 then fail binder span $"{name}() takes 2 argument(s), not {call.Arguments.Length}" None
             ofVectors binder $"{name}()" (name.Substring(name.IndexOf '_' + 1)) call.Arguments
@@ -1818,6 +1854,17 @@ module internal SqlExpressions =
                 with :? SqlException as e when e.Span = call.Arguments.Head.Span ->
                     raise (SqlException(e.Reason, binder.Text, e.Span, Some "-> takes a value out of a JSON text. A function of each item (x -> ...) stands as the second argument of list_transform and list_filter alone."))
             | _ -> call.Arguments |> List.map (bind binder >> ofAnySize)
+        let isList (v: SqlValue) = match SqlTypes.classify v.Type with SqlTypeClass.List _ -> true | _ -> false
+        match name, args with
+        // Of a list as of a text: how many there are, and one behind the other (a NULL list is none of them, as a NULL text is none of concat's).
+        | "length", [ list ] when isList list -> SqlMapFunctions.bind (SqlScalarCall(binder, span, "len", call, args))
+        | "len", [ text ] when SqlTypes.classify text.Type = SqlTypeClass.String -> SqlTextFunctions.bind (SqlScalarCall(binder, span, "length", call, args))
+        | "concat", _ when args |> List.exists isList ->
+            let item (v: SqlValue) = match SqlTypes.classify v.Type with SqlTypeClass.List t -> Some t | _ -> None
+            List.map2 (fun (e: SqlExpr) (v: SqlValue) -> e.Span, (match item v with Some t -> { v with Expr = ScalarExpr.Coalesce [ v.Expr; lit (LiteralValue.EmptyList t) ] } | None -> v)) call.Arguments args
+            |> List.filter (fun (_, v) -> not (SqlTypes.isNull v.Type))
+            |> listsConcatenated binder span
+        | _ ->
         let f = SqlScalarCall(binder, span, name, call, args)
         match valueFunctions |> List.tryFind (fun (names, _) -> names.Contains name) with
         | Some(_, ofValues) -> ofValues f
@@ -1834,6 +1881,7 @@ module internal SqlExpressions =
                     | None -> value (lit (LiteralValue.Int32 0)) LogicalTypes.Int32
                 | None -> fail binder call.Arguments.[0].Span "The argument of grouping() must be a GROUP BY key" None
             | SqlAggregates.Refused where -> fail binder span $"grouping() is not allowed {where}" None
+        | None when scalarNames.Contains name -> fail binder span $"{name}() takes another number of arguments than {args.Length}" None
         | None -> unknownFunction binder span name
 
     and private unknownFunction (binder: SqlBinder) (span: SqlSpan) (name: string) : SqlValue =

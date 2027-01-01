@@ -37,6 +37,7 @@ module internal SqlScalarCalls =
             | _ -> fail binder call.Arguments.[i].Span $"Argument {i + 1} of {name}() must be a whole number written as a literal" None
 
         member _.TextArg(i: int) : ScalarExpr =
+            if i >= args.Length then fail binder span $"{name}() takes more than {args.Length} argument(s)" None
             match SqlTypes.classify args.[i].Type with
             | SqlTypeClass.String -> args.[i].Expr
             | SqlTypeClass.Null -> lit (LiteralValue.Null LogicalTypes.String)

@@ -1,6 +1,7 @@
 namespace Kaminari.Samidare.Sql
 
 open System
+open System.Collections.Frozen
 open System.Collections.Generic
 open Kaminari.Samidare.IR
 
@@ -33,9 +34,22 @@ module internal SqlCalls =
     /// Functions of a list and of what is worked out for each item of it (`x -> x + 1`).
     let itemNames = SqlLexer.itemFunctions
 
+    /// Functions of two names: DuckDB's other one, and the one it has here.
+    let otherNames =
+        [ "arbitrary", "first"; "argmax", "arg_max"; "argmin", "arg_min"; "array_has", "list_contains"; "count_star", "count"; "countif", "count_if"
+          "current_localtime", "localtime"; "current_localtimestamp", "localtimestamp"; "datetrunc", "date_trunc"; "get_current_time", "current_time"
+          "get_current_timestamp", "now"; "get_type", "typeof"; "list_pack", "list_value"; "mean", "avg"; "quantile", "quantile_disc"; "rank_dense", "dense_rank"
+          "sum_no_overflow", "sum"; "uuidv4", "uuid"; "weekday", "dayofweek" ]
+        |> dict
+        |> _.ToFrozenDictionary()
+
     let functionName (call: SqlFunctionCall) =
         match call.Name with
-        | [ name ] -> Some(name.Text.ToLowerInvariant())
+        | [ name ] ->
+            let name = name.Text.ToLowerInvariant()
+            match otherNames.TryGetValue name with
+            | true, known -> Some known
+            | _ -> Some name
         | _ -> None
 
     /// Whether a function call is an aggregate over a group (not a window).
@@ -115,7 +129,7 @@ module internal SqlCalls =
         | SqlExprKind.StructLiteral fields -> fields |> List.map snd
         | SqlExprKind.StructInsert(a, fields) -> a :: List.map snd fields
         | SqlExprKind.Lambda(_, body) -> [ body ]
-        | SqlExprKind.Slice(a, low, high) -> a :: Option.toList low @ Option.toList high
+        | SqlExprKind.Slice(a, low, high, step) -> a :: Option.toList low @ Option.toList high @ Option.toList step
         | SqlExprKind.Between(a, b, c, _) -> [ a; b; c ]
         | SqlExprKind.InList(a, items, _) -> a :: items
         | SqlExprKind.Like(a, b, escape, _)

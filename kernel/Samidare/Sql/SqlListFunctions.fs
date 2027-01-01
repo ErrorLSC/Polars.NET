@@ -89,8 +89,9 @@ module internal SqlListFunctions =
             | _ -> fail binder call.Arguments.[0].Span $"flatten() takes a list of lists, not {SqlTypes.display args.[0].Type}" None
         | "list_slice"
         | "array_slice" ->
-            arity [ 3 ]
-            slice binder span args.[0] (Some(call.Arguments.[1].Span, args.[1])) (Some(call.Arguments.[2].Span, args.[2]))
+            arity [ 3; 4 ]
+            let low, high = Some(call.Arguments.[1].Span, args.[1]), Some(call.Arguments.[2].Span, args.[2])
+            if args.Length = 3 then slice binder span args.[0] low high else steppedSlice binder span args.[0] low high (call.Arguments.[3].Span, args.[3])
         | "list_mode"
         | "array_mode" ->
             // The item that comes most often, as mode() of a group.

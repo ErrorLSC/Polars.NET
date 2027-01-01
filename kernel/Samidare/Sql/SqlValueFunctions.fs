@@ -8,11 +8,12 @@ open Kaminari.Sazanami.Text
 module internal SqlValueFunctions =
     open SqlBinding
     open SqlConversions
+    open SqlOperators
     open SqlScalarCalls
 
     /// Their names.
     let names =
-        set [ "typeof"; "ifnull"; "greatest"; "least"; "random"; "gen_random_uuid"; "uuid"; "coalesce"; "nullif" ]
+        set [ "typeof"; "ifnull"; "greatest"; "least"; "random"; "gen_random_uuid"; "uuid"; "coalesce"; "nullif"; "pg_typeof"; "divide" ]
 
     /// The value of a call of one of them.
     let bind (f: SqlScalarCall) : SqlValue =
@@ -26,6 +27,15 @@ module internal SqlValueFunctions =
         | "typeof" ->
             arity [ 1 ]
             text (str (SqlTypes.nameOf args.[0].Type))
+        | "pg_typeof" ->
+            arity [ 1 ]
+            text (str ((SqlTypes.nameOf args.[0].Type).ToLowerInvariant()))
+        | "divide" ->
+            // Of integers the whole part of the quotient, as `//`; of other numbers the quotient.
+            arity [ 2 ]
+            let isWhole (v: SqlValue) = SqlTypes.isInteger v.Type || SqlTypes.isNull v.Type
+            let op = if isWhole args.[0] && isWhole args.[1] then SqlBinaryOp.IntegerDivide else SqlBinaryOp.Divide
+            arithmetic binder span op args.[0] args.[1] call.Arguments.[0].Span call.Arguments.[1].Span
         | "ifnull" ->
             arity [ 2 ]
             let values, t = unifyAll binder (call.Arguments |> List.map (fun a -> a.Span)) "combine ifnull() arguments of" args

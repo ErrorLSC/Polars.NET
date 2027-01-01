@@ -136,9 +136,13 @@ module internal SqlFormat =
         | SqlExprKind.ToColumn(operand, t, _) -> $"CAST({expression operand} AS {t.Display})"
         | SqlExprKind.ListParameter list -> list.Name
         | SqlExprKind.ArrayLiteral items -> "[" + (items |> List.map expression |> join ", ") + "]"
-        | SqlExprKind.Slice(target, low, high) ->
+        | SqlExprKind.Slice(target, low, high, step) ->
             let bound (e: SqlExpr option) = e |> Option.map expression |> Option.defaultValue ""
-            $"({expression target}[{bound low}:{bound high}])"
+            match step with
+            | None -> $"({expression target}[{bound low}:{bound high}])"
+            | Some step ->
+                let high = match high with Some high -> expression high | None -> "-"
+                $"({expression target}[{bound low}:{high}:{expression step}])"
         | SqlExprKind.Lambda(parameters, body) ->
             match parameters with
             | [ item ] -> $"{name item} -> {expression body}"

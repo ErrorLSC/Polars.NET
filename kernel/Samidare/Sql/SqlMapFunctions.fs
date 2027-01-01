@@ -24,6 +24,21 @@ module internal SqlMapFunctions =
         let args = f.Args
         let arity = f.Arity
         match name with
+        | "map" when args.Length = 2 && args |> List.forall (fun a -> match SqlTypes.classify a.Type with SqlTypeClass.List _ | SqlTypeClass.Null -> true | _ -> false) ->
+            // Of two lists: an entry of each key and the value at its place; NULL where either list is.
+            match args |> List.map (ofAnySize >> fun a -> a, SqlTypes.classify a.Type) with
+            | [ keys, SqlTypeClass.List keyType; values, SqlTypeClass.List valueType ] ->
+                match SqlTypes.mapOf keyType valueType with
+                | Some mapType ->
+                    let count (list: SqlValue) = ScalarExpr.Cast(fn ScalarFunction.ListLen [ list.Expr ] LogicalTypes.UInt32, LogicalTypes.Int64, false)
+                    let error = { Kind = QueryErrorKind.InvalidOperation; Message = "map(keys, values) takes as many values as keys: an entry is made of each pair" }
+                    let alike = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.NotEq, count keys, count values), lit (LiteralValue.Int64 0L), lit (LiteralValue.Int64 1L))
+                    let anyNull = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNull, keys.Expr), ScalarExpr.Unary(UnaryOp.IsNull, values.Expr))
+                    let entries = zipped true [ "key", keys.Expr, keyType; "value", values.Expr, valueType ]
+                    let made = ScalarExpr.Function(ScalarFunction.MapOfEntries, [ ScalarExpr.Conditional(anyNull, lit (LiteralValue.Null entries.Type), entries.Expr); ScalarExprOps.unguarded ], mapType)
+                    value (fn (ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }) [ alike; made; ScalarExprOps.unguarded ] mapType) mapType
+                | None -> fail binder span $"A map of {SqlTypes.display keyType} keys and {SqlTypes.display valueType} values is not supported" None
+            | _ -> nullOf LogicalTypes.Null
         | "map" ->
             if args.IsEmpty || args.Length % 2 <> 0 then fail binder span "map() takes keys and values in pairs: map(k1, v1, k2, v2, ...)" None
             let spanned = List.zip (call.Arguments |> List.map (fun a -> a.Span)) args

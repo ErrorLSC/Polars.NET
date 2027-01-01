@@ -211,7 +211,8 @@ and [<RequireQualifiedAccess>] internal SqlExprKind =
     | Series of SqlSeries
     /// `x[low:high]`: a list's items from the one numbered `low` (from 1; the first when left out) to the one numbered
     /// `high` (the last when left out), both of them in; of a text its characters, whose numbers below 0 count from the last one.
-    | Slice of SqlExpr * low: SqlExpr option * high: SqlExpr option
+    /// With a step (`x[low:high:step]`) each step-th of them; below 0 from `low` down to `high`.
+    | Slice of SqlExpr * low: SqlExpr option * high: SqlExpr option * step: SqlExpr option
     /// `x -> body`, `(x, i) -> body` or `lambda x: body`: what a function works out for each item of a list, named x in the
     /// body (an argument of list_transform and list_filter alone; not in SparkExpression).
     | Lambda of parameters: SqlIdentifier list * body: SqlExpr

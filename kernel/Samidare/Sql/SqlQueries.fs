@@ -356,7 +356,7 @@ module internal SqlQueries =
             | SqlExprKind.Field(a, field) -> SqlExprKind.Field(s a, field)
             | SqlExprKind.StructLiteral fields -> SqlExprKind.StructLiteral(fields |> List.map (fun (name, v) -> name, s v))
             | SqlExprKind.StructInsert(a, fields) -> SqlExprKind.StructInsert(s a, fields |> List.map (fun (name, v) -> name, s v))
-            | SqlExprKind.Slice(a, low, high) -> SqlExprKind.Slice(s a, Option.map s low, Option.map s high)
+            | SqlExprKind.Slice(a, low, high, step) -> SqlExprKind.Slice(s a, Option.map s low, Option.map s high, Option.map s step)
             // (The item's name is the item's in the body, whatever else has it.)
             | SqlExprKind.Lambda(parameters, body) ->
                 let isItem (written: SqlName) = parameters |> List.exists (fun p -> SqlNames.matches written.Head p.Text)
