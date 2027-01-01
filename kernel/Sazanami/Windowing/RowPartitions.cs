@@ -1,3 +1,4 @@
+using System.Numerics;
 using Apache.Arrow;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
@@ -20,14 +21,17 @@ internal sealed unsafe class RowPartitions : IDisposable
     /// <summary>The rows a thread takes at a time.</summary>
     public const int ChunkRows = 16384;
 
-    private readonly NativeArray<int> _order = new(), _starts = new(), _peers = new();
+    private readonly NativeArray<int> _order, _starts = new(), _peers = new();
     private readonly bool _ordered; // else the peers are the partitions
+    private readonly bool _shares; // the order is another one's
 
     private RowPartitions(int rows, bool ordered)
     {
-        (Rows, _ordered) = (rows, ordered);
+        (Rows, _ordered, _order) = (rows, ordered, new());
         _order.Reserve(Math.Max(1, rows));
     }
+
+    private RowPartitions(RowPartitions of) => (Rows, _order, _shares) = (of.Rows, of._order, true);
 
     public int Rows { get; }
 
@@ -140,6 +144,46 @@ internal sealed unsafe class RowPartitions : IDisposable
         }
     }
 
+    /// <summary>
+    /// The same rows at the same places, which are read from this one as long as it lives, in smaller partitions without an order: one begins where this one's does, and where a row has another
+    /// value than the one before it, a null being equal to a null. Each value of a partition has one of its own where the rows are ordered by <paramref name="values"/> first.
+    /// </summary>
+    /// <param name="values">The value of each row, by whose own equality they are told apart.</param>
+    /// <param name="valid">The rows that have one.</param>
+    /// <param name="threads">The threads that look.</param>
+    public RowPartitions Finer<T>(T* values, ValidRows valid, int threads) where T : unmanaged, IEqualityOperators<T, T, bool>
+    {
+        RowPartitions finer = new(this);
+        try
+        {
+            // (All written before they are read.)
+            using NativeArray<byte> breaks = new(Math.Max(1, Rows));
+            byte* begins = breaks.Pointer;
+            int* order = Order, starts = Starts;
+            int rows = Rows, count = Count;
+            Each(rows, threads, (start, end) =>
+            {
+                int before = order[Math.Max(0, start - 1)];
+                for (int i = start; i < end; i++)
+                {
+                    int row = order[i];
+                    bool has = valid[row];
+                    begins[i] = has != valid[before] || has && values[row] != values[before] ? RowSort.NewPartition : (byte)0;
+                    before = row;
+                }
+                int next = new ReadOnlySpan<int>(starts, count).BinarySearch(start);
+                for (next = next >= 0 ? next : ~next; next < count && starts[next] < end; next++) begins[starts[next]] = RowSort.NewPartition;
+            });
+            finer.Count = finer.PeerCount = Begins(begins, rows, RowSort.NewPartition, finer._starts, threads);
+            return finer;
+        }
+        catch
+        {
+            finer.Dispose();
+            throw;
+        }
+    }
+
     // The places where something begins, as many as are returned, and the end of all.
     private static int Begins(byte* breaks, int rows, byte what, NativeArray<int> starts, int threads)
     {
@@ -192,7 +236,7 @@ internal sealed unsafe class RowPartitions : IDisposable
 
     public void Dispose()
     {
-        _order.Dispose();
+        if (!_shares) _order.Dispose();
         _starts.Dispose();
         _peers.Dispose();
     }

@@ -173,6 +173,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
             if (_rows == 0) return true;
             // By the order they are worked out in; the others as a grouping's.
             List<(int At, WindowFunction Function)>[] sorted = [.. _orders.Select(static _ => (List<(int, WindowFunction)>)[])], whole = [.. _orders.Select(static _ => (List<(int, WindowFunction)>)[])];
+            List<(int Order, List<(int At, WindowFunction Function)> Functions)>[] finer = [.. _orders.Select(static _ => (List<(int, List<(int, WindowFunction)>)>)[])];
             foreach (var (f, function) in sink.Functions.Index())
             {
                 if (IsRead(sink.Read, sink.Columns + f)) (function.OfWhole ? whole : sorted)[function.Order].Add((f, function));
@@ -197,7 +198,10 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                     if (Grouped(_orders[o], collecting) is not { } few || !few && !Collected(_orders[o], collecting)) return false;
                 }
                 if (grouped.Count == 0) continue;
-                if (_orders[o].OrderBy.Length > 0) sorted[o].AddRange(grouped);
+                // (Each partition is a stretch of one of another order's, which is sorted first by what this one is partitioned by besides.)
+                if (_orders.Index().Where(x => sorted[x.Index].Count > 0 && Further(_orders[o], x.Item) is not null).Select(static x => x.Index).Append(-1).First() is >= 0 and var coarser
+                    && grouped.All(static f => !f.Item2.ReadsOrder)) finer[coarser].Add((o, grouped));
+                else if (_orders[o].OrderBy.Length > 0) sorted[o].AddRange(grouped);
                 else if (Grouped(_orders[o], grouped) is not { } there) return false;
                 else if (!there) sorted[o].AddRange(grouped);
             }
@@ -219,6 +223,14 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                         if (function.Frame is { } distances && !known.TryGetValue(distances, out frames)) known.Add(distances, frames = Frames(distances, order, partitions));
                         result.Set(at, Sorted(function, new(function.Reversed ? reversed ??= partitions.Reversed(threads) : partitions, frames)));
                     }
+                    Forget();
+                    foreach (var (of, functions) in finer[o])
+                    {
+                        if (stop.IsSet) return false;
+                        using RowPartitions stretches = Stretches(partitions, Further(_orders[of], order)!);
+                        foreach (var (at, function) in functions) result.Set(at, Sorted(function, new(stretches, null)));
+                        Forget();
+                    }
                 }
                 finally
                 {
@@ -228,6 +240,34 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                 }
             }
             return !stop.IsSet;
+        }
+
+        // What an order is partitioned by beyond another one, if that is what the rows of each of the other's partitions are sorted by first (in whatever sequence), in numbers that are equal only where they are
+        // the same; null: it is something else, or nothing.
+        private static KeptColumn[]? Further(WindowOrder order, WindowOrder coarser)
+        {
+            int more = order.PartitionBy.Length - coarser.PartitionBy.Length;
+            if (more <= 0 || more > coarser.OrderBy.Length || !coarser.PartitionBy.All(order.PartitionBy.Contains)) return null;
+            KeptColumn[] further = [.. coarser.OrderBy.Take(more).Select(static k => k.Column)];
+            return further.All(k => order.PartitionBy.Contains(k) && !coarser.PartitionBy.Contains(k) && ValueTypes.IsNumeric(k.Type) && !ValueTypes.IsFloating(ValueTypes.ValueType(k.Type))) && further.Distinct().Count() == more ? further : null;
+        }
+
+        private RowPartitions Stretches(RowPartitions partitions, KeptColumn[] further)
+        {
+            RowPartitions stretches = partitions;
+            foreach (KeptColumn column in further)
+            {
+                ColumnBlock values = Block(column.Register);
+                RowPartitions cut = ValueTypes.Visit<Cut, RowPartitions>(column.Type, new(stretches, values, Valid(values), threads));
+                if (stretches != partitions) stretches.Dispose();
+                stretches = cut;
+            }
+            return stretches;
+        }
+
+        private readonly struct Cut(RowPartitions partitions, ColumnBlock values, ulong* valid, int threads) : INumericVisitor<RowPartitions>
+        {
+            public RowPartitions Visit<T>(bool floating) where T : unmanaged, INumber<T> => partitions.Finer((T*)values.Values, new(valid), threads);
         }
 
         private IArrowArray Array(KeptColumn column) => batch.Column(sink.At(column));

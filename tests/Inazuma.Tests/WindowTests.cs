@@ -370,6 +370,31 @@ public sealed class WindowTests
         }
     }
 
+    /// <summary>Totals of partitions that are stretches of another function's, which are in order by what these are partitioned by besides: nulls are of one, and a value of the next partition is not of the last.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void PartitionsWithinAnotherOrder_AreItsStretches(int threads)
+    {
+        const int Count = 40_000; // (more than a piece of 16384)
+        Random random = new(5);
+        Row[] rows = [.. Enumerable.Range(0, Count).Select(i => new Row(random.Next(3), random.Next(4) == 0 ? null : random.Next(3), (short)random.Next(2), (uint)i, null, null, null, null, null, null, null, null))];
+        WithRows(new Random(3), rows, source =>
+        {
+            (ScalarExpr, bool, bool)[] order = [(Col("L"), true, false), (Col("S"), false, false), (Col("U"), false, false)];
+            List<object?[]> found = Tables.Run(Project(Scan(), ("r", Over(Fn(ScalarFunction.NewRank(RankMethod.Ordinal, null)), [Col("I")], order)),
+                ("one", Over(Agg(AggKind.Sum, Col("U")), [Col("L"), Col("I")])), ("two", Over(Agg(AggKind.Max, Col("U")), [Col("S"), Col("I"), Col("L")]))), source, new(Threads: threads));
+            var one = rows.GroupBy(static r => (r.I, r.L)).ToDictionary(static g => g.Key, static g => g.Sum(static r => (long)r.U!));
+            var two = rows.GroupBy(static r => (r.I, r.L, r.S)).ToDictionary(static g => g.Key, static g => g.Max(static r => r.U!.Value));
+            foreach (var (i, row) in found.Index())
+            {
+                Row own = rows[i];
+                if (Convert.ToInt64(row[1]) != one[(own.I, own.L)] || (uint)row[2]! != two[(own.I, own.L, own.S)]) Assert.Fail($"row {i}: {row[1]}, {row[2]}");
+            }
+            return 0;
+        });
+    }
+
     /// <summary>What only a grouping computes of a partition is worked out over the rows of each together where there are very many partitions: hardly any row here shares its own.</summary>
     [Theory]
     [InlineData(1)]

@@ -8,7 +8,7 @@ place. Look here before walking sorted rows partition by partition.
 
 | You need | Use |
 |---|---|
-| Rows in partitions, each in an order of its own: which row is at each place, where partitions and runs of tied rows (peers) begin | `RowPartitions.Of`; the other way around: `Reversed` |
+| Rows in partitions, each in an order of its own: which row is at each place, where partitions and runs of tied rows (peers) begin | `RowPartitions.Of`; the other way around: `Reversed`; the same order cut finer, by what the rows are ordered by first: `Finer` |
 | An aggregate of the whole partition, of the rows up to each one, or up to the last one tied with it (`WindowSpan`) | `WindowFolds.Run` with an `IFold` |
 | Frames that begin or end at a distance from the row, in rows, in runs of peers or in values of the order's key | `RowFrames.OfRows`, `OfPeers`, `OfValues` |
 | An aggregate over such a frame; its size, its first or last row | `WindowFolds.Run` with the frames; `RowFrames.Sizes`, `Edges` |
