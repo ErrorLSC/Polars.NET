@@ -14,14 +14,15 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Scan;
 internal sealed record LoggedColumn(long? Least, long? Greatest, double? NullFraction);
 
 /// <summary>What the statistics a table's log keeps of its files say of the whole table: no file is opened for it. Safe on any thread.</summary>
-internal sealed class LogStatistics(Snapshot snapshot)
+/// <param name="snapshot">The table; null: nothing is known.</param>
+internal sealed class LogStatistics(Snapshot? snapshot)
 {
     /// <summary>The most files whose statistics are read for a column: a planner waits for them.</summary>
     internal const int MostFiles = 20_000;
 
     private static readonly byte[][] RecordsName = JsonFields.Names("numRecords");
 
-    private readonly Lazy<long?> _rows = new(() => RowsOf(snapshot));
+    private readonly Lazy<long?> _rows = new(() => snapshot is null ? null : RowsOf(snapshot));
     private readonly ConcurrentDictionary<string, LoggedColumn?> _columns = new(StringComparer.Ordinal);
 
     /// <summary>How many rows the table has, those its deletion vectors mark left out; null where a file does not tell.</summary>
@@ -41,7 +42,8 @@ internal sealed class LogStatistics(Snapshot snapshot)
         return rows;
     }
 
-    private static long? RecordsOf(AddAction file) =>
+    /// <summary>How many rows a file has, those a deletion vector marks among them; null where its statistics do not tell.</summary>
+    public static long? RecordsOf(AddAction file) =>
         Read(file, static json =>
         {
             Span<JsonSlot> found = stackalloc JsonSlot[1];
@@ -50,7 +52,7 @@ internal sealed class LogStatistics(Snapshot snapshot)
 
     private LoggedColumn? Fold(string column)
     {
-        if (snapshot.Files.Count is 0 or > MostFiles || snapshot.Schema.Field(column) is not { } field) return null;
+        if (snapshot is null || snapshot.Files.Count is 0 or > MostFiles || snapshot.Schema.Field(column) is not { } field) return null;
         bool isDate = field.Type is PrimitiveType { Name: PrimitiveType.Date };
         if (!isDate && field.Type is not PrimitiveType { Name: PrimitiveType.Byte or PrimitiveType.Short or PrimitiveType.Integer or PrimitiveType.Long }) return null;
         string name = field.PhysicalName;

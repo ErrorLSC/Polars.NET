@@ -172,7 +172,7 @@ internal static class DeltaKernelUpdate
                 }
             }
 
-            plan.MarkDeleted(table, marked);
+            plan.MarkDeleted(table.FileSystem, snapshot, marked);
 
             LazyFrameHandle? newRows = EngineExprs.Concat(written);
             if (newRows is not null)

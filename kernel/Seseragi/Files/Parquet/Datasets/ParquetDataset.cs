@@ -381,6 +381,14 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         return new(Store, Options, kept, Footers, Interner, _first, FileSchema, Partitions);
     }
 
+    /// <summary>The dataset of some rows of the same files, which <paramref name="rowsOf"/> tells of each (<see cref="ParquetDatasetFile.RowsOf"/>) by its place; null: none of them, and the file is not opened.</summary>
+    internal ParquetDataset Telling(Func<int, Func<long, bool, CancellationToken, ValueTask<Sazanami.Rows.RowRanges?>>?> rowsOf)
+    {
+        var files = new ParquetDatasetFile[Files.Count];
+        for (int f = 0; f < files.Length; f++) files[f] = rowsOf(f) is { } rows ? Files[f] with { Rows = null, RowsOf = rows } : Files[f] with { Rows = Sazanami.Rows.RowRanges.Empty, RowsOf = null };
+        return new(Store, Options, files, Footers, Interner, _first, FileSchema, Partitions);
+    }
+
     /// <summary>
     /// The dataset of a table's files as its log lists them, perhaps none: its columns (<see cref="DatasetOptions.Schema"/>) and the types of its
     /// partition columns are given, and nothing is read.

@@ -556,7 +556,7 @@ internal static class DeltaKernelMerge
         {
             using DataFrameHandle df = PolarsWrapper.LazyCollect(
                 PolarsWrapper.LazySelect(rows, [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn)]), PlEngine.Auto);
-            return RowsByFile.Of(df);
+            return DmlRows.Of(df);
         }
     }
 

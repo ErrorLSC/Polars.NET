@@ -48,7 +48,7 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 | `DeltaKernelVacuum.cs` | VACUUM (full or lite, dry run, retention check). |
 | `DeltaKernelHistory.cs` | RESTORE (by version or time) and DESCRIBE HISTORY (entries or flattened JSON). |
 | `DeltaRetry.cs` | How often an operation runs again after a conflict (`POLARS_DELTA_MAX_RETRIES`). |
-| `DeltaKernelDml.cs` | `DmlTable` (the opened table: rollback tracking, feature flags, candidate scans, matching rows, live rows); `RowsByFile` (touched rows per file as roaring bitmaps); `DmlPlan` (removes, adds, change files, deletion-vector marking, `DropRows`). |
+| `DeltaKernelDml.cs` | `DmlTable` (the opened table: rollback tracking, feature flags, candidate scans, matching rows, live rows); `DmlRows` (the engine's part of Seseragi's `DmlPlan`: touched rows from a frame, `DropRows`). |
 | `DeltaKernelDelete.cs`, `DeltaKernelUpdate.cs` | DELETE and UPDATE: per file, removed, marked in a deletion vector or rewritten; change data for the feed. |
 | `DeltaKernelMerge.cs` | MERGE: names in the table's spelling (source columns and struct fields, keys, assignments, the columns clauses read: Spark's case-insensitive matching); candidate files pruned by the source's key range, a full join, the first clause that holds per row; two passes (actions, then new rows streamed); schema evolution, identity, defaults, generated columns; Spark's metrics and cardinality rule. |
 | `DeltaKernelIdentity.cs` | Identity values for written rows, new high water marks, Spark's identity refusals. |

@@ -82,16 +82,10 @@ internal sealed class DmlTable
     }
 
     /// <summary>Whether new deleted rows are marked in deletion vectors: the feature is supported and turned on.</summary>
-    public bool DeletionVectorsEnabled =>
-        Snapshot.Protocol.MinWriterVersion >= 7
-        && (Snapshot.Protocol.WriterFeatures ?? []).Contains(TableFeatures.DeletionVectors)
-        && IsTrue(TableFeatures.EnableDeletionVectorsKey);
+    public bool DeletionVectorsEnabled => DmlPlan.MarksRows(Snapshot);
 
     /// <summary>Whether changed rows are also written as change data.</summary>
-    public bool ChangeFeedEnabled => IsTrue(ChangeFeed.EnableKey);
-
-    private bool IsTrue(string key) =>
-        Snapshot.Metadata.Configuration.TryGetValue(key, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+    public bool ChangeFeedEnabled => DmlPlan.FeedsChanges(Snapshot);
 
     /// <summary>
     /// The table's materialized row id and row commit version column names when row tracking is on (rewritten
@@ -137,7 +131,7 @@ internal sealed class DmlTable
             PolarsWrapper.LazyFilter(ScanCandidates(candidates, maintainOrder: false)!, predicate),
             [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn)]);
         using DataFrameHandle df = PolarsWrapper.LazyCollect(matched, PlEngine.Auto);
-        return RowsByFile.Of(df);
+        return DmlRows.Of(df);
     }
 
     /// <summary>
@@ -175,82 +169,29 @@ internal sealed class DmlTable
         PolarsWrapper.LazyWithColumns(lf, [PolarsWrapper.Alias(PolarsWrapper.Lit(changeType), DeltaKernelScan.ChangeTypeColumn)]);
 }
 
-/// <summary>
-/// The rows of each candidate file an operation touches, keyed by the candidate's index, as native bitmaps; disposing
-/// it disposes them.
-/// </summary>
-internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
+/// <summary>The engine's part of a <see cref="DmlPlan"/>: the rows that files written again keep.</summary>
+internal static class DmlRows
 {
-    /// <summary>The rows touched in all files.</summary>
-    public long TotalRows => Values.Sum(r => r.Cardinality);
-
     /// <summary>
     /// The rows of a frame's (<see cref="DmlTable.FileColumn"/>, <see cref="DeltaKernelScan.RowIndexColumn"/>) pairs, grouped
     /// by file (a row that comes more than once counted once).
     /// </summary>
     public static RowsByFile Of(DataFrameHandle df)
     {
-        var result = new RowsByFile();
-        if (PolarsWrapper.DataFrameHeight(df) == 0) return result;
-        try
-        {
-            using var files = (Int32Array)EngineExprs.ArrowColumn(df, DmlTable.FileColumn);
-            using var rows = (Int64Array)EngineExprs.ArrowColumn(df, DeltaKernelScan.RowIndexColumn);
-            result.Collect(files.Values, rows.Values); // read in place, while the arrays live
-            return result;
-        }
-        catch
-        {
-            result.Dispose();
-            throw;
-        }
+        if (PolarsWrapper.DataFrameHeight(df) == 0) return [];
+        using var files = (Int32Array)EngineExprs.ArrowColumn(df, DmlTable.FileColumn);
+        using var rows = (Int64Array)EngineExprs.ArrowColumn(df, DeltaKernelScan.RowIndexColumn);
+        using RowsByFile.Builder found = new();
+        found.Add(files.Values, rows.Values); // read in place, while the arrays live
+        return found.Build();
     }
-
-    /// <summary>Adds the rows of (file, row) pairs, grouped by file (a row that came more than once counted once).</summary>
-    private void Collect(ReadOnlySpan<int> files, ReadOnlySpan<long> rows)
-    {
-        Dictionary<int, RoaringBitmap64.Builder> builders = [];
-        try
-        {
-            for (int k = 0; k < files.Length; k++)
-            {
-                if (!builders.TryGetValue(files[k], out RoaringBitmap64.Builder? builder)) builders[files[k]] = builder = new();
-                builder.Add(rows[k]);
-            }
-            foreach (var (file, builder) in builders) Add(file, builder.Build());
-        }
-        finally
-        {
-            foreach (RoaringBitmap64.Builder builder in builders.Values) builder.Dispose();
-        }
-    }
-
-    public void Dispose()
-    {
-        foreach (RoaringBitmap64 rows in Values) rows.Dispose();
-        Clear();
-    }
-}
-
-/// <summary>The actions a row-level operation commits, collected file by file.</summary>
-internal sealed class DmlPlan(long now)
-{
-    public long Now => now;
-    public List<RemoveAction> Removes { get; } = [];
-    public List<AddAction> Adds { get; } = [];
-    public List<CdcAction> ChangeFiles { get; } = [];
-    public long CopiedRows { get; set; }
-    public int VectorsAdded { get; set; }
-    public int Rewritten { get; set; }
-
-    public bool IsEmpty => Removes.Count == 0 && Adds.Count == 0;
 
     /// <summary>
     /// Takes the touched rows out of each file (in candidate order): the file is removed when they are all its live
     /// rows, else they are marked in a deletion vector when the table has them on, else the file is rewritten: removed,
     /// and the rows it keeps returned (scanned, for the caller to write; owned by the caller).
     /// </summary>
-    public List<LazyFrameHandle> DropRows(DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile touched)
+    public static List<LazyFrameHandle> DropRows(this DmlPlan plan, DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile touched)
     {
         List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
         List<LazyFrameHandle> kept = [];
@@ -262,7 +203,7 @@ internal sealed class DmlPlan(long now)
                 long live = table.LiveRows(file);
                 if (rows.Cardinality >= live)
                 {
-                    Remove(file);
+                    plan.Remove(file);
                 }
                 else if (table.DeletionVectorsEnabled)
                 {
@@ -271,12 +212,12 @@ internal sealed class DmlPlan(long now)
                 else
                 {
                     kept.Add(table.ScanFile(file, dropRows: rows));
-                    CopiedRows += live - rows.Cardinality;
-                    Remove(file);
-                    Rewritten++;
+                    plan.CopiedRows += live - rows.Cardinality;
+                    plan.Remove(file);
+                    plan.Rewritten++;
                 }
             }
-            MarkDeleted(table, marked);
+            plan.MarkDeleted(table.FileSystem, table.Snapshot, marked);
             return kept;
         }
         catch
@@ -284,74 +225,5 @@ internal sealed class DmlPlan(long now)
             foreach (LazyFrameHandle frame in kept) frame.Dispose();
             throw;
         }
-    }
-
-    /// <summary>Removes a data file (as it is now, deletion vector included).</summary>
-    /// <param name="file">The file.</param>
-    /// <param name="dataChange">False when the rows stay in the table, rewritten elsewhere (optimize).</param>
-    public void Remove(AddAction file, bool dataChange = true) => Removes.Add(file.ToRemove(now, dataChange));
-
-    /// <summary>
-    /// Marks rows of files deleted with deletion vectors, merged with the vectors they have: writes one vector file,
-    /// then removes each file and adds it back with its new vector.
-    /// </summary>
-    public void MarkDeleted(DmlTable table, List<(AddAction File, RoaringBitmap64 Rows)> files)
-    {
-        if (files.Count == 0) return;
-        List<DeletionVector> vectors = [];
-        IReadOnlyList<DeletionVectorDescriptor> descriptors;
-        try
-        {
-            foreach (var (file, rows) in files)
-            {
-                if (file.DeletionVector is null)
-                {
-                    vectors.Add(new DeletionVector(rows.Clone()));
-                    continue;
-                }
-                using DeletionVector old = DeletionVector.Read(table.FileSystem, file.DeletionVector);
-                vectors.Add(new DeletionVector(old.Rows.Union(rows)));
-            }
-            descriptors = DeletionVector.WriteFile(
-                table.FileSystem, vectors, FilePrefixes.ForDeletionVectors(table.Snapshot.Metadata.Configuration));
-        }
-        finally
-        {
-            foreach (DeletionVector vector in vectors) vector.Dispose();
-        }
-        for (int i = 0; i < files.Count; i++)
-        {
-            AddAction file = files[i].File;
-            Remove(file);
-            Adds.Add(new AddAction
-            {
-                Path = file.Path,
-                PartitionValues = file.PartitionValues,
-                Size = file.Size,
-                ModificationTime = file.ModificationTime,
-                DataChange = true,
-                Stats = FileStats.WithLooseBounds(file.Stats),
-                Tags = file.Tags,
-                DeletionVector = descriptors[i],
-                BaseRowId = file.BaseRowId,
-                DefaultRowCommitVersion = file.DefaultRowCommitVersion,
-                ClusteringProvider = file.ClusteringProvider,
-            });
-            VectorsAdded++;
-        }
-    }
-
-    /// <summary>Adds the plan's actions to the transaction, with the metrics every row-level operation records.</summary>
-    public void AddTo(Transaction transaction)
-    {
-        foreach (RemoveAction remove in Removes) transaction.Add(remove);
-        foreach (AddAction add in Adds) transaction.Add(add);
-        foreach (CdcAction cdc in ChangeFiles) transaction.Add(cdc);
-        transaction.WithMetric("numRemovedFiles", Removes.Count)
-                   .WithMetric("numAddedFiles", Adds.Count)
-                   .WithMetric("numDeletionVectorsAdded", VectorsAdded)
-                   .WithMetric("numDeletionVectorsRemoved", Removes.Count(r => r.DeletionVector is not null))
-                   .WithMetric("numAddedChangeFiles", ChangeFiles.Count)
-                   .WithMetric("numCopiedRows", CopiedRows);
     }
 }
