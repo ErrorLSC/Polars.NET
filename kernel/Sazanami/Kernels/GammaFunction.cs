@@ -4,7 +4,7 @@ namespace Kaminari.Sazanami.Kernels;
 /// The gamma function and the logarithm of its magnitude, which .NET has not, to some units in the last place (near a zero below 0 of the logarithm, to as many of 1).
 /// The approximations are those of two libraries free to use: Cephes (Stephen L. Moshier) for the function, and FreeBSD's msun for the logarithm
 /// (Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy,
-/// modify, and distribute this software is freely granted, provided that this notice is preserved).
+/// modify, and distribute this software is freely granted, provided that this notice is preserved); see THIRD_PARTY_LICENSES.html.
 /// </summary>
 internal static class GammaFunction
 {
