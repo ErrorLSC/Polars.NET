@@ -37,7 +37,7 @@ internal static class DeltaKernelHistory
             RestoreResult result = await Kaminari.Seseragi.Lakehouse.Delta.Restore.RunAsync(
                 table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed, null, async, cancellationToken).ConfigureAwait(false);
             if (result.Version is long committed)
-                await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, committed, async).ConfigureAwait(false);
+                await TableCommits.TryCheckpointAsync(table.FileSystem, tablePath, committed, async).ConfigureAwait(false);
             return result;
         }
         finally

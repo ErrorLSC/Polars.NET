@@ -46,7 +46,7 @@ internal static class DeltaKernelDelete
         // Retried as a whole on a commit conflict, each attempt with its own copy of the predicate.
         try
         {
-            return await ConflictRetry.RunAsync(
+            return await DeltaRetry.RunAsync(
                 (a, ct) => DeleteOnceAsync(tablePath, predicate is null ? null : PolarsWrapper.CloneExpr(predicate), cloud, a, ct),
                 async, cancellationToken).ConfigureAwait(false);
         }
@@ -66,7 +66,7 @@ internal static class DeltaKernelDelete
             (Transaction transaction, DmlPlan plan, long deleted)? planned = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
             if (planned is not var (transaction, plan, deleted)) return new DeltaDeleteResult(null, 0, 0, 0, 0, 0, 0);
 
-            long version = await DeltaKernelWrite.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
+            long version = await TableCommits.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
             return new DeltaDeleteResult(
                 version, deleted, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
 

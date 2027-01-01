@@ -32,39 +32,11 @@ internal sealed class DeltaGeneratedColumns
     /// (with <paramref name="declaring"/>, a <see cref="DeltaException"/>: the declaration is refused, as Spark refuses it).</exception>
     public static DeltaGeneratedColumns Of(StructType schema, bool declaring = false)
     {
-        IReadOnlyList<DeltaGeneratedColumn> generated = Constraints.GeneratedColumns(schema);
-        if (generated.Count == 0) return new DeltaGeneratedColumns([]);
-        (string, LogicalType)[] columns = DeltaConstraintCheck.Columns(schema);
-        var names = generated.Select(g => g.Column).ToHashSet(StringComparer.Ordinal);
-        List<(string, ScalarExpr, DeltaType)> bound = [];
-        foreach (DeltaGeneratedColumn column in generated)
-        {
-            DeltaException Refused(string why) => declaring
-                ? new DeltaException($"The generated column {column.Column} ({column.Expression}) is not valid: {why}")
-                : new DeltaProtocolException($"The generated column {column.Column} ({column.Expression}) cannot be computed by this kernel: {why}");
-            BoundSparkExpression value = DeltaConstraintCheck.Bind(column.Expression, columns, SparkExpressionUse.Generated, DateTimeOffset.UtcNow, e => Refused(e.Reason));
-            if (value.Columns.Contains(column.Column, StringComparer.Ordinal))
-                throw Refused("it reads the column itself.");
-            if (value.Columns.FirstOrDefault(names.Contains) is { } other)
-                throw Refused($"it reads the generated column {other}.");
-            DeltaType type = schema.Field(column.Column)!.Type;
-            LogicalType declared = DeltaConstraintCheck.LogicalTypeOf(type);
-            if (!SameType(value.Type, declared))
-                throw Refused($"its type {SqlFrontend.SparkTypeName(value.Type)} is not the column's, {SqlFrontend.SparkTypeName(declared)}.");
-            bound.Add((column.Column, value.Expr, type));
-        }
-        return new DeltaGeneratedColumns([.. bound]);
+        return new DeltaGeneratedColumns(TableExpressions.Generated(schema, declaring));
     }
 
-    /// <summary>Whether a value of the expression's type is one of the column's (Spark makes them equal).</summary>
-    private static bool SameType(LogicalType value, LogicalType column) =>
-        value.Display == column.Display || (IsText(value) && IsText(column));
-
-    private static bool IsText(LogicalType t) =>
-        t is LogicalType.Arrow { arrowType: Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType or Apache.Arrow.Types.LargeStringType };
-
     /// <summary>The generated columns a frame's columns lack.</summary>
-    public HashSet<string> Missing(IEnumerable<string> present) => DeltaConstraintCheck.Lacking(Names, present);
+    public HashSet<string> Missing(IEnumerable<string> present) => TableExpressions.Lacking(Names, present);
 
     /// <summary>The rows (table columns; consumed) with the <paramref name="columns"/> computed.</summary>
     public LazyFrameHandle Compute(LazyFrameHandle rows, IReadOnlySet<string> columns)

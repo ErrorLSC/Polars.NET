@@ -54,7 +54,7 @@ internal static class DeltaKernelClone
         IWritableFileSystem target = (await TableStorage.OpenAsync(targetPath, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
-            Snapshot latest = await DeltaKernelWrite.TryLoadAsync(source, async, cancellationToken).ConfigureAwait(false) ?? throw new DeltaTableNotFoundException($"No Delta table at {sourcePath}.");
+            Snapshot latest = await TableCommits.TryLoadAsync(source, async, cancellationToken).ConfigureAwait(false) ?? throw new DeltaTableNotFoundException($"No Delta table at {sourcePath}.");
             if (CatalogManaged.IsCatalogManaged(latest.Protocol))
                 throw new DeltaException($"Cannot clone {sourcePath}: it is a catalog-managed table, read through its catalog only.");
             Snapshot snapshot = version is long v ? await Snapshot.LoadAsync(source, v, async, cancellationToken).ConfigureAwait(false)
@@ -75,8 +75,8 @@ internal static class DeltaKernelClone
                 configuration[key] = value;
             }
             // The source's protocol, raised for what the properties turn on.
-            ProtocolAction needed = DeltaKernelWrite.ProtocolFor(snapshot.Schema, configuration, out Dictionary<string, string> kept);
-            ProtocolAction protocol = DeltaKernelCreate.AtLeast(snapshot.Protocol, needed);
+            ProtocolAction needed = TableDefinitions.ProtocolFor(snapshot.Schema, configuration, out Dictionary<string, string> kept);
+            ProtocolAction protocol = TableDefinitions.AtLeast(snapshot.Protocol, needed);
             MetadataAction metadata = new()
             {
                 Id = Guid.NewGuid().ToString(), Name = snapshot.Metadata.Name, Description = snapshot.Metadata.Description,
@@ -152,7 +152,7 @@ internal static class DeltaKernelConvert
         try
         {
             long? version = await ConvertToDelta.ConvertAsync(store, partitionSchema, collectStatistics, null, async, cancellationToken).ConfigureAwait(false);
-            if (version is long committed) await DeltaKernelWrite.TryCheckpointAsync(store, path, committed, async).ConfigureAwait(false);
+            if (version is long committed) await TableCommits.TryCheckpointAsync(store, path, committed, async).ConfigureAwait(false);
             return version;
         }
         finally

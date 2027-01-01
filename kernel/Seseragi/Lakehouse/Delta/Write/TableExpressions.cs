@@ -1,0 +1,173 @@
+using System.Globalization;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Samidare.Sql;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Variants;
+using Kaminari.Seseragi.Lakehouse.Delta.Schema;
+using StructType = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType;
+
+namespace Kaminari.Seseragi.Lakehouse.Delta;
+
+/// <summary>The Spark SQL expressions a table keeps (CHECK constraints, generated columns, defaults), bound over its columns with Spark's semantics for whichever engine computes them.</summary>
+internal static class TableExpressions
+{
+    /// <summary>The table's column defaults in its columns' types, bound as of <paramref name="now"/> (the write's time).</summary>
+    /// <exception cref="DeltaProtocolException">A default is not a constant this kernel can compute, or not of the column's type.</exception>
+    public static (string Column, ScalarExpr Value, DeltaType Type)[] Defaults(StructType schema, DateTimeOffset now)
+    {
+        IReadOnlyList<DeltaColumnDefault> defaults = Constraints.ColumnDefaults(schema);
+        if (defaults.Count == 0) return [];
+        // The table's columns, so that a default reading one is refused as such.
+        (string, LogicalType)[] columns = Columns(schema);
+        List<(string, ScalarExpr, DeltaType)> bound = [];
+        foreach (DeltaColumnDefault column in defaults)
+        {
+            DeltaType type = schema.Field(column.Column)!.Type;
+            // As Spark assigns a default: converted to the column's type.
+            string text = $"CAST(({column.Expression}) AS {type})";
+            BoundSparkExpression value = Bind(text, columns, SparkExpressionUse.Default, now, e =>
+                new DeltaProtocolException($"The default of the column {column.Column} ({column.Expression}) cannot be computed by this kernel: {e.Reason}"));
+            bound.Add((column.Column, value.Expr, type));
+        }
+        return [.. bound];
+    }
+
+    /// <summary>The table's generated columns, bound over its columns.</summary>
+    /// <param name="schema">The table's columns.</param>
+    /// <param name="declaring">The columns are being declared (a table created with them): a refusal says the expression is not valid rather than that this kernel cannot compute it.</param>
+    /// <exception cref="DeltaProtocolException">A generation expression is not one this kernel can compute.</exception>
+    public static (string Column, ScalarExpr Value, DeltaType Type)[] Generated(StructType schema, bool declaring = false)
+    {
+        IReadOnlyList<DeltaGeneratedColumn> generated = Constraints.GeneratedColumns(schema);
+        if (generated.Count == 0) return [];
+        (string, LogicalType)[] columns = Columns(schema);
+        var names = generated.Select(g => g.Column).ToHashSet(StringComparer.Ordinal);
+        List<(string, ScalarExpr, DeltaType)> bound = [];
+        foreach (DeltaGeneratedColumn column in generated)
+        {
+            DeltaException Refused(string why) => declaring
+                ? new DeltaException($"The generated column {column.Column} ({column.Expression}) is not valid: {why}")
+                : new DeltaProtocolException($"The generated column {column.Column} ({column.Expression}) cannot be computed by this kernel: {why}");
+            BoundSparkExpression value = Bind(column.Expression, columns, SparkExpressionUse.Generated, DateTimeOffset.UtcNow, e => Refused(e.Reason));
+            if (value.Columns.Contains(column.Column, StringComparer.Ordinal))
+                throw Refused("it reads the column itself.");
+            if (value.Columns.FirstOrDefault(names.Contains) is { } other)
+                throw Refused($"it reads the generated column {other}.");
+            DeltaType type = schema.Field(column.Column)!.Type;
+            LogicalType declared = LogicalTypeOf(type);
+            if (!SameType(value.Type, declared))
+                throw Refused($"its type {SqlFrontend.SparkTypeName(value.Type)} is not the column's, {SqlFrontend.SparkTypeName(declared)}.");
+            bound.Add((column.Column, value.Expr, type));
+        }
+        return [.. bound];
+    }
+
+    /// <summary>Whether a value of the expression's type is one of the column's (Spark makes them equal).</summary>
+    private static bool SameType(LogicalType value, LogicalType column) =>
+        value.Display == column.Display || (IsText(value) && IsText(column));
+
+    private static bool IsText(LogicalType t) =>
+        t is LogicalType.Arrow { arrowType: Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType or Apache.Arrow.Types.LargeStringType };
+
+    /// <summary>Why a CHECK constraint cannot be bound over the columns of <paramref name="schema"/>; null when it can.</summary>
+    public static string? Unenforceable(StructType schema, string expression)
+    {
+        try
+        {
+            SqlFrontend.BindSparkExpression(expression, Columns(schema), SparkExpressionUse.Check, DeltaSession.TimeZone, DateTimeOffset.UtcNow);
+            return null;
+        }
+        catch (SqlException e)
+        {
+            return e.Reason;
+        }
+    }
+
+    /// <summary>The table's columns as the binder takes them: by name, as IR types.</summary>
+    public static (string, LogicalType)[] Columns(StructType schema) => [.. schema.Fields.Select(f => (f.Name, LogicalTypeOf(f.Type)))];
+
+    /// <summary>
+    /// An expression bound over <paramref name="columns"/> with Spark's semantics, in the session time zone; a binder
+    /// refusal is thrown as <paramref name="refused"/> makes it.
+    /// </summary>
+    public static BoundSparkExpression Bind(
+        string expression, (string, LogicalType)[] columns, SparkExpressionUse use, DateTimeOffset now, Func<SqlException, Exception> refused)
+    {
+        try
+        {
+            return SqlFrontend.BindSparkExpression(expression, columns, use, DeltaSession.TimeZone, now);
+        }
+        catch (SqlException e)
+        {
+            throw refused(e);
+        }
+    }
+
+    /// <summary>Of <paramref name="columns"/>, those not <paramref name="present"/>.</summary>
+    public static HashSet<string> Lacking(IEnumerable<string> columns, IEnumerable<string> present)
+    {
+        var have = present.ToHashSet(StringComparer.Ordinal);
+        return [.. columns.Where(n => !have.Contains(n))];
+    }
+
+    /// <summary>The columns an expression reads, a struct's field by its path (<c>st.x</c>).</summary>
+    public static HashSet<string> ReadPaths(ScalarExpr expr)
+    {
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        Visit(expr);
+        return paths;
+
+        void Visit(ScalarExpr e)
+        {
+            if (PathOf(e) is { } path)
+            {
+                paths.Add(path);
+                return;
+            }
+            foreach (ScalarExpr child in ScalarExprOps.children(e)) Visit(child);
+        }
+
+        static string? PathOf(ScalarExpr e) => e switch
+        {
+            ScalarExpr.Column c => c.name,
+            ScalarExpr.Function { func.IsStructFieldByName: true, args: [var inner, ScalarExpr.Literal { value: LiteralValue.String field }] }
+                when PathOf(inner) is { } parent => parent + "." + field.Item,
+            _ => null,
+        };
+    }
+
+    /// <summary>The IR type a table column is read as, for the binder (TIMESTAMP an instant, TIMESTAMP_NTZ not).</summary>
+    public static LogicalType LogicalTypeOf(DeltaType type) => DeltaArrow.TypeOf(type) is { } arrow ? LogicalType.NewArrow(arrow) : LogicalType.Unknown;
+
+    /// <summary>A value as Spark writes it in a violation: dates as days and timestamps as microseconds since the
+    /// epoch, floating values as Java does, <c>null</c> for null; a map as Spark shows one, <c>{k -> v, ...}</c> (Spark's
+    /// own violation message names the map's Java object instead).</summary>
+    public static string SparkText(IArrowArray array, int i)
+    {
+        if (array.IsNull(i)) return "null";
+        return array switch
+        {
+            BooleanArray a => a.GetValue(i) == true ? "true" : "false",
+            Int8Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+            Int16Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+            Int32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+            Int64Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+            DoubleArray a => JavaNumbers.Double(a.GetValue(i)!.Value),
+            FloatArray a => JavaNumbers.Float(a.GetValue(i)!.Value),
+            // From the unscaled value: a decimal(38) beyond .NET's decimal (28 digits) is printed too.
+            Decimal128Array a => DecimalText.Format(
+                ArrowBytes.Unscaled(a, i), ((Decimal128Type)a.Data.DataType).Scale, strip: false),
+            Date32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+            TimestampArray a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+            StringViewArray a => a.GetString(i),
+            StringArray a => a.GetString(i),
+            MapArray m => "{" + string.Join(", ", Enumerable.Range(m.ValueOffsets[i], m.ValueOffsets[i + 1] - m.ValueOffsets[i])
+                .Select(e => SparkText(m.Keys, e) + " -> " + SparkText(m.Values, e))) + "}",
+            _ => array.Data.DataType.Name,
+        };
+    }
+}

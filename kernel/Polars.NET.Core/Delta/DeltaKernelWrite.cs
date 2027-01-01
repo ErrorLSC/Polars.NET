@@ -61,7 +61,7 @@ internal sealed record KernelWriteOptions(
     public static KernelWriteOptions Default { get; } = new();
 
     /// <summary>The file size Spark compacts toward, and the default here.</summary>
-    public const long DefaultTargetFileSize = 128L * 1024 * 1024;
+    public const long DefaultTargetFileSize = DataFiles.DefaultTargetSize;
 }
 
 /// <summary>
@@ -113,7 +113,7 @@ internal static class DeltaKernelWrite
         var fileSystem = new TrackingFileSystem(store);
         try
         {
-            Snapshot? existing = await TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+            Snapshot? existing = await TableCommits.TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
             if (existing is not null && catalogFeatures is not null)
                 throw new DeltaException($"A table already exists at {tablePath}, the location the catalog staged for a new table.");
             if (existing is not null && mode == KernelWriteMode.ErrorIfExists)
@@ -146,7 +146,7 @@ internal static class DeltaKernelWrite
                 partitions = partitionBy ?? [];
                 MetadataAction metadata;
                 ProtocolAction protocol;
-                (metadata, schema, protocol) = NewTableMetadata(incoming, partitions, configuration);
+                (metadata, schema, protocol) = TableDefinitions.MetadataOf(incoming, partitions, configuration);
                 created = metadata;
                 List<StructField[]> clustered = Clustering.Resolve(schema, clusterBy ?? [], partitions, metadata.Configuration);
                 if (clustered.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [Clustering.Feature]);
@@ -167,7 +167,7 @@ internal static class DeltaKernelWrite
                     // overwriteSchema, as Spark: the data's schema replaces the table's, and so does the partitioning:
                     // partitionBy, or none when it is not given (checked against delta-spark 4.4).
                     partitions = partitionBy ?? [];
-                    CheckPartitionColumns(incoming, partitions);
+                    TableDefinitions.CheckPartitionColumns(incoming, partitions);
                     changed = SchemaEvolution.Replace(existing.Metadata, incoming, partitions);
                     schema = StructType.Parse(changed.SchemaString);
                     SchemaEvolution.EnsureSupported(existing.Protocol, schema);
@@ -221,7 +221,7 @@ internal static class DeltaKernelWrite
                 transaction.ReadPredicate(null).ReadFiles(existing.Files);
                 foreach (AddAction old in existing.Files) transaction.Add(old.ToRemove(now));
             }
-            long version = await CommitAsync(transaction, fileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
+            long version = await TableCommits.CommitAsync(transaction, fileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
             return version;
         }
         finally
@@ -237,50 +237,6 @@ internal static class DeltaKernelWrite
         }
     }
 
-    /// <summary>Commits, then writes a checkpoint when one is due (<see cref="TryCheckpointAsync"/>); returns the version.</summary>
-    internal static async ValueTask<long> CommitAsync(
-        Transaction transaction, IWritableFileSystem fileSystem, string tablePath, bool async, CancellationToken cancellationToken)
-    {
-        long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-        await TryCheckpointAsync(fileSystem, tablePath, version, async).ConfigureAwait(false);
-        return version;
-    }
-
-    /// <summary>
-    /// Writes a checkpoint when one is due at <paramref name="version"/>. A checkpoint only speeds up reading: when it
-    /// cannot be written the commit stands, and a later commit writes the next one.
-    /// </summary>
-    /// <remarks>After the commit: not cancelled (the commit stands either way, and a checkpoint begun is finished).</remarks>
-    internal static async ValueTask TryCheckpointAsync(IWritableFileSystem fileSystem, string tablePath, long version, bool async)
-    {
-        CancellationToken none = CancellationToken.None;
-        try
-        {
-            Snapshot snapshot = await Snapshot.LoadAsync(fileSystem, version, async, none).ConfigureAwait(false);
-            if (!Checkpoints.IsDue(snapshot)) return;
-            await Checkpoints.WriteAsync(fileSystem, snapshot, null, async, none).ConfigureAwait(false);
-            // With a new checkpoint, older log files may have become unnecessary.
-            await LogCleanup.RunAsync(fileSystem, snapshot, null, async, none).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is DeltaException or PolarsException or IOException)
-        {
-            System.Diagnostics.Trace.TraceWarning($"No checkpoint was written at version {version} of {tablePath}: {e.Message}");
-        }
-    }
-
-    internal static async ValueTask<Snapshot?> TryLoadAsync(IFileSystem fileSystem, bool async,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await Snapshot.LoadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
-        }
-        catch (DeltaTableNotFoundException)
-        {
-            return null;
-        }
-    }
-
     /// <summary>The logical names of a table's clustering columns; null when it is not clustered.</summary>
     internal static string[]? ClusteringNames(Snapshot table) =>
         Clustering.PhysicalColumns(table.DomainMetadata) is { } columns
@@ -292,131 +248,6 @@ internal static class DeltaKernelWrite
         partitionBy.SequenceEqual(existing.PartitionColumns)
         && incoming.Fields.Count == existing.Schema.Fields.Count
         && incoming.Fields.Zip(existing.Schema.Fields).All(p => p.First.Name == p.Second.Name && p.First.Type.ToString() == p.Second.Type.ToString());
-
-    /// <summary>
-    /// The lowest protocol for the schema and table properties: reader 1 / writer 2, writer 4 for the change data
-    /// feed, reader 3 / writer 7 with features listed once a type or property needs a table feature. The protocol
-    /// properties (<c>delta.feature.*</c>, <c>delta.minReaderVersion</c>, <c>delta.minWriterVersion</c>) raise it, as
-    /// Spark's CREATE TABLE takes them, and are left out of <paramref name="kept"/>, the properties the table keeps.
-    /// </summary>
-    internal static ProtocolAction ProtocolFor(StructType schema, IReadOnlyDictionary<string, string> configuration, out Dictionary<string, string> kept) =>
-        AlterTable.WithProtocolProperties(TypesAndProperties(schema, configuration), configuration, out kept);
-
-    private static ProtocolAction TypesAndProperties(StructType schema, IReadOnlyDictionary<string, string> configuration)
-    {
-        bool On(string key) => TableFeatures.IsTrue(configuration, key);
-        bool ntz = AnyType(schema, t => t is PrimitiveType { Name: PrimitiveType.TimestampNtz });
-        bool vectors = On(TableFeatures.EnableDeletionVectorsKey);
-        bool changeFeed = On(ChangeFeed.EnableKey);
-        bool mapping = TableFeatures.ColumnMappingModeOf(configuration) != ColumnMappingMode.None;
-        bool widening = On(SchemaEvolution.EnableTypeWideningKey);
-        bool inCommitTimestamps = On(Kaminari.Seseragi.Lakehouse.Delta.Log.CommitTimeline.InCommitTimestampsKey);
-        bool v2Checkpoint = configuration.TryGetValue(Checkpoints.PolicyKey, out string? policy) && policy == "v2";
-        bool rowTracking = On(RowTracking.EnableKey);
-        string[] compat = [.. IcebergCompat.RequiredFeatures(configuration)];
-
-        if (!ntz && !vectors && !widening && !inCommitTimestamps && !v2Checkpoint && !rowTracking && compat.Length == 0)
-            return mapping
-                ? new ProtocolAction { MinReaderVersion = 2, MinWriterVersion = 5 } // column mapping implies the change data feed's writer 4
-                : new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = changeFeed ? 4 : 2 };
-
-        // A feature no legacy version implies: table features, listed from 1/2 up as an ALTER would list them
-        // (writer-only features keep reader 1, column mapping alone reader 2).
-        List<string> features = [];
-        if (changeFeed) features.Add(TableFeatures.ChangeDataFeed);
-        if (ntz) features.Add(TableFeatures.TimestampNtz);
-        if (vectors) features.Add(TableFeatures.DeletionVectors);
-        if (mapping) features.Add(TableFeatures.ColumnMapping);
-        if (widening) features.Add(TableFeatures.TypeWidening);
-        if (inCommitTimestamps) features.Add(TableFeatures.InCommitTimestamp);
-        if (v2Checkpoint) features.Add(TableFeatures.V2Checkpoint);
-        if (rowTracking) features.Add(RowTracking.Feature);
-        foreach (string feature in compat)
-        {
-            if (!features.Contains(feature)) features.Add(feature);
-        }
-        return TableFeatures.WithFeatures(new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, features);
-    }
-
-    /// <summary>
-    /// The metadata of a new table, its schema as the table keeps it and its protocol (<see cref="ProtocolFor"/>):
-    /// partition columns checked, row tracking columns named when it is on, ids and physical names given under
-    /// column mapping.
-    /// </summary>
-    /// <param name="schema">The columns.</param>
-    /// <param name="partitions">The partition columns.</param>
-    /// <param name="configuration">The table properties.</param>
-    /// <param name="replaced">The metadata of the table this one replaces: its column ids go on (and are kept for
-    /// unchanged columns), and its constraints, carried in <paramref name="configuration"/>, are allowed; null for a
-    /// new table, whose properties hold no constraint.</param>
-    /// <param name="id">The table id; null for a new one.</param>
-    internal static (MetadataAction Metadata, StructType Schema, ProtocolAction Protocol) NewTableMetadata(
-        StructType schema, string[] partitions, IReadOnlyDictionary<string, string>? configuration,
-        MetadataAction? replaced = null, string? id = null)
-    {
-        if (replaced is null) RefuseConstraintProperties(configuration);
-        // IcebergCompat brings what it needs and was not given (column mapping by name, row tracking for version 3).
-        configuration = IcebergCompat.ForNewTable(configuration ?? FrozenDictionary<string, string>.Empty, replaced?.Configuration);
-        ProtocolAction protocol = ProtocolFor(schema, configuration, out Dictionary<string, string> kept);
-        CheckPartitionColumns(schema, partitions);
-        var metadata = new MetadataAction
-        {
-            Id = id ?? Guid.NewGuid().ToString(),
-            SchemaString = schema.ToJson(),
-            PartitionColumns = partitions,
-            Configuration = WithRowTrackingNames(kept),
-            CreatedTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        };
-        FilePrefixes.Validate(metadata.Configuration);
-        Intervals.ValidateSet(metadata.Configuration);
-        if (TableFeatures.ColumnMappingModeOf(metadata) != ColumnMappingMode.None)
-        {
-            // Column mapping from the start: every column gets an id and a physical name.
-            metadata = replaced is null
-                ? SchemaEvolution.Replace(metadata, schema, partitions)
-                : SchemaEvolution.Redefine(metadata, schema, partitions, replaced);
-            schema = StructType.Parse(metadata.SchemaString);
-        }
-        return (metadata, schema, protocol);
-    }
-
-    /// <summary>
-    /// Refuses a constraint given as a table property: it would not be checked (Spark stores it so); AddConstraint
-    /// checks it.
-    /// </summary>
-    internal static void RefuseConstraintProperties(IReadOnlyDictionary<string, string>? configuration)
-    {
-        if (configuration?.Keys.FirstOrDefault(k => k.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase)) is { } constraint)
-            throw new DeltaException(AlterTable.ConstraintPropertyRefused(constraint));
-    }
-
-    /// <summary>A new table's properties: with row tracking on, the names of its materialized columns too (as Spark).</summary>
-    private static IReadOnlyDictionary<string, string> WithRowTrackingNames(IReadOnlyDictionary<string, string> configuration) =>
-        configuration.TryGetValue(RowTracking.EnableKey, out string? on) && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase)
-            ? RowTracking.WithMaterializedColumnNames(configuration)
-            : configuration;
-
-    private static bool AnyType(DeltaType type, Func<DeltaType, bool> test) => test(type) || type switch
-    {
-        StructType s => s.Fields.Any(f => AnyType(f.Type, test)),
-        ArrayType a => AnyType(a.ElementType, test),
-        MapType m => AnyType(m.KeyType, test) || AnyType(m.ValueType, test),
-        _ => false,
-    };
-
-    /// <summary>Refuses partition columns the data lacks or whose type cannot partition a table.</summary>
-    private static void CheckPartitionColumns(StructType schema, string[] partitions)
-    {
-        foreach (string column in partitions)
-        {
-            StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
-            if (!IsPartitionable(field.Type))
-                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be a partition column.");
-        }
-    }
-
-    private static bool IsPartitionable(DeltaType type) =>
-        type is DecimalType || type is PrimitiveType { Name: not (PrimitiveType.Binary or PrimitiveType.Variant) };
 
     // ------------------------------------------------------------------
     // Schema: engine types to Delta types
@@ -560,9 +391,9 @@ internal static class DeltaKernelWrite
         var generated = DeltaGeneratedColumns.Of(schema);
         string[] present = [.. SchemaOf(data).Fields.Select(f => f.Name)];
         LazyFrameHandle rows = generated.Compute(defaults.Fill(NormalizeLazy(data, schema), defaults.Missing(present)), generated.Missing(present));
-        return DataFiles(
+        return SunkFiles(
             fileSystem, rows, schema, partitions, now, tableProperties,
-            checkNotNull: true, options, options.ApproxBytesPerFile ?? TargetFileSize(tableProperties), materialized: null,
+            checkNotNull: true, options, options.ApproxBytesPerFile ?? DataFiles.TargetFileSize(tableProperties), materialized: null,
             cancellationToken: cancellationToken);
     }
 
@@ -591,9 +422,9 @@ internal static class DeltaKernelWrite
     {
         properties ??= table.Snapshot.Metadata.Configuration;
         string[] extra = bucketColumn is null ? table.RowIdColumns : [.. table.RowIdColumns, bucketColumn];
-        return DataFiles(
+        return SunkFiles(
             table.FileSystem, NormalizeLazy(rows, schema, extra), schema, table.PartitionColumns, now, properties, checkNotNull,
-            KernelWriteOptions.Default with { MaxRowsPerFile = maxRowsPerFile }, approxBytesPerFile ?? TargetFileSize(properties),
+            KernelWriteOptions.Default with { MaxRowsPerFile = maxRowsPerFile }, approxBytesPerFile ?? DataFiles.TargetFileSize(properties),
             table.MaterializedRowColumns, bucketColumn, checkConstraints, cancellationToken);
     }
 
@@ -606,17 +437,17 @@ internal static class DeltaKernelWrite
     {
         string[] partitions = table.PartitionColumns;
         IReadOnlyDictionary<string, string> properties = table.Snapshot.Metadata.Configuration;
-        List<SunkFile> files = SinkFiles(
+        List<WrittenFile> files = SinkFiles(
             table.FileSystem, NormalizeLazy(rows, schema, [.. table.RowIdColumns, DeltaKernelScan.ChangeTypeColumn]), schema, partitions,
-            changeData: true, KernelWriteOptions.Default, TargetFileSize(properties), FilePrefixes.ForDataFiles(properties),
+            changeData: true, KernelWriteOptions.Default, DataFiles.TargetFileSize(properties), FilePrefixes.ForDataFiles(properties),
             table.MaterializedRowColumns, tableProperties: properties, cancellationToken: cancellationToken);
         try
         {
-            return [.. files.Select(f => new CdcAction { Path = StorageLocations.Encode(f.Relative), PartitionValues = Logged(f.Values, schema, partitions), Size = f.Size })];
+            return [.. files.Select(f => new CdcAction { Path = StorageLocations.Encode(f.Relative), PartitionValues = DataFiles.Logged(f.Values, schema, partitions), Size = f.Size })];
         }
         finally
         {
-            foreach (SunkFile file in files) file.Footer.Dispose();
+            foreach (WrittenFile file in files) file.Footer.Dispose();
         }
     }
 
@@ -625,14 +456,14 @@ internal static class DeltaKernelWrite
     /// <paramref name="checkConstraints"/>, the table's CHECK constraints and column invariants checked on every row
     /// as it streams (Spark checks every row it writes, a rewrite's too, except the rows a DELETE keeps).
     /// </summary>
-    private static List<AddAction> DataFiles(
+    private static List<AddAction> SunkFiles(
         TrackingFileSystem fileSystem, LazyFrameHandle rows, StructType schema, string[] partitions, long now,
         IReadOnlyDictionary<string, string>? tableProperties, bool checkNotNull, KernelWriteOptions options, ulong approxBytesPerFile,
         (string RowId, string CommitVersion)? materialized, string? bucketColumn = null, bool checkConstraints = true,
         CancellationToken cancellationToken = default)
     {
         if (checkConstraints) rows = DeltaConstraintCheck.Apply(rows, schema, tableProperties);
-        if (checkNotNull && schema.Fields.Any(f => (f.Type is StructType s && HasNotNullInside(s)) || (!f.Nullable && f.Type is StructType or ArrayType or MapType)))
+        if (checkNotNull && schema.Fields.Any(f => (f.Type is StructType s && DataFiles.HasNotNullInside(s)) || (!f.Nullable && f.Type is StructType or ArrayType or MapType)))
         {
             // Footers count nulls of primitive columns only (and a null inside a null struct is fine, which they
             // cannot tell apart): check NOT NULL nested columns on the rows.
@@ -642,50 +473,12 @@ internal static class DeltaKernelWrite
         }
 
         int prefixLength = tableProperties is null ? 0 : FilePrefixes.ForDataFiles(tableProperties);
-        List<SunkFile> files = SinkFiles(
+        List<WrittenFile> files = SinkFiles(
             fileSystem, rows, schema, partitions, changeData: false, options, approxBytesPerFile, prefixLength, materialized,
             bucketColumn, tableProperties, cancellationToken);
 
-        List<AddAction> adds = [];
-        try
-        {
-            StructField[] dataFields = [.. schema.Fields.Where(f => !partitions.Contains(f.Name))];
-            // NOT NULL primitive columns are checked on the footers' null counts (nested ones were checked on the rows).
-            StructField[] notNullLeaves = checkNotNull
-                ? [.. dataFields.Where(f => !f.Nullable && f.Type is not (StructType or ArrayType or MapType))]
-                : [];
-            var indexed = new StatisticsLeaves(FileStatistics.IndexedLeaves(dataFields, tableProperties)); // prepared once for the files
-            IReadOnlyDictionary<string, string?>? tags = tableProperties is null ? null : IcebergCompat.TagsFor(tableProperties);
-            foreach (SunkFile file in files)
-            {
-                if (notNullLeaves.Length > 0)
-                {
-                    Dictionary<string, long> nulls = FileStatistics.NullCounts(file.Footer, indexed);
-                    string[] violated = [.. notNullLeaves.Where(f => !nulls.TryGetValue(f.PhysicalName, out long n) || n > 0).Select(f => f.Name)];
-                    if (violated.Length > 0)
-                        throw new DeltaNotNullViolationException(violated);
-                }
-                adds.Add(new AddAction
-                {
-                    Path = StorageLocations.Encode(file.Relative),
-                    PartitionValues = Logged(file.Values, schema, partitions),
-                    Size = file.Size,
-                    ModificationTime = now,
-                    DataChange = true,
-                    Stats = FileStatistics.FromFooter(file.Footer, indexed),
-                    Tags = tags,
-                });
-            }
-        }
-        finally
-        {
-            foreach (SunkFile file in files) file.Footer.Dispose(); // the managed sink's footers: native bytes
-        }
-        return adds;
+        return DataFiles.Added(files, schema, partitions, now, tableProperties, checkNotNull);
     }
-
-    /// <summary>A file the sink wrote: its table-relative path, partition values (logical names), size and footer (disposed once read).</summary>
-    private readonly record struct SunkFile(string Relative, Dictionary<string, string?> Values, long Size, ParquetFooter Footer);
 
     /// <summary>
     /// Sinks normalized rows (consumed; for change data followed by the change type column) as Parquet files named
@@ -694,7 +487,7 @@ internal static class DeltaKernelWrite
     /// </summary>
     /// <param name="prefixLength">The length of the random directory of each file, which then replaces the partition
     /// directories and <c>_change_data</c>; 0 for those (see <see cref="FilePrefixes.ForDataFiles"/>).</param>
-    private static List<SunkFile> SinkFiles(
+    private static List<WrittenFile> SinkFiles(
         TrackingFileSystem fileSystem, LazyFrameHandle rows, StructType schema, string[] partitions, bool changeData,
         KernelWriteOptions options, ulong approxBytesPerFile, int prefixLength, (string RowId, string CommitVersion)? materialized,
         string? bucketColumn = null, IReadOnlyDictionary<string, string>? tableProperties = null,
@@ -743,7 +536,7 @@ internal static class DeltaKernelWrite
         Dictionary<string, Dictionary<string, string?>> valuesOf = written.ToDictionary(w => w.Relative, w => w.Values, StringComparer.Ordinal);
         try
         {
-            return [.. sunk.Files.Select(f => new SunkFile(f.Relative, valuesOf[f.Relative], f.Size, f.Footer!))]; // Parquet files: footers
+            return [.. sunk.Files.Select(f => new WrittenFile(f.Relative, valuesOf[f.Relative], f.Size, f.Footer!))]; // Parquet files: footers
         }
         catch
         {
@@ -768,15 +561,7 @@ internal static class DeltaKernelWrite
         // operation fails).
         string PathFor(Dictionary<string, string?> values, long index)
         {
-            string directory = prefixLength > 0
-                ? FilePrefixes.New(prefixLength) + "/"
-                : (changeData ? "_change_data/" : "") + string.Concat(partitions.Select(p =>
-                    $"{HivePaths.Escape(schema.Field(p)!.PhysicalName)}={HivePaths.Escape(values[p] ?? HivePaths.NullValue)}/"));
-            // Spark's names: part-00000-UUID-c000.snappy.parquet, in a partitioned table (Spark's dynamic
-            // partition writer) part-00000-UUID.c000.snappy.parquet, and cdc-00000-UUID.c000.snappy.parquet.
-            string relative = changeData
-                ? $"{directory}cdc-{index:D5}-{Guid.NewGuid()}.c000{suffix}"
-                : $"{directory}part-{index:D5}-{Guid.NewGuid()}{(partitions.Length > 0 ? '.' : '-')}c000{suffix}";
+            string relative = DataFiles.PathOf(schema, partitions, values, index, changeData, prefixLength, suffix);
             fileSystem.Track(relative);
             written.Add((relative, values));
             return relative;
@@ -933,27 +718,6 @@ internal static class DeltaKernelWrite
             || s.Fields.Any(f => Reshaped(f.Type, ByName(d, f.Name)!.Type)),
         _ => false,
     };
-
-    /// <summary>Partition values as the log keys them: by physical column name.</summary>
-    private static Dictionary<string, string?> Logged(Dictionary<string, string?> values, StructType schema, string[] partitions) =>
-        partitions.ToDictionary(p => schema.Field(p)!.PhysicalName, p => values[p]);
-
-    private static bool HasNotNullInside(StructType type) =>
-        type.Fields.Any(f => !f.Nullable || (f.Type is StructType s && HasNotNullInside(s)));
-
-    /// <summary>
-    /// The file size the table aims at: <c>delta.targetFileSize</c> as a byte count (delta-rs) or a size such as
-    /// <c>128mb</c> (as Spark reads a size: 1024-based), else 128 MiB.
-    /// </summary>
-    /// <exception cref="DeltaException">The property is set to something that is not a positive size.</exception>
-    internal static ulong TargetFileSize(IReadOnlyDictionary<string, string>? properties)
-    {
-        if (properties is null || !properties.TryGetValue("delta.targetFileSize", out string? text))
-            return KernelWriteOptions.DefaultTargetFileSize;
-        if (!ByteSizes.TryParseSpark(text, out long bytes) || bytes == 0)
-            throw new DeltaException($"The table property delta.targetFileSize is '{text}', which is not a size (such as 134217728 or 128mb).");
-        return (ulong)bytes;
-    }
 
     /// <summary>The file name ending Spark gives a codec.</summary>
     private static string CodecSuffix(PlParquetCompression compression) => compression switch

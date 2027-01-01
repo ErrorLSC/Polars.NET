@@ -803,7 +803,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
             Field("s", "col-s", 2, new DeltaSchema.StructType([Field("sm", "col-sm", 3, DeltaMap(integer))])),
             Field("mm", "col-mm", 6, DeltaMap(DeltaMap(new DeltaSchema.StructType([Field("w", "col-w", 9, integer)])))),
         ];
-        var (schema, maps) = ManagedSink.WriterSchema(exported, fields);
+        var (schema, maps) = Kaminari.Seseragi.Lakehouse.Delta.DataFiles.WriterSchema(exported, fields);
         Assert.Null(maps);
 
         using var stream = new MemoryStream();
@@ -846,7 +846,7 @@ public sealed class DeltaManagedSinkTests : IDisposable
             Field("a", "col-a", 5, new DeltaSchema.ArrayType(Map(integer), true)),
             Field("mm", "col-mm", 6, Map(Map(integer))),
         ];
-        var (schema, maps) = ManagedSink.WriterSchema(exported, fields);
+        var (schema, maps) = Kaminari.Seseragi.Lakehouse.Delta.DataFiles.WriterSchema(exported, fields);
         Assert.Equal(["col-a[]", "col-m", "col-mm", "col-mm.value", "col-s.col-sm"], maps!.Order());
         Assert.Equal([1, 2, 5, 6, null], schema.FieldsList.Select(Kaminari.Sazanami.Arrow.TypeSystem.ArrowFieldIds.Of));
         var nested = (ArrowTypes.StructType)schema.FieldsList[1].DataType;

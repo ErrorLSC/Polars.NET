@@ -41,7 +41,7 @@ internal static class DeltaConstraintCheck
     {
         IReadOnlyList<DeltaConstraint> constraints = Constraints.Of(schema, configuration ?? FrozenDictionary<string, string>.Empty);
         if (constraints.Count == 0) return rows;
-        (string, LogicalType)[] columns = Columns(schema);
+        (string, LogicalType)[] columns = TableExpressions.Columns(schema);
         ExprHandle? passes = null;
         foreach (DeltaConstraint constraint in constraints)
         {
@@ -58,22 +58,8 @@ internal static class DeltaConstraintCheck
     /// <exception cref="DeltaException">The expression cannot be a CHECK constraint of the table.</exception>
     public static BoundSparkExpression BindNew(DeltaStructType schema, string name, string expression)
     {
-        return Bind(expression, Columns(schema), SparkExpressionUse.Check, DateTimeOffset.UtcNow,
+        return TableExpressions.Bind(expression, TableExpressions.Columns(schema), SparkExpressionUse.Check, DateTimeOffset.UtcNow,
             e => new DeltaException($"The CHECK constraint '{name}' ({expression}) cannot be added: {e.Reason}", e));
-    }
-
-    /// <summary>Why a CHECK constraint cannot be bound over the columns of <paramref name="schema"/>; null when it can.</summary>
-    public static string? Unenforceable(DeltaStructType schema, string expression)
-    {
-        try
-        {
-            SqlFrontend.BindSparkExpression(expression, Columns(schema), SparkExpressionUse.Check, DeltaSession.TimeZone, DateTimeOffset.UtcNow);
-            return null;
-        }
-        catch (SqlException e)
-        {
-            return e.Reason;
-        }
     }
 
     /// <summary>
@@ -86,7 +72,7 @@ internal static class DeltaConstraintCheck
     public static void RefuseDependents(Snapshot snapshot, IReadOnlyList<string> path)
     {
         DeltaStructType schema = snapshot.Schema;
-        (string, LogicalType)[] columns = Columns(schema);
+        (string, LogicalType)[] columns = TableExpressions.Columns(schema);
         string column = string.Join('.', path);
         string[] constraints = [.. snapshot.Metadata.Configuration
             .Where(p => p.Key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase) && Reads(p.Value, SparkExpressionUse.Check))
@@ -104,31 +90,11 @@ internal static class DeltaConstraintCheck
         // As Spark: the change touches an expression when one path is a prefix of the other (names in any case).
         bool Reads(string expression, SparkExpressionUse use)
         {
-            BoundSparkExpression bound = Bind(expression, columns, use, DateTimeOffset.UtcNow, e => new DeltaException(
+            BoundSparkExpression bound = TableExpressions.Bind(expression, columns, use, DateTimeOffset.UtcNow, e => new DeltaException(
                 $"Cannot alter column {column}: this kernel cannot read the expression {expression} ({e.Reason}), so whether it reads the "
                 + "column is unknown; drop the constraint or generated column first.", e));
-            return ReadPaths(bound.Expr).Any(read =>
+            return TableExpressions.ReadPaths(bound.Expr).Any(read =>
                 read.Split('.').Zip(path).All(p => string.Equals(p.First, p.Second, StringComparison.OrdinalIgnoreCase)));
-        }
-    }
-
-    /// <summary>The table's columns as the binder takes them: by name, as IR types.</summary>
-    internal static (string, LogicalType)[] Columns(DeltaStructType schema) => [.. schema.Fields.Select(f => (f.Name, LogicalTypeOf(f.Type)))];
-
-    /// <summary>
-    /// An expression bound over <paramref name="columns"/> with Spark's semantics, in the session time zone; a binder
-    /// refusal is thrown as <paramref name="refused"/> makes it.
-    /// </summary>
-    internal static BoundSparkExpression Bind(
-        string expression, (string, LogicalType)[] columns, SparkExpressionUse use, DateTimeOffset now, Func<SqlException, Exception> refused)
-    {
-        try
-        {
-            return SqlFrontend.BindSparkExpression(expression, columns, use, DeltaSession.TimeZone, now);
-        }
-        catch (SqlException e)
-        {
-            throw refused(e);
         }
     }
 
@@ -139,20 +105,13 @@ internal static class DeltaConstraintCheck
         return PolarsWrapper.ExprCast(PolarsScalarLowerer.Lower(expr), PolarsWrapper.DataTypeExprFromDataType(target), strict: false, wrapNumerical: false);
     }
 
-    /// <summary>Of <paramref name="columns"/>, those not <paramref name="present"/>.</summary>
-    internal static HashSet<string> Lacking(IEnumerable<string> columns, IEnumerable<string> present)
-    {
-        var have = present.ToHashSet(StringComparer.Ordinal);
-        return [.. columns.Where(n => !have.Contains(n))];
-    }
-
     /// <summary>A Boolean expression true on every row, which fails the query on a row violating the constraint.</summary>
     private static ExprHandle Checked(DeltaConstraint constraint, (string, LogicalType)[] columns)
     {
-        BoundSparkExpression bound = Bind(constraint.Text, columns, SparkExpressionUse.Check, DateTimeOffset.UtcNow, e => new DeltaProtocolException(
+        BoundSparkExpression bound = TableExpressions.Bind(constraint.Text, columns, SparkExpressionUse.Check, DateTimeOffset.UtcNow, e => new DeltaProtocolException(
             $"The table's CHECK constraint {constraint.Name} ({constraint.Expression}) cannot be enforced by this kernel: {e.Reason}"));
         // The values a violation reports: the columns and struct fields the expression reads, by name.
-        string[] paths = [.. ReadPaths(bound.Expr).Order(StringComparer.Ordinal)];
+        string[] paths = [.. TableExpressions.ReadPaths(bound.Expr).Order(StringComparer.Ordinal)];
         ExprHandle violated = PolarsWrapper.Not(PolarsWrapper.FillNull(PolarsScalarLowerer.Lower(bound.Expr), PolarsWrapper.Lit(false)));
         ExprHandle payload = PolarsWrapper.AsStruct(
         [
@@ -171,38 +130,12 @@ internal static class DeltaConstraintCheck
             {
                 if (violated.GetValue(i) == true)
                 {
-                    KeyValuePair<string, string>[] values = [.. paths.Select((path, f) => KeyValuePair.Create(path, SparkText(payload.Fields[f + 1], i)))];
+                    KeyValuePair<string, string>[] values = [.. paths.Select((path, f) => KeyValuePair.Create(path, TableExpressions.SparkText(payload.Fields[f + 1], i)))];
                     throw ManagedErrorRelay.Capture(new DeltaConstraintViolationException(constraint.Name, constraint.Expression, values));
                 }
             }
             return ConstantArrays.Of(new ArrowScalar(BooleanType.Default, true), violated.Length);
         }
-    }
-
-    /// <summary>The columns an expression reads, a struct's field by its path (<c>st.x</c>).</summary>
-    private static HashSet<string> ReadPaths(ScalarExpr expr)
-    {
-        var paths = new HashSet<string>(StringComparer.Ordinal);
-        Visit(expr);
-        return paths;
-
-        void Visit(ScalarExpr e)
-        {
-            if (PathOf(e) is { } path)
-            {
-                paths.Add(path);
-                return;
-            }
-            foreach (ScalarExpr child in ScalarExprOps.children(e)) Visit(child);
-        }
-
-        static string? PathOf(ScalarExpr e) => e switch
-        {
-            ScalarExpr.Column c => c.name,
-            ScalarExpr.Function { func.IsStructFieldByName: true, args: [var inner, ScalarExpr.Literal { value: LiteralValue.String field }] }
-                when PathOf(inner) is { } parent => parent + "." + field.Item,
-            _ => null,
-        };
     }
 
     private static ExprHandle PathExpr(string path)
@@ -213,34 +146,4 @@ internal static class DeltaConstraintCheck
         return e;
     }
 
-    /// <summary>The IR type a table column is read as, for the binder (TIMESTAMP an instant, TIMESTAMP_NTZ not).</summary>
-    internal static LogicalType LogicalTypeOf(DeltaType type) => Kaminari.Seseragi.Lakehouse.Delta.Schema.DeltaArrow.TypeOf(type) is { } arrow ? LogicalType.NewArrow(arrow) : LogicalType.Unknown;
-
-    /// <summary>A value as Spark writes it in a violation: dates as days and timestamps as microseconds since the
-    /// epoch, floating values as Java does, <c>null</c> for null; a map as Spark shows one, <c>{k -> v, ...}</c> (Spark's
-    /// own violation message names the map's Java object instead).</summary>
-    internal static string SparkText(IArrowArray array, int i)
-    {
-        if (array.IsNull(i)) return "null";
-        return array switch
-        {
-            BooleanArray a => a.GetValue(i) == true ? "true" : "false",
-            Int8Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
-            Int16Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
-            Int32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
-            Int64Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
-            DoubleArray a => JavaNumbers.Double(a.GetValue(i)!.Value),
-            FloatArray a => JavaNumbers.Float(a.GetValue(i)!.Value),
-            // From the unscaled value: a decimal(38) beyond .NET's decimal (28 digits) is printed too.
-            Decimal128Array a => DecimalText.Format(
-                Kaminari.Sazanami.Arrow.Compute.ArrowBytes.Unscaled(a, i), ((Decimal128Type)a.Data.DataType).Scale, strip: false),
-            Date32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
-            TimestampArray a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
-            StringViewArray a => a.GetString(i),
-            StringArray a => a.GetString(i),
-            MapArray m => "{" + string.Join(", ", Enumerable.Range(m.ValueOffsets[i], m.ValueOffsets[i + 1] - m.ValueOffsets[i])
-                .Select(e => SparkText(m.Keys, e) + " -> " + SparkText(m.Values, e))) + "}",
-            _ => array.Data.DataType.Name,
-        };
-    }
 }

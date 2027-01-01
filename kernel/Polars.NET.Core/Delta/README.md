@@ -19,7 +19,7 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 | VACUUM, RESTORE, DESCRIBE HISTORY | `DeltaKernelVacuum`, `DeltaKernelHistory` |
 | A table's storage, cloud settings, object stores | `Storage/` (`TableStorage.Open`, `CloudArgs`, `ObjectStoreFileSystem`) |
 | Data files streamed into files split by keys, size and rows (Delta and Iceberg) | `ManagedSink.Sink` / `SinkKeyed` |
-| A commit followed by a checkpoint when one is due | `DeltaKernelWrite.CommitAsync` |
+| A commit followed by a checkpoint when one is due | `TableCommits.CommitAsync` (Seseragi, `Delta/Write/`) |
 
 ## Rules
 
@@ -28,7 +28,7 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 * **Engine work off the caller's thread.** An operation's engine part runs through `EngineWork` (a thread of its own
   for asynchronous callers); its storage calls are awaited.
 * **Retried on conflicts.** DML and OPTIMIZE run again from a fresh snapshot when a concurrent commit conflicts
-  (`ConflictRetry`, jittered doubling waits).
+  (`DeltaRetry`, jittered doubling waits).
 * **Spark's semantics.** Partition text, statistics, protocol upgrades, metrics, refusals and expression binding
   (constraints, generated columns, defaults: `SqlFrontend.BindSparkExpression`) follow delta-spark. Names written
   to an existing table match its columns without regard to case.
@@ -41,19 +41,20 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 | `DeltaKernelScan.cs` | `KernelScanOptions`, `DeltaKernelScan`: a snapshot (or a change-feed range) as one lazy frame: partition values as constants, deletion vectors applied, logical names under column mapping, widened columns cast up, row-tracking ids, variant tables through the managed Parquet reader. Shared helpers DML, merge and write use (`ScanFile`, `FileScanContext`, `RowIsListed`, `EngineType`, `CastTo`). |
 | `DeltaScanOrigin.cs` | How a scan was made (version and a re-scan callback), so the LINQ/SQL compiler can scan again with a row filter that skips files. |
 | `VariantColumns.cs` | `variantAsJson`: every variant column, at any depth, as Spark's `to_json` text. |
-| `DeltaKernelWrite.cs` | `KernelWriteOptions`, `KernelWriteMode`, `DeltaKernelWrite`: writes (modes, schema evolution, identity, defaults, generated columns, constraints, names in the table's spelling); `WriteFiles` / `WriteChangeFiles` for DML and OPTIMIZE; engine → Delta types; partition values; a new table's metadata and protocol (`NewTableMetadata`, `ProtocolFor`); `CommitAsync`, `TryCheckpointAsync`. |
+| `DeltaKernelWrite.cs` | `KernelWriteOptions`, `KernelWriteMode`, `DeltaKernelWrite`: writes (modes, schema evolution, identity, defaults, generated columns, constraints, names in the table's spelling); `WriteFiles` / `WriteChangeFiles` for DML and OPTIMIZE; engine → Delta types; partition values; (A new table's metadata and protocol, file names, statistics and commits: Seseragi, `Delta/Write/`.) |
 | `ManagedSink.cs` | Engine batches streamed into data files through Seseragi's `DatasetSink`, split by keys, size and rows, with field ids and Parquet maps (Delta and Iceberg). |
 | `DeltaKernelCreate.cs` | CREATE / REPLACE / CREATE OR REPLACE TABLE with identity, generated and default columns and clustering; a catalog-managed table's version 0. |
 | `DeltaKernelClone.cs` | Shallow CLONE (the source's files by absolute path) and CONVERT TO DELTA of a Parquet directory. |
 | `DeltaKernelVacuum.cs` | VACUUM (full or lite, dry run, retention check). |
 | `DeltaKernelHistory.cs` | RESTORE (by version or time) and DESCRIBE HISTORY (entries or flattened JSON). |
-| `DeltaKernelDml.cs` | `ConflictRetry`; `DmlTable` (the opened table: rollback tracking, feature flags, candidate scans, matching rows, live rows); `RowsByFile` (touched rows per file as roaring bitmaps); `DmlPlan` (removes, adds, change files, deletion-vector marking, `DropRows`). |
+| `DeltaRetry.cs` | How often an operation runs again after a conflict (`POLARS_DELTA_MAX_RETRIES`). |
+| `DeltaKernelDml.cs` | `DmlTable` (the opened table: rollback tracking, feature flags, candidate scans, matching rows, live rows); `RowsByFile` (touched rows per file as roaring bitmaps); `DmlPlan` (removes, adds, change files, deletion-vector marking, `DropRows`). |
 | `DeltaKernelDelete.cs`, `DeltaKernelUpdate.cs` | DELETE and UPDATE: per file, removed, marked in a deletion vector or rewritten; change data for the feed. |
 | `DeltaKernelMerge.cs` | MERGE: names in the table's spelling (source columns and struct fields, keys, assignments, the columns clauses read: Spark's case-insensitive matching); candidate files pruned by the source's key range, a full join, the first clause that holds per row; two passes (actions, then new rows streamed); schema evolution, identity, defaults, generated columns; Spark's metrics and cardinality rule. |
 | `DeltaKernelIdentity.cs` | Identity values for written rows, new high water marks, Spark's identity refusals. |
 | `DeltaKernelOptimize.cs` | OPTIMIZE (compaction bins, Z-order, liquid clustering incl. FULL), REORG … APPLY (PURGE) and the generic `ReorgAsync` that drop-feature and UniForm-upgrade rewrites use. |
 | `DeltaKernelAlter.cs`, `.Table.cs`, `.Constraints.cs` | ALTER TABLE: properties, features, clustering, column rename/drop/widen/move, comments, DROP NOT NULL, UniForm upgrade (`EngineRewriter` for drop-feature rewrites); ADD COLUMNS, UNSET TBLPROPERTIES, DESCRIBE DETAIL; CHECK constraints (checked against the rows first) and column defaults. Columns a constraint or generated column reads are not dropped, renamed or retyped. |
-| `DeltaConstraintCheck.cs` | CHECK constraints and invariants bound with Spark's semantics and enforced on written rows (first violating row reported as Spark prints it); the binder's view of a schema (`Columns`, `Bind`, `ColumnValue`); `RefuseDependents`. |
+| `DeltaConstraintCheck.cs` | CHECK constraints and invariants bound with Spark's semantics and enforced on written rows (first violating row reported as Spark prints it); `ColumnValue`; `RefuseDependents` (binding: Seseragi, `TableExpressions`). |
 | `DeltaColumnDefaults.cs` | Column defaults as engine constants for rows that lack the column; a default checked when declared. |
 | `DeltaGeneratedColumns.cs` | Generated columns as engine expressions: computed where rows lack them, recomputed where an update or merge changes a row. |
 

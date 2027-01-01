@@ -32,7 +32,7 @@ internal static partial class DeltaKernelAlter
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(expression);
         string text = expression.Trim();
-        return (await ConflictRetry.RunAsync((a, ct) => RunAsync(tablePath, cloud, async (table, a2, ct2) =>
+        return (await DeltaRetry.RunAsync((a, ct) => RunAsync(tablePath, cloud, async (table, a2, ct2) =>
         {
             Snapshot snapshot = table.Snapshot;
             // Refused before any row is read: an empty or taken name.

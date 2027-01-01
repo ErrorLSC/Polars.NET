@@ -87,7 +87,7 @@ internal static class ManagedSink
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped, StructField[] dataFields,
         Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
         CancellationToken cancellationToken = default) =>
-        Sink(fileSystem, rows, keys, keysPreGrouped, schema => WriterSchema(schema, dataFields), describe, pathFor, options, approxBytesPerFile,
+        Sink(fileSystem, rows, keys, keysPreGrouped, schema => DataFiles.WriterSchema(schema, dataFields), describe, pathFor, options, approxBytesPerFile,
             cancellationToken: cancellationToken);
 
     /// <summary>
@@ -368,56 +368,4 @@ internal static class ManagedSink
         _ => SnappyCompression.Instance,
     };
 
-    /// <summary>
-    /// The schema the files are written with: the engine's, the table's field ids on the data columns' struct fields
-    /// at any depth (as Spark writes them), and the paths of the map columns that come as lists of key/value structs,
-    /// to be written as Parquet maps (Arrow maps are written as maps anyway).
-    /// </summary>
-    internal static (Schema Schema, IReadOnlySet<string>? Maps) WriterSchema(Schema exported, StructField[] dataFields)
-    {
-        HashSet<string> maps = [];
-        List<Field> fields = [.. exported.FieldsList];
-        for (int f = 0; f < dataFields.Length && f < fields.Count; f++)
-            fields[f] = With(fields[f], dataFields[f].Type, dataFields[f].FieldId, fields[f].Name, IcebergCompat.NestedIds(dataFields[f]), dataFields[f].PhysicalName);
-        return (new Schema(fields, null), maps.Count == 0 ? null : maps);
-
-        // The field with its id, its nested fields with theirs, map paths noted (named as the writer names columns).
-        // List elements and map keys and values take their ids from the nearest struct field's nested ids
-        // (IcebergCompat 2 and 3), keyed by the path from its physical name.
-        Field With(Field field, DeltaType type, int? id, string where, IReadOnlyDictionary<string, int> nested, string idPath)
-        {
-            ArrowTypes.IArrowType arrow = (type, field.DataType) switch
-            {
-                (DeltaStruct s, ArrowTypes.StructType st) => new ArrowTypes.StructType(
-                    [.. st.Fields.Select((child, i) => i < s.Fields.Count
-                        ? With(child, s.Fields[i].Type, s.Fields[i].FieldId, $"{where}.{child.Name}", IcebergCompat.NestedIds(s.Fields[i]), s.Fields[i].PhysicalName)
-                        : child)]),
-                (DeltaArray a, ArrowTypes.ListType l) =>
-                    new ArrowTypes.ListType(With(l.ValueField, a.ElementType, Nested(idPath + ".element"), where + "[]", nested, idPath + ".element")),
-                (DeltaArray a, ArrowTypes.LargeListType l) =>
-                    new ArrowTypes.LargeListType(With(l.ValueField, a.ElementType, Nested(idPath + ".element"), where + "[]", nested, idPath + ".element")),
-                (DeltaMap m, ArrowTypes.MapType map) => new ArrowTypes.MapType(
-                    With(map.KeyField, m.KeyType, Nested(idPath + ".key"), where + ".key", nested, idPath + ".key"),
-                    With(map.ValueField, m.ValueType, Nested(idPath + ".value"), where + ".value", nested, idPath + ".value"), map.KeySorted),
-                (DeltaMap m, ArrowTypes.ListType { ValueDataType: ArrowTypes.StructType { Fields.Count: 2 } entry } l) =>
-                    new ArrowTypes.ListType(new Field(l.ValueField.Name, Entries(entry, m, where, nested, idPath), l.ValueField.IsNullable)),
-                (DeltaMap m, ArrowTypes.LargeListType { ValueDataType: ArrowTypes.StructType { Fields.Count: 2 } entry } l) =>
-                    new ArrowTypes.LargeListType(new Field(l.ValueField.Name, Entries(entry, m, where, nested, idPath), l.ValueField.IsNullable)),
-                _ => field.DataType,
-            };
-            return ArrowFieldIds.With(new Field(field.Name, arrow, field.IsNullable, field.HasMetadata ? field.Metadata : null), id);
-
-            int? Nested(string path) => nested.TryGetValue(path, out int nestedId) ? nestedId : null;
-        }
-
-        ArrowTypes.StructType Entries(ArrowTypes.StructType entry, DeltaMap map, string where, IReadOnlyDictionary<string, int> nested, string idPath)
-        {
-            maps.Add(where);
-            return new ArrowTypes.StructType(
-            [
-                With(entry.Fields[0], map.KeyType, nested.TryGetValue(idPath + ".key", out int key) ? key : null, where + ".key", nested, idPath + ".key"),
-                With(entry.Fields[1], map.ValueType, nested.TryGetValue(idPath + ".value", out int value) ? value : null, where + ".value", nested, idPath + ".value"),
-            ]);
-        }
-    }
 }

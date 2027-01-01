@@ -251,12 +251,12 @@ let ``The target file size property takes byte counts and sizes, and refuses any
     let size (v: string) =
         let d = Dictionary<string, string>()
         d["delta.targetFileSize"] <- v
-        DeltaKernelWrite.TargetFileSize d
+        DataFiles.TargetFileSize d
     Assert.Equal(134217728UL, size "134217728")
     Assert.Equal(64UL * 1024UL * 1024UL, size "64mb")
     Assert.Equal(64UL * 1024UL * 1024UL, size " 64 MB ")
     Assert.Equal(1UL <<< 30, size "1g")
-    Assert.Equal(128UL * 1024UL * 1024UL, DeltaKernelWrite.TargetFileSize null)
+    Assert.Equal(128UL * 1024UL * 1024UL, DataFiles.TargetFileSize null)
     for bad in [ "abc"; "-5"; "0"; "12 parsecs"; "" ] do
         Assert.ThrowsAny<Exception>(fun () -> size bad |> ignore) |> ignore
 

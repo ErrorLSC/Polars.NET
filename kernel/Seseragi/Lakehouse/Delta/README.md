@@ -89,6 +89,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `Log/` | The log's files: naming, the segment that rebuilds a version, checkpoint reading, replay, commit times. See [Log/README.md](Log/README.md). |
 | `Schema/` | The schema model and schema evolution. See [Schema/README.md](Schema/README.md). |
 | `Scan/` | A table at one version as one dataset of Parquet files, for the managed query engine (`kernel/Inazuma.Lakehouse`): `DeltaScan` (columns under the table's names and types, partition values, deletion vectors, the files a filter leaves), `LogStatistics` (rows and bounds as the log tells them), `DeltaVersions` (the newest version, or a named one, looked for again and again). |
+| `Write/` | What every engine that writes a table shares: `DataFiles` (names, sizes, schema of the files, the actions that add them), `TableDefinitions` (protocol and metadata of a table made or replaced), `TableExpressions` (constraints, generated columns and defaults bound over its columns), `TableCommits` (commit and checkpoint), `ConflictRetry`. |
 | `Skipping/` | File skipping by statistics and partition values. See [Skipping/README.md](Skipping/README.md). |
 | `Uniform/` | Delta commits converted to Iceberg metadata (UniForm). See [Uniform/README.md](Uniform/README.md). |
 

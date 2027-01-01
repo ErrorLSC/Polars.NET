@@ -190,7 +190,7 @@ internal static partial class DeltaKernelAlter
             return await Kaminari.Seseragi.Lakehouse.Delta.DropFeature.RunAsync(
                 table.FileSystem, (a, ct) => Snapshot.LoadAsync(table.FileSystem, null, a, ct), feature, new EngineRewriter(tablePath, cloud),
                 null, truncateHistory, (version, a, ct) => Snapshot.LoadAsync(table.FileSystem, version, a, ct),
-                (version, a, _) => DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, a), async, cancellationToken)
+                (version, a, _) => TableCommits.TryCheckpointAsync(table.FileSystem, tablePath, version, a), async, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -215,7 +215,7 @@ internal static partial class DeltaKernelAlter
         /// did not change.
         /// </summary>
         public ValueTask<long?> RemoveColumnMappingAsync(bool async, CancellationToken cancellationToken) =>
-            ConflictRetry.RunAsync(RemoveColumnMappingOnceAsync, async, cancellationToken);
+            DeltaRetry.RunAsync(RemoveColumnMappingOnceAsync, async, cancellationToken);
 
         private async ValueTask<long?> RemoveColumnMappingOnceAsync(bool async, CancellationToken cancellationToken)
         {
@@ -224,7 +224,7 @@ internal static partial class DeltaKernelAlter
             {
                 Transaction? transaction = await EngineWork.RunAsync(Rewrite, async, cancellationToken).ConfigureAwait(false);
                 if (transaction is null) return null;
-                long version = await DeltaKernelWrite.CommitAsync(transaction, dml.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
+                long version = await TableCommits.CommitAsync(transaction, dml.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
                 return version;
             }
             finally
@@ -279,7 +279,7 @@ internal static partial class DeltaKernelAlter
         try
         {
             long? version = await alter(table, async, cancellationToken).ConfigureAwait(false);
-            if (version is long committed) await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, committed, async).ConfigureAwait(false);
+            if (version is long committed) await TableCommits.TryCheckpointAsync(table.FileSystem, tablePath, committed, async).ConfigureAwait(false);
             return version;
         }
         finally

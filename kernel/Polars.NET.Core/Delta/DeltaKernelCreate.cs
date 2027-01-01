@@ -138,7 +138,7 @@ internal static class DeltaKernelCreate
         IWritableFileSystem store = (await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
-            Snapshot? existing = await DeltaKernelWrite.TryLoadAsync(store, async, cancellationToken).ConfigureAwait(false);
+            Snapshot? existing = await TableCommits.TryLoadAsync(store, async, cancellationToken).ConfigureAwait(false);
             if (existing is not null && replacing == Replacing.No)
                 throw new DeltaException($"Table already exists at {tablePath} (a Delta table): replace it, or create it only when it does not exist.");
             if (existing is null && replacing == Replacing.Replace)
@@ -151,8 +151,8 @@ internal static class DeltaKernelCreate
             bool catalogOwned = existing is not null && CatalogManaged.IsCatalogManaged(existing.Protocol);
             if (existing is not null)
             {
-                DeltaKernelWrite.RefuseConstraintProperties(configuration);
-                configuration = Carried(existing.Metadata.Configuration, configuration, catalogOwned);
+                TableDefinitions.RefuseConstraintProperties(configuration);
+                configuration = TableDefinitions.Carried(existing.Metadata.Configuration, configuration, catalogOwned);
             }
 
             // The identity columns are declared on the schema first; column mapping (if on) then maps it whole.
@@ -168,7 +168,7 @@ internal static class DeltaKernelCreate
                 : f).ToList();
             StructType declaredSchema = DeclareExpressions(new StructType(fields), declared.Keys, generated ?? [], defaults ?? []);
 
-            var (metadata, tableSchema, protocol) = DeltaKernelWrite.NewTableMetadata(
+            var (metadata, tableSchema, protocol) = TableDefinitions.MetadataOf(
                 declaredSchema, partitions, configuration, existing?.Metadata, catalogOwned ? existing!.Metadata.Id : null);
             if (declared.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.IdentityColumns]);
             if (generated is { Count: > 0 }) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.GeneratedColumns]);
@@ -185,8 +185,8 @@ internal static class DeltaKernelCreate
             };
             if (existing is not null)
             {
-                RefuseUnboundConstraints(tableSchema, metadata.Configuration);
-                RefuseDroppedChangeFeedColumns(existing, metadata, tableSchema, operation);
+                TableDefinitions.RefuseUnboundConstraints(tableSchema, metadata.Configuration);
+                TableDefinitions.RefuseDroppedChangeFeedColumns(existing, metadata, tableSchema, operation);
             }
             Transaction transaction;
             if (existing is null)
@@ -199,7 +199,7 @@ internal static class DeltaKernelCreate
             {
                 // Every file goes; a concurrent commit makes this one fail (it changes the metadata).
                 transaction = Transaction.Start(store, existing, operation).ReadPredicate(null).SetMetadata(metadata);
-                ProtocolAction kept = AtLeast(existing.Protocol, protocol);
+                ProtocolAction kept = TableDefinitions.AtLeast(existing.Protocol, protocol);
                 if (!ReferenceEquals(kept, existing.Protocol)) transaction.SetProtocol(kept);
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 foreach (AddAction file in existing.Files) transaction.Add(file.ToRemove(now));
@@ -211,107 +211,12 @@ internal static class DeltaKernelCreate
                 .WithParameter("clusterBy", JsonText.StringArray([.. clustered.Select(Clustering.LogicalName)]))
                 .WithParameter("properties", JsonText.Object(configuration ?? FrozenDictionary<string, string>.Empty));
             if (clustered.Count > 0) transaction.Add(Clustering.DomainFor(clustered.Select(Clustering.PhysicalPath)));
-            return await DeltaKernelWrite.CommitAsync(transaction, store, tablePath, async, cancellationToken).ConfigureAwait(false);
+            return await TableCommits.CommitAsync(transaction, store, tablePath, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             (store as IDisposable)?.Dispose();
         }
-    }
-
-    /// <summary>The key of the catalog's table id, which a catalog-managed table keeps when replaced.</summary>
-    private const string CatalogTableIdKey = "io.unitycatalog.tableId";
-
-    /// <summary>
-    /// The properties a replaced table keeps, as Spark keeps them, under the given ones: deletion vectors and row
-    /// tracking turned on (and the row tracking column names, so that the ids go on); a catalog-managed table keeps
-    /// every <c>delta.*</c> property and its catalog's table id.
-    /// </summary>
-    private static Dictionary<string, string> Carried(IReadOnlyDictionary<string, string> old, IReadOnlyDictionary<string, string>? given, bool catalogOwned)
-    {
-        string[] keptKeys = [TableFeatures.EnableDeletionVectorsKey, RowTracking.EnableKey, RowTracking.MaterializedRowIdKey, RowTracking.MaterializedRowCommitVersionKey];
-        var configuration = old
-            .Where(p => catalogOwned
-                ? p.Key.StartsWith("delta.", StringComparison.Ordinal) || p.Key == CatalogTableIdKey
-                : keptKeys.Contains(p.Key, StringComparer.Ordinal))
-            .ToDictionary(StringComparer.Ordinal);
-        foreach (var (key, value) in given ?? FrozenDictionary<string, string>.Empty) configuration[key] = value;
-        return configuration;
-    }
-
-    /// <summary>
-    /// Refuses a CHECK constraint the replaced table keeps that does not hold over the new schema (a column it reads is
-    /// gone, say). Spark keeps it, and every write then fails on it.
-    /// </summary>
-    private static void RefuseUnboundConstraints(StructType schema, IReadOnlyDictionary<string, string> configuration)
-    {
-        foreach (var (key, expression) in configuration.Where(p => p.Key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.Ordinal)))
-        {
-            if (DeltaConstraintCheck.Unenforceable(schema, expression) is { } reason)
-                throw new DeltaException(
-                    $"The table keeps its CHECK constraint '{key[Constraints.ConfigurationPrefix.Length..]}' ({expression}), which does not hold " +
-                    $"over the new schema: {reason}. Drop it first (DropConstraint), then replace the table.");
-        }
-    }
-
-    /// <summary>
-    /// Refuses, as Spark does, a replacement that drops or renames a column of a table with rows, column mapping before
-    /// and after, and the change data feed on in the new definition (a catalog-managed table keeps it; a table
-    /// replaced by path keeps it only when given again): a column counts as dropped when the new schema does not keep
-    /// its physical name (a column whose name or type changes gets a new one).
-    /// </summary>
-    private static void RefuseDroppedChangeFeedColumns(Snapshot existing, MetadataAction replacement, StructType schema, string operation)
-    {
-        if (existing.Files.Count == 0
-            || TableFeatures.ColumnMappingModeOf(existing.Metadata) == ColumnMappingMode.None
-            || TableFeatures.ColumnMappingModeOf(replacement) == ColumnMappingMode.None
-            || !(replacement.Configuration.TryGetValue(ChangeFeed.EnableKey, out string? on) && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase)))
-            return;
-        var kept = new HashSet<string>(StringComparer.Ordinal);
-        Walk(schema, "", (field, _) => kept.Add(field.PhysicalName));
-        List<string> dropped = [];
-        Walk(existing.Schema, "", (field, path) => { if (!kept.Contains(field.PhysicalName)) dropped.Add(path); });
-        if (dropped.Count == 0) return;
-        throw new DeltaException(
-            $"Operation \"{operation}\" is not allowed when the table has enabled change data feed (CDF) and has undergone schema changes " +
-            $"using DROP COLUMN or RENAME COLUMN: the new schema drops or renames {string.Join(", ", dropped.Select(p => $"'{p}'"))} " +
-            "(a column whose name or type changes counts as dropped). Keep those columns as they are, or delete the table's rows first.");
-
-        static void Walk(DeltaType type, string path, Action<StructField, string> visit)
-        {
-            switch (type)
-            {
-                case StructType s:
-                    foreach (StructField field in s.Fields)
-                    {
-                        string at = path.Length == 0 ? field.Name : $"{path}.{field.Name}";
-                        visit(field, at);
-                        Walk(field.Type, at, visit);
-                    }
-                    break;
-                case ArrayType a:
-                    Walk(a.ElementType, path + ".element", visit);
-                    break;
-                case MapType m:
-                    Walk(m.KeyType, path + ".key", visit);
-                    Walk(m.ValueType, path + ".value", visit);
-                    break;
-            }
-        }
-    }
-
-    /// <summary>The table's protocol raised to support what <paramref name="needed"/> supports; never lowered.</summary>
-    internal static ProtocolAction AtLeast(ProtocolAction current, ProtocolAction needed)
-    {
-        if (current.MinWriterVersion < 7 && needed.MinWriterVersion < 7)
-            return needed.MinReaderVersion <= current.MinReaderVersion && needed.MinWriterVersion <= current.MinWriterVersion
-                ? current
-                : new ProtocolAction
-                {
-                    MinReaderVersion = Math.Max(current.MinReaderVersion, needed.MinReaderVersion),
-                    MinWriterVersion = Math.Max(current.MinWriterVersion, needed.MinWriterVersion),
-                };
-        return TableFeatures.WithFeatures(current, [.. TableFeatures.WriterFeaturesOf(needed), .. TableFeatures.ReaderFeaturesOf(needed)]);
     }
 
     /// <summary>

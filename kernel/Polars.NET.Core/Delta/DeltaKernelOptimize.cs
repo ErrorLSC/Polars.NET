@@ -69,7 +69,7 @@ internal static class DeltaKernelOptimize
         if (zOrderColumns is { Length: 0 }) zOrderColumns = null;
         CubeSizes cubes = cubeSizes ?? CubeSizes.Default;
         // Retried as a whole on a commit conflict (the files to compact are chosen anew).
-        return ConflictRetry.RunAsync(
+        return DeltaRetry.RunAsync(
             (a, ct) => RunAsync(tablePath, cloud, table => PlanOptimize(table, targetFileSize, partitionFilters, zOrderColumns, full, cubes, ct), a, ct),
             async, cancellationToken);
     }
@@ -184,7 +184,7 @@ internal static class DeltaKernelOptimize
                        .WithMetric("p75FileSize", Percentile(0.75));
         }
 
-        long version = await DeltaKernelWrite.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
+        long version = await TableCommits.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
         return new DeltaOptimizeResult(version, plan.Removes.Count, plan.Adds.Count, removedBytes, addedBytes, vectorsRemoved);
     }
 
@@ -238,7 +238,7 @@ internal static class DeltaKernelOptimize
     {
         const long targetFileSize = KernelWriteOptions.DefaultTargetFileSize;
         // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
-        DeltaOptimizeResult result = await ConflictRetry.RunAsync(
+        DeltaOptimizeResult result = await DeltaRetry.RunAsync(
             (a, ct) => RunAsync(tablePath, cloud, table => PlanReorg(table, choose, targetFileSize, predicate, ct), a, ct),
             async, cancellationToken).ConfigureAwait(false);
         return result.Version is null ? null : result;

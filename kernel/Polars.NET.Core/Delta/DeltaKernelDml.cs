@@ -14,40 +14,6 @@ using Polars.NET.Core.Storage;
 namespace Polars.NET.Core.Delta;
 
 /// <summary>
-/// Runs a whole operation again when its commit conflicts with another writer's: each attempt reads the table anew
-/// and plans from it (its files of a failed attempt were already deleted). Up to <c>POLARS_DELTA_MAX_RETRIES</c>
-/// attempts (5 by default), waiting a random 50-100 ms before the first retry, twice that before each next one (at most
-/// 3.2-6.4 s).
-/// </summary>
-internal static class ConflictRetry
-{
-    internal static int MaxAttempts =>
-        int.TryParse(Environment.GetEnvironmentVariable("POLARS_DELTA_MAX_RETRIES"), out int n) && n > 0 ? n : 5;
-
-    /// <summary>Runs <paramref name="attempt"/>, again on a commit conflict (see the class).</summary>
-    /// <remarks>The waits between attempts are timers, or (<paramref name="async"/> false) block the calling thread.</remarks>
-    internal static async ValueTask<T> RunAsync<T>(Func<bool, CancellationToken, ValueTask<T>> attempt, bool async, CancellationToken cancellationToken)
-    {
-        int max = MaxAttempts;
-        for (int i = 1; ; i++)
-        {
-            try
-            {
-                return await attempt(async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception e) when (i < max && IsConflict(e))
-            {
-                TimeSpan wait = Backoff.Doubling(i, TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(6400));
-                await DualMode.Delay(wait, async, cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private static bool IsConflict(Exception e) =>
-        e is DeltaCommitConflictException || e.InnerException is DeltaCommitConflictException;
-}
-
-/// <summary>
 /// What the operations that commit through Core share (delete, update, merge, optimize, ALTER, restore, vacuum): the
 /// table they work on, finding the rows a predicate matches file by file, and collecting the actions they commit.
 /// </summary>
@@ -84,7 +50,7 @@ internal sealed class DmlTable
         var fileSystem = new TrackingFileSystem(store);
         try
         {
-            Snapshot snapshot = await DeltaKernelWrite.TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)
+            Snapshot snapshot = await TableCommits.TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaTableNotFoundException($"No Delta table at {tablePath}.");
             // Every operation through here writes: refused before it reads or writes any data file, as Spark checks a
             // write when it starts (one with nothing to do would otherwise never reach the commit's check).

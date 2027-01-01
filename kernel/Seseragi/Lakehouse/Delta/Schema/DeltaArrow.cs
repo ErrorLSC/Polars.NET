@@ -38,6 +38,54 @@ internal static class DeltaArrow
         _ => null,
     };
 
+    /// <summary>The type of a column that holds the values of a query's: unsigned numbers are held one size up.</summary>
+    /// <param name="type">The type of the values.</param>
+    /// <param name="column">The column, for messages.</param>
+    /// <exception cref="DeltaException">No type of Delta's holds them.</exception>
+    public static DeltaType Of(Kaminari.Samidare.IR.LogicalType type, string column)
+    {
+        if (type.IsEnum) return new PrimitiveType(PrimitiveType.String);
+        return Kaminari.Samidare.IR.LogicalTypes.tryArrow(type)?.Value is { } arrow ? Of(arrow, column)
+            : throw new DeltaException($"The column '{column}' is of the type {type.Display}, which no type of a Delta table holds.");
+    }
+
+    private static DeltaType Of(IArrowType type, string column)
+    {
+        return type switch
+        {
+            BooleanType => Plain(PrimitiveType.Boolean),
+            Int8Type => Plain(PrimitiveType.Byte),
+            Int16Type or UInt8Type => Plain(PrimitiveType.Short),
+            Int32Type or UInt16Type => Plain(PrimitiveType.Integer),
+            Int64Type or UInt32Type => Plain(PrimitiveType.Long),
+            HalfFloatType or FloatType => Plain(PrimitiveType.Float),
+            DoubleType => Plain(PrimitiveType.Double),
+            StringType or StringViewType or LargeStringType => Plain(PrimitiveType.String),
+            BinaryType or BinaryViewType or LargeBinaryType => Plain(PrimitiveType.Binary),
+            Date32Type => Plain(PrimitiveType.Date),
+            TimestampType { Timezone: null or "" } => Plain(PrimitiveType.TimestampNtz),
+            TimestampType => Plain(PrimitiveType.Timestamp),
+            Decimal32Type d => new DecimalType(d.Precision, d.Scale),
+            Decimal64Type d => new DecimalType(d.Precision, d.Scale),
+            Decimal128Type d => new DecimalType(d.Precision, d.Scale),
+            Decimal256Type => throw Refused($"a DECIMAL of more than 38 digits", $"CAST({column} AS DECIMAL(38, 2))"),
+            ListType l => new ArrayType(Of(l.ValueDataType, column), containsNull: true),
+            LargeListType l => new ArrayType(Of(l.ValueDataType, column), containsNull: true),
+            FixedSizeListType l => new ArrayType(Of(l.ValueDataType, column), containsNull: true),
+            Apache.Arrow.Types.MapType m => new MapType(Of(m.KeyField.DataType, column), Of(m.ValueField.DataType, column), valueContainsNull: true),
+            Apache.Arrow.Types.StructType s => new StructType([.. s.Fields.Select(f => new StructField { Name = f.Name, Type = Of(f.DataType, $"{column}.{f.Name}") })]),
+            UInt64Type => throw Refused("a UBIGINT", $"CAST({column} AS DECIMAL(20, 0)), or AS BIGINT"),
+            Time32Type or Time64Type => throw Refused("a TIME", $"CAST({column} AS VARCHAR)"),
+            DurationType or IntervalType => throw Refused("an INTERVAL", $"CAST({column} AS VARCHAR), or its seconds: epoch({column})"),
+            _ when ArrowTypes.IsUuid(type) => throw Refused("a UUID", $"CAST({column} AS VARCHAR)"),
+            _ => throw new DeltaException($"The column '{column}' is of the type {ArrowTypes.Describe(type)}, which no type of a Delta table holds."),
+        };
+
+        static DeltaType Plain(string name) => new PrimitiveType(name);
+
+        DeltaException Refused(string what, string instead) => new($"The column '{column}' is {what}, which no type of a Delta table holds. Write {instead}.");
+    }
+
     /// <summary>
     /// The columns, of which some may be in other types than the table's, with the ids column mapping gives them and the struct fields in them
     /// (<see cref="ArrowFieldIds.MetadataKey"/>), by their names.

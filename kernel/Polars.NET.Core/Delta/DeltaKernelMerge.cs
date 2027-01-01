@@ -72,7 +72,7 @@ internal static class DeltaKernelMerge
         // Retried as a whole on a commit conflict, each attempt with its own copies of the source and conditions.
         try
         {
-            return await ConflictRetry.RunAsync((a, ct) => MergeOnceAsync(
+            return await DeltaRetry.RunAsync((a, ct) => MergeOnceAsync(
                 tablePath, PolarsWrapper.LazyClone(source), keys, [.. clauses.Select(static c => c.Copy())], canEvolve, cloud, a, ct),
                 async, cancellationToken).ConfigureAwait(false);
         }
@@ -101,7 +101,7 @@ internal static class DeltaKernelMerge
             DmlTable table = opened = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
             (Transaction? transaction, DeltaMergeResult result) = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
             if (transaction is null) return result;
-            long version = await DeltaKernelWrite.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
+            long version = await TableCommits.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
             return result with { Version = version };
 
             // The engine's part: the source read, the join planned and run, the new files written; the transaction
