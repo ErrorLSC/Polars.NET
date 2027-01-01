@@ -1,4 +1,3 @@
-using System.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
@@ -19,17 +18,11 @@ namespace Kaminari.Seseragi.Lakehouse.Delta;
 /// decides instead: ratified is committed, refused is not, and a commit whose fate the catalog could not tell is
 /// unknown.
 /// </remarks>
-public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFileSystem, ITailReadable, ICatalogManagedStorage, IDisposable
+public sealed class TrackingFileSystem(IWritableFileSystem inner) : ForwardingFileSystem(inner), ICatalogManagedStorage
 {
-    /// <summary>Disposes the wrapped storage, which this wrapper owns.</summary>
-    public void Dispose() => (Inner as IDisposable)?.Dispose();
-
     private readonly List<string> _created = [];
     private bool _committed;
     private bool _commitOutcomeUnknown;
-
-    /// <summary>The wrapped storage.</summary>
-    public IWritableFileSystem Inner { get; } = inner ?? throw new ArgumentNullException(nameof(inner));
 
     /// <summary>The wrapped storage's managing catalog, watched for the commit's fate; null when there is none.</summary>
     public ICatalogCommitter? Catalog => field ??= CatalogManaged.CatalogOf(Inner) is { } catalog ? new TrackedCatalog(catalog, this) : null;
@@ -113,7 +106,7 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
     }
 
     /// <inheritdoc/>
-    public async ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
+    public override async ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         // Under a catalog, writing a commit file publishes a commit the catalog already ratified (see Catalog).
         if (!LogFile.IsCommitPath(path) || Catalog is not null)
@@ -146,7 +139,7 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
     /// create-only commit is another writer's file); a commit file marks the operation committed, or its fate unknown
     /// when committing it failed.
     /// </remarks>
-    public FileWriteStream OpenWrite(string path, bool createOnly)
+    public override FileWriteStream OpenWrite(string path, bool createOnly)
     {
         FileWriteStream inner = Inner.OpenWrite(path, createOnly);
         if (LogFile.IsCommitPath(path) && Catalog is null)
@@ -215,36 +208,4 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
 
         protected override void Release() => inner.Dispose();
     }
-
-    /// <inheritdoc/>
-    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
-        Inner.OverwriteAsync(path, content, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken) => Inner.DeleteAsync(path, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken) =>
-        Inner.ListAllAsync(directory, async, cancellationToken);
-    /// <inheritdoc/>
-    public IReadOnlyList<string> ListDirectories(string directory) => Inner.ListDirectories(directory);
-    /// <inheritdoc/>
-    public bool DeleteDirectoryIfEmpty(string directory) => Inner.DeleteDirectoryIfEmpty(directory);
-
-    /// <inheritdoc/>
-    public void CreateDirectory(string directory) => Inner.CreateDirectory(directory);
-    /// <inheritdoc/>
-    public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken) =>
-        Inner.ListAsync(directory, startFrom, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
-        Inner.TryReadAllAsync(path, into, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
-        CancellationToken cancellationToken) =>
-        Inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
-    /// <inheritdoc/>
-    public bool CanReadTails => Inner is ITailReadable { CanReadTails: true };
-    /// <inheritdoc/>
-    public ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken) =>
-        Inner is ITailReadable tails ? tails.ReadTailAsync(path, length, async, cancellationToken)
-            : throw new NotSupportedException("The wrapped storage cannot read tails.");
 }

@@ -1,9 +1,7 @@
-using System.Buffers;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -90,56 +88,16 @@ public interface ICatalogManagedStorage
 /// storage; log files are never deleted (log cleanup is the catalog's business).
 /// </summary>
 public sealed class CatalogManagedFileSystem(IWritableFileSystem inner, ICatalogCommitter catalog)
-    : IWritableFileSystem, ITailReadable, ICatalogManagedStorage, IDisposable
+    : ForwardingFileSystem(inner), ICatalogManagedStorage
 {
-    /// <summary>The wrapped storage.</summary>
-    public IWritableFileSystem Inner { get; } = inner ?? throw new ArgumentNullException(nameof(inner));
-
     /// <inheritdoc/>
     public ICatalogCommitter? Catalog { get; } = catalog ?? throw new ArgumentNullException(nameof(catalog));
 
-    /// <summary>Disposes the wrapped storage, which this wrapper owns.</summary>
-    public void Dispose() => (Inner as IDisposable)?.Dispose();
-
     /// <inheritdoc/>
-    public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
-        Inner.TryCreateAsync(path, content, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
-        Inner.OverwriteAsync(path, content, async, cancellationToken);
-    /// <inheritdoc/>
-    public FileWriteStream OpenWrite(string path, bool createOnly) => Inner.OpenWrite(path, createOnly);
-    /// <inheritdoc/>
-    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken) =>
+    public override ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken) =>
         path.StartsWith(LogFile.LogDirectory + "/", StringComparison.Ordinal)
             ? throw new DeltaProtocolException($"The table is catalog-managed: its log files are not deleted by its writers ({path}).")
-            : Inner.DeleteAsync(path, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken) =>
-        Inner.ListAllAsync(directory, async, cancellationToken);
-    /// <inheritdoc/>
-    public IReadOnlyList<string> ListDirectories(string directory) => Inner.ListDirectories(directory);
-    /// <inheritdoc/>
-    public bool DeleteDirectoryIfEmpty(string directory) => Inner.DeleteDirectoryIfEmpty(directory);
-
-    /// <inheritdoc/>
-    public void CreateDirectory(string directory) => Inner.CreateDirectory(directory);
-    /// <inheritdoc/>
-    public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken) =>
-        Inner.ListAsync(directory, startFrom, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
-        Inner.TryReadAllAsync(path, into, async, cancellationToken);
-    /// <inheritdoc/>
-    public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
-        CancellationToken cancellationToken) =>
-        Inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
-    /// <inheritdoc/>
-    public bool CanReadTails => Inner is ITailReadable { CanReadTails: true };
-    /// <inheritdoc/>
-    public ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken) =>
-        Inner is ITailReadable tails ? tails.ReadTailAsync(path, length, async, cancellationToken)
-            : throw new NotSupportedException("The wrapped storage cannot read tails.");
+            : base.DeleteAsync(path, async, cancellationToken);
 }
 
 /// <summary>Where catalog-managed tables keep their commits, and how the kernel finds a table's catalog.</summary>

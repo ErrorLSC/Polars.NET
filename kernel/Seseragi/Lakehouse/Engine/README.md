@@ -13,6 +13,7 @@ stores and sources that `Kaminari.Seseragi.Files` reads. Object stores implement
 | The end of a file without knowing its size | `ITailReadable.ReadTailAsync` (when `CanReadTails`) → `FileTail` (dispose it) |
 | A table on the local disk | `LocalFileSystem` |
 | A table whose files go to several buckets | `RoutingFileSystem` |
+| A storage around another that changes or watches some of its calls | derive from `ForwardingFileSystem` |
 | A whole file in native memory, whether a file exists, or any member called blocking | `FileSystemReads` (extension methods) |
 | A file read at offsets by a format's reader | `FileSystemRandomAccess` |
 | A file system as a store datasets read and write | `FileSystemStore`; for a bucket, `CloudFileStore.Open` |
@@ -27,6 +28,7 @@ stores and sources that `Kaminari.Seseragi.Files` reads. Object stores implement
 | `ITailReadable.cs` | `ITailReadable`, `FileTail`. |
 | `LocalFileSystem.cs` | `LocalFileSystem`: the local disk. |
 | `RoutingFileSystem.cs` | `RoutingFileSystem`: paths are URLs, each handed to the file system of its bucket, opened when first needed. |
+| `ForwardingFileSystem.cs` | `ForwardingFileSystem`: hands every call to the storage it wraps and owns. |
 | `FileSystemReads.cs` | `FileBytes`, `FileSystemReads`. |
 | `FileSystemRandomAccess.cs` | `FileSystemRandomAccess`: a file read by ranges at one version, its last bytes held. |
 | `FileSystemStore.cs` | `FileSystemStore`: a file system as a store of files, named by URLs below its root. |
