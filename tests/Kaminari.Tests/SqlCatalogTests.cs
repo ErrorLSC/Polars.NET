@@ -353,4 +353,23 @@ public sealed class SqlCatalogTests : IDisposable
         Assert.Contains("Shared", IrOps.Format(plan));
         Assert.Equal(Rows.Orders.Select(static o => o.Customer).Distinct().Count(), query.ToList<int>().Count);
     }
+
+    /// <summary>A query's own ORDER BY says the order of its rows, in parentheses too; without one they come in any, though steps of LINQ over it keep the order they always have.</summary>
+    [Theory]
+    [InlineData("SELECT o.id FROM orders o JOIN orders p ON o.id = p.id", false)]
+    [InlineData("SELECT id FROM (SELECT id FROM orders ORDER BY id DESC) t", false)]
+    [InlineData("SELECT o.id FROM orders o JOIN orders p ON o.id = p.id ORDER BY o.id DESC", true)]
+    [InlineData("(SELECT id FROM orders ORDER BY id DESC)", true)]
+    [InlineData("SELECT id FROM orders UNION SELECT id FROM orders ORDER BY id DESC", true)]
+    public void RowsComeInTheOrderAQuerySays(string sql, bool isOrdered)
+    {
+        Query query = Catalog().Query(sql);
+        Assert.Equal(!isOrdered, query.Table.InAnyOrder);
+        int[] ids = [.. Rows.Orders.Select(static o => o.Id).OrderDescending()];
+        using DataFrame frame = query.ToDataFrame();
+        List<int> read = frame.AsQuery().ToList<int>();
+        Assert.Equal(ids, isOrdered ? read : read.OrderDescending());
+        var (plan, _) = SqlFrontend.Optimize(query.Table, EngineBackend.Instance);
+        Assert.Equal(isOrdered, IrOps.Format(plan).Contains("Sort"));
+    }
 }

@@ -127,10 +127,15 @@ module internal QueryPlans =
         optimizeWith false repeats backend sources plan
 
     /// `optimizeWith`, the plan's rows in any order.
+    /// (Not for a plan whose own last Sort is asked for: it is one nothing observes.)
     let optimizeRows (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
         LogicalPlanOps.expectDepth plan
         let struct (optimized, inOrder) = optimizeWith true repeats backend sources (GroupOrderRelaxation.applyToRowsAlone plan)
         struct (GroupOrderRelaxation.applyToRowsAlone optimized, inOrder)
+
+    /// A SQL query's plan: its rows in their order where an ORDER BY says one, else in any.
+    let optimizeSql (inAnyOrder: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+        (if inAnyOrder then optimizeRows else optimize) false backend sources plan
 
 /// The LINQ frontend for C# backends: compiling a query's expression into an optimized pipeline, translating a lone
 /// expression (part of Samidare's facade; see IrOps).
@@ -776,7 +781,7 @@ type SqlFrontend =
         let sql =
             Kaminari.Samidare.Sql.SqlParser.parseQuery Kaminari.Samidare.Sql.SqlDialect.Standard text
             |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames "" (fun _ -> None) (QueryPlans.optimizeRows false backend) (readOnlyDict []) text
-        let struct (optimized, inOrder) = QueryPlans.optimize false backend sql.Sources sql.Plan
+        let struct (optimized, inOrder) = QueryPlans.optimizeSql sql.InAnyOrder backend sql.Sources sql.Plan
         struct (optimized, sql.Sources, inOrder))
 
     /// Reads the text of a query, or of a statement that is run, `COPY ... TO`, `CREATE FUNCTION` or `DROP FUNCTION`: its names are not looked up yet. Its `@name`s are `parameters`, found ignoring case, and `holes` the
@@ -823,7 +828,7 @@ type SqlFrontend =
         let sql =
             statement.Query.Value
             |> Kaminari.Samidare.Sql.SqlQueries.translateParsed catalog backend.SupportsAssertions backend.RunsWindowFrames marker tableOf (QueryPlans.optimizeRows false backend) opened statement.Text
-        PlannedTables.table "query" (SqlFrontend.WithNullability(sql.Plan, sql.Columns)) sql.Plan sql.Sources)
+        PlannedTables.table "query" (SqlFrontend.WithNullability(sql.Plan, sql.Columns)) sql.Plan sql.Sources sql.InAnyOrder)
 
     /// The function of a catalog that calls `target`. Fails with ArgumentException where SQL has a function of this name itself, or the engine does not call such a one.
     static member internal Function(name: string, target: Delegate) : Kaminari.Samidare.Sql.SqlFunction =
@@ -854,7 +859,7 @@ type SqlFrontend =
         Depth.guarded (fun () ->
             use _schemas = PlanSchemaCache.Enter()
             let columns = (SchemaInference.inferPlanSchema plan).Fields |> List.map (fun f -> f.Name, f.DataType)
-            PlannedTables.table name (SqlFrontend.WithNullability(plan, columns)) plan sources)
+            PlannedTables.table name (SqlFrontend.WithNullability(plan, columns)) plan sources false)
 
     /// The columns of `plan` as a schema that says which of them are never null: what an inferred schema says of that no query may lean on.
     static member private WithNullability(plan: LogicalPlan, columns: (string * LogicalType) list) : LogicalSchema =
@@ -865,7 +870,7 @@ type SqlFrontend =
     static member Optimize(table: PlannedTable, backend: IQueryBackend) : struct (LogicalPlan * int array) =
         Depth.guarded (fun () ->
             use _schemas = PlanSchemaCache.Enter()
-            QueryPlans.optimize false backend table.Sources table.Plan)
+            QueryPlans.optimizeSql table.InAnyOrder backend table.Sources table.Plan)
 
     /// A Spark SQL expression as Delta stores it (a CHECK constraint, a generated column, a column default) bound over
     /// the table's columns with Spark 4's ANSI semantics. TIMESTAMP values are read on the wall clock of

@@ -15,7 +15,9 @@ type internal SqlBound = { Plan: LogicalPlan; Columns: SqlOutput list }
 type internal SqlPlan =
     { Plan: LogicalPlan
       Sources: SourceBinding array
-      Columns: (string * LogicalType) list }
+      Columns: (string * LogicalType) list
+      /// Whether no ORDER BY says the order of the query's rows: they come in any.
+      InAnyOrder: bool }
 
 /// One query block's FROM as a join of tables, recorded to share it with the blocks that join the same tables on the same
 /// equalities (see `shareJoinCores`).
@@ -2578,6 +2580,9 @@ module internal SqlQueries =
     and translateParsed (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (marker: string) (listTable: SqlListParameter -> ILogicalTableSource option)
         (optimize: SourceBinding array -> LogicalPlan -> struct (LogicalPlan * int array)) (files: IReadOnlyDictionary<int, ILogicalTableSource>) (text: string) (query: SqlQuery) : SqlPlan =
         let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames, marker, listTable, optimize, Files = files)
+        // (Of a query in parentheses alone its own is the query's.)
+        let rec isOrdered (q: SqlQuery) =
+            not q.OrderBy.IsEmpty || (match q.Body with SqlQueryBody.Nested inner -> isOrdered inner | _ -> false)
         let bound = bindQuery t { Ctes = []; Outer = None; Barred = []; Later = []; Defining = None } query
         LogicalPlanOps.expectDepth bound.Plan
         let seen = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
@@ -2596,5 +2601,5 @@ module internal SqlQueries =
         match Passes.Decorrelation.tryPlan options (unshareSelectingBranches (shareJoinCores t plan)) with
         | Ok plan ->
             let plan, sources = PlannedTables.expand true (unshareSingle plan) t.Sources
-            { Plan = unshareSingle plan; Sources = sources; Columns = List.map2 (fun name (c: SqlOutput) -> name, c.Type) names bound.Columns }
+            { Plan = unshareSingle plan; Sources = sources; Columns = List.map2 (fun name (c: SqlOutput) -> name, c.Type) names bound.Columns; InAnyOrder = not (isOrdered query) }
         | Error reason -> raise (SqlException($"This subquery is not supported: {reason}", text, query.Span, None))

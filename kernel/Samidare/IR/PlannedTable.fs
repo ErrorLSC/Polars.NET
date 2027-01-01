@@ -5,11 +5,13 @@ open System.Collections.Generic
 /// A table that is the rows of a plan (a SQL query, a view, files under the names of a row type's members): no backend reads it. The front ends write its
 /// plan where a query scans it, before they optimize the whole (PlannedTables.expand), so that a filter over it reaches the tables beneath.
 [<Sealed>]
-type PlannedTable internal (name: string, schema: LogicalSchema, plan: LogicalPlan, sources: SourceBinding array) =
+type PlannedTable internal (name: string, schema: LogicalSchema, plan: LogicalPlan, sources: SourceBinding array, inAnyOrder: bool) =
     /// The plan, whose columns are the schema's, not optimized.
     member _.Plan = plan
     /// What its Scan slots read: no planned table is among them.
     member _.Sources = sources
+    /// Whether its rows, read by no other query, may come in any order: those of a SQL query without an ORDER BY.
+    member _.InAnyOrder = inAnyOrder
     member _.Name = name
     member _.Schema = schema
 
@@ -93,6 +95,6 @@ module internal PlannedTables =
         if not (holds sources) then plan, sources else own shares plan sources
 
     /// The table of a plan over `sources`, planned tables among them or not.
-    let table (name: string) (schema: LogicalSchema) (plan: LogicalPlan) (sources: SourceBinding array) : PlannedTable =
+    let table (name: string) (schema: LogicalSchema) (plan: LogicalPlan) (sources: SourceBinding array) (inAnyOrder: bool) : PlannedTable =
         let plan, sources = expand true plan sources
-        PlannedTable(name, schema, plan, sources)
+        PlannedTable(name, schema, plan, sources, inAnyOrder)
