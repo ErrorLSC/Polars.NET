@@ -99,52 +99,22 @@ internal static class SnapshotProducer
         TableMetadata m = target.Metadata;
         // The schema the files were written by: the table's, or the one the change's schema change makes current with it.
         TableMetadata written = change.SchemaChange?.WithSchema(m) ?? m;
-        IcebergSchema schema = written.CurrentSchema;
-        IReadOnlyList<ContentFile> added = change.Added;
         long snapshotId = NewSnapshotId(m);
         string commitId = Guid.NewGuid().ToString();
         string name = target.Name;
-        List<string> ours = [], attemptFiles = []; // the commit's manifest of added files; an attempt's list and rewritten manifests
+        List<string> ours = [], attemptFiles = []; // the commit's manifests of added files; an attempt's list and rewritten manifests
         try
         {
-            // The commit's manifests of the data files added: one per partition spec (a file keeps its own: a cherry-picked
-            // one may have been written by a spec the table has since replaced).
-            List<ManifestFile> addedManifests = [];
-            foreach (IGrouping<int, ContentFile> bySpec in added.GroupBy(static f => f.SpecId).OrderBy(static g => g.Key))
-            {
-                PartitionSpec spec = m.Spec(bySpec.Key);
-                List<ContentFile> data = [.. bySpec];
-                string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
-                ours.Add(locations.Relative(location));
-                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), written, spec,
-                    [.. data.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f, change.KeepsFirstRowIds))], ManifestContent.Data, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
-                // Its sequence numbers are the snapshot's, set at each attempt (its files' data sequence number the change's, when it gives one).
-                addedManifests.Add(new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
-                    data.Count, 0, 0, data.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(ManifestWriter.PartitionType(spec, written), data), null));
-            }
-            // The commit's manifests of the delete files added: one per partition spec (a delete file takes its data file's).
-            List<ManifestFile> addedDeleteManifests = [];
-            foreach (IGrouping<int, ContentFile> bySpec in change.AddedDeletes.GroupBy(static f => f.SpecId))
-            {
-                PartitionSpec deleteSpec = m.Spec(bySpec.Key);
-                List<ContentFile> deletes = [.. bySpec];
-                string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
-                ours.Add(locations.Relative(location));
-                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), written, deleteSpec,
-                    [.. deletes.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Deletes, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
-                addedDeleteManifests.Add(new ManifestFile(location, manifestLength, deleteSpec.SpecId, ManifestContent.Deletes, 0, 0, snapshotId,
-                    deletes.Count, 0, 0, deletes.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(ManifestWriter.PartitionType(deleteSpec, written), deletes), null));
-            }
+            // The commit's manifests of the files added: one per partition spec (a file keeps its own: a cherry-picked one
+            // may have been written by a spec the table has since replaced; a delete file takes its data file's).
+            List<ManifestFile> addedManifests = await AddedAsync(files, locations, written, change.Added.GroupBy(static f => f.SpecId).OrderBy(static g => g.Key), ManifestContent.Data,
+                f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f, change.KeepsFirstRowIds), snapshotId, commitId, ours, async, cancellationToken).ConfigureAwait(false);
+            List<ManifestFile> addedDeletes = await AddedAsync(files, locations, written, change.AddedDeletes.GroupBy(static f => f.SpecId), ManifestContent.Deletes,
+                f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f), snapshotId, commitId, ours, async, cancellationToken).ConfigureAwait(false);
             for (int attempt = 1; ; attempt++)
             {
                 TableMetadata now = target.Metadata;
-                if (now.CurrentSchemaId != m.CurrentSchemaId || now.DefaultSpecId != m.DefaultSpecId)
-                    throw new IcebergException($"The table {name} changed its schema or partitioning while this write ran; write again.");
-                if (now.FormatVersion != m.FormatVersion)
-                    throw new IcebergException($"The table {name} was upgraded to format version {now.FormatVersion} while this write ran; write again.");
-                long sequence = change.SequenceNumber ?? now.LastSequenceNumber + 1;
-                if (sequence <= now.LastSequenceNumber)
-                    throw new IcebergException($"The snapshot's sequence number {sequence} is not above the table {name}'s last one ({now.LastSequenceNumber}).");
+                long sequence = Sequence(m, now, change, name);
                 Snapshot? parent = Head(now, change.Branch, name);
                 if (parent is not null && parent.ManifestList is null)
                     throw new IcebergException($"The current snapshot of the table {name} lists its manifests inline (format version 1); it cannot be written to.");
@@ -153,69 +123,25 @@ internal static class SnapshotProducer
                 if (change.WapId is { } wapId) Wap.CheckNew(now, wapId, name);
                 if (change.Check is { } check) await check(now, async, cancellationToken).ConfigureAwait(false);
 
-                // The manifests of this attempt, as Java lists them: the data manifests (the one added first), then the
-                // delete manifests (those added first); the current ones kept, rewritten without the removed files, or left out.
-                List<ManifestFile> listed = [.. addedManifests.Select(a => a with { SequenceNumber = sequence, MinSequenceNumber = change.AddedDataSequenceNumber ?? sequence })];
-                List<ManifestFile> deleteManifests = [.. addedDeleteManifests.Select(d => d with { SequenceNumber = sequence, MinSequenceNumber = sequence })];
-                List<ContentFile> removed = [], removedDeletes = [];
-                int kept = 0, rewritten = 0;
-                HashSet<string>? removedPaths = null;
-                // The data manifests first: the deletion vectors of the data files they remove go too (Java's dangling DVs).
-                foreach (ManifestFile manifest in manifests.OrderBy(static f => f.Content == ManifestContent.Data ? 0 : 1))
-                {
-                    // A manifest of deleted entries only (removed by an earlier snapshot) is not carried on.
-                    if (manifest is { AddedFiles: 0, ExistingFiles: 0 }) continue;
-                    bool data = manifest.Content == ManifestContent.Data;
-                    List<ManifestFile> into = data ? listed : deleteManifests;
-                    // Only version 3 tables hold deletion vectors: a v2 commit reads no delete manifest for them.
-                    if (!data && removedPaths is null && removed.Count > 0 && now.FormatVersion >= 3) removedPaths = [.. removed.Select(static f => f.FilePath)];
-                    Func<ContentFile, bool>? removes = data ? change.Removes : Dangling(change.RemovesDeletes, removedPaths);
-                    if (removes is null)
-                    {
-                        into.Add(manifest);
-                        kept++;
-                        continue;
-                    }
-                    IReadOnlyList<ContentFile> entries = await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, now, async, cancellationToken).ConfigureAwait(false);
-                    List<ContentFile> live = [.. entries.Where(static e => e.Status != EntryStatus.Deleted)];
-                    List<ContentFile> gone = [.. live.Where(removes)];
-                    if (gone.Count == 0)
-                    {
-                        into.Add(manifest);
-                        kept++;
-                        continue;
-                    }
-                    string location = locations.MetadataFile($"{Guid.NewGuid()}-m{rewritten + 1}.avro");
-                    attemptFiles.Add(locations.Relative(location));
-                    into.Add(await RewriteAsync(files, locations, now, manifest, location, live, gone, snapshotId, sequence, async, cancellationToken).ConfigureAwait(false));
-                    (data ? removed : removedDeletes).AddRange(gone);
-                    rewritten++;
-                }
-                listed.AddRange(deleteManifests);
-                // Row lineage (v3): the snapshot's first row id is the table's next one as this attempt finds it.
-                long? firstRowId = RowIds.First(now), addedRows = RowIds.Assign(listed, firstRowId);
-                if (change.Required is { } required && removed.Count < required.Count)
+                Carried carried = await CarryAsync(files, locations, now, change, manifests, snapshotId, sequence, attemptFiles, async, cancellationToken).ConfigureAwait(false);
+                if (change.Required is { } required && carried.Removed.Count < required.Count)
                     throw new IcebergCommitConflictException($"A file this change removes is no longer in the table {name}: another writer removed it.");
-                if (change.RequiredDeletes is { } requiredDeletes && removedDeletes.Count < requiredDeletes.Count)
+                if (change.RequiredDeletes is { } requiredDeletes && carried.RemovedDeletes.Count < requiredDeletes.Count)
                     throw new IcebergCommitConflictException($"A delete file this change replaces is no longer in the table {name}: another writer removed it.");
 
+                // As Java lists them: the data manifests (those added first), then the delete manifests (those added first).
+                List<ManifestFile> listed =
+                [
+                    .. addedManifests.Select(a => a with { SequenceNumber = sequence, MinSequenceNumber = change.AddedDataSequenceNumber ?? sequence }), .. carried.Data,
+                    .. addedDeletes.Select(d => d with { SequenceNumber = sequence, MinSequenceNumber = sequence }), .. carried.Deletes,
+                ];
+                Dictionary<string, string> summary = SnapshotSummary.Of(parent, change, carried.Removed, carried.RemovedDeletes,
+                    addedManifests.Count + addedDeletes.Count + carried.Rewritten, carried.Kept, carried.Rewritten);
                 string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{commitId}.avro");
                 attemptFiles.Add(locations.Relative(listLocation));
-                await ManifestWriter.WriteListAsync(files, locations.Relative(listLocation), snapshotId, parent?.SnapshotId, sequence, listed, now.FormatVersion, firstRowId,
-                    async, cancellationToken).ConfigureAwait(false);
-
-                long timestamp = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs);
-                var snapshot = new Snapshot(snapshotId, parent?.SnapshotId, sequence, timestamp, listLocation, null,
-                    SnapshotSummary.Of(parent, change, removed, removedDeletes, addedManifests.Count + addedDeleteManifests.Count + rewritten, kept, rewritten),
-                    schema.SchemaId, firstRowId, addedRows);
+                Snapshot snapshot = await ListAsync(files, locations, listLocation, now, parent, snapshotId, sequence, listed, summary, written.CurrentSchemaId, async, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                // A staged snapshot is added alone: no ref moves to it.
-                TableChange commit = change.SchemaChange is { } evolve
-                    ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot), .. change.WapId is null ? [TableChange.Moved(now, change.Branch, snapshotId)] : (TableUpdate[])[]],
-                        [.. evolve.Requirements, .. TableChange.RefsAsSeen(now, change.Branch)])
-                    : change.WapId is null ? TableChange.Snapshot(snapshot, now, change.Branch) : TableChange.Staged(snapshot, now, change.Branch);
-                if (change.MinNextRowId is long minNextRowId) commit = commit with { Updates = [.. commit.Updates, new TableUpdate.RaiseNextRowId(minNextRowId)] };
-                if (await target.TryCommitAsync(commit, async).ConfigureAwait(false)) return snapshot;
+                if (await target.TryCommitAsync(Committing(change, snapshot, now), async).ConfigureAwait(false)) return snapshot;
                 // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
                 foreach (string file in attemptFiles) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
                 attemptFiles.Clear();
@@ -228,6 +154,112 @@ internal static class SnapshotProducer
             foreach (string file in ours.Concat(attemptFiles)) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The manifests of files a commit adds, one per group of <paramref name="bySpec"/> (a partition spec's files), their
+    /// paths added to <paramref name="ours"/> before they are written. Their sequence numbers are the snapshot's, set at
+    /// each attempt.
+    /// </summary>
+    private static async ValueTask<List<ManifestFile>> AddedAsync(IWritableFileSystem files, TableLocations locations, TableMetadata m, IEnumerable<IGrouping<int, ContentFile>> bySpec,
+        ManifestContent content, Func<ContentFile, ManifestEntry> entry, long snapshotId, string commitId, List<string> ours, bool async, CancellationToken cancellationToken)
+    {
+        List<ManifestFile> added = [];
+        foreach (IGrouping<int, ContentFile> group in bySpec)
+        {
+            PartitionSpec spec = m.Spec(group.Key);
+            string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
+            ours.Add(locations.Relative(location));
+            added.Add(await ManifestWriter.WriteFileAsync(files, locations, location, m, spec, [.. group.Select(entry)], content, snapshotId, 0, async, cancellationToken).ConfigureAwait(false));
+        }
+        return added;
+    }
+
+    /// <summary>The sequence number of a snapshot made on the table as an attempt finds it (<paramref name="now"/>).</summary>
+    /// <exception cref="IcebergException">The table is no longer the one the files were written for (<paramref name="m"/>):
+    /// another schema, partitioning or format version; or the change's sequence number is not above its last one.</exception>
+    private static long Sequence(TableMetadata m, TableMetadata now, SnapshotChange change, string name)
+    {
+        if (now.CurrentSchemaId != m.CurrentSchemaId || now.DefaultSpecId != m.DefaultSpecId)
+            throw new IcebergException($"The table {name} changed its schema or partitioning while this write ran; write again.");
+        if (now.FormatVersion != m.FormatVersion)
+            throw new IcebergException($"The table {name} was upgraded to format version {now.FormatVersion} while this write ran; write again.");
+        long sequence = change.SequenceNumber ?? now.LastSequenceNumber + 1;
+        return sequence > now.LastSequenceNumber ? sequence
+            : throw new IcebergException($"The snapshot's sequence number {sequence} is not above the table {name}'s last one ({now.LastSequenceNumber}).");
+    }
+
+    /// <summary>The current snapshot's manifests as a change carries them on, and the files it removes of them.</summary>
+    /// <param name="Data">The data manifests, in their order.</param>
+    /// <param name="Deletes">The delete manifests, in their order.</param>
+    /// <param name="Removed">The data files removed.</param>
+    /// <param name="RemovedDeletes">The delete files removed.</param>
+    /// <param name="Kept">How many manifests are as they were.</param>
+    /// <param name="Rewritten">How many were written again.</param>
+    private sealed record Carried(List<ManifestFile> Data, List<ManifestFile> Deletes, List<ContentFile> Removed, List<ContentFile> RemovedDeletes, int Kept, int Rewritten);
+
+    /// <summary>
+    /// The current manifests kept, written again without the files the change removes (their paths added to
+    /// <paramref name="attemptFiles"/> before they are written), or left out.
+    /// </summary>
+    private static async ValueTask<Carried> CarryAsync(IWritableFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests,
+        long snapshotId, long sequence, List<string> attemptFiles, bool async, CancellationToken cancellationToken)
+    {
+        List<ManifestFile> dataManifests = [], deleteManifests = [];
+        List<ContentFile> removed = [], removedDeletes = [];
+        int kept = 0, rewritten = 0;
+        HashSet<string>? removedPaths = null;
+        // The data manifests first: the deletion vectors of the data files they remove go too (Java's dangling DVs).
+        foreach (ManifestFile manifest in manifests.OrderBy(static f => f.Content == ManifestContent.Data ? 0 : 1))
+        {
+            // A manifest of deleted entries only (removed by an earlier snapshot) is not carried on.
+            if (manifest is { AddedFiles: 0, ExistingFiles: 0 }) continue;
+            bool data = manifest.Content == ManifestContent.Data;
+            List<ManifestFile> into = data ? dataManifests : deleteManifests;
+            // Only version 3 tables hold deletion vectors: a v2 commit reads no delete manifest for them.
+            if (!data && removedPaths is null && removed.Count > 0 && now.FormatVersion >= 3) removedPaths = [.. removed.Select(static f => f.FilePath)];
+            Func<ContentFile, bool>? removes = data ? change.Removes : Dangling(change.RemovesDeletes, removedPaths);
+            List<ContentFile> live = removes is null ? [] :
+                [.. (await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, now, async, cancellationToken).ConfigureAwait(false)).Where(static e => e.Status != EntryStatus.Deleted)];
+            List<ContentFile> gone = removes is null ? [] : [.. live.Where(removes)];
+            if (gone.Count == 0)
+            {
+                into.Add(manifest);
+                kept++;
+                continue;
+            }
+            string location = locations.MetadataFile($"{Guid.NewGuid()}-m{rewritten + 1}.avro");
+            attemptFiles.Add(locations.Relative(location));
+            into.Add(await RewriteAsync(files, locations, now, manifest, location, live, gone, snapshotId, sequence, async, cancellationToken).ConfigureAwait(false));
+            (data ? removed : removedDeletes).AddRange(gone);
+            rewritten++;
+        }
+        return new Carried(dataManifests, deleteManifests, removed, removedDeletes, kept, rewritten);
+    }
+
+    /// <summary>
+    /// Writes the manifest list of a new snapshot of <paramref name="now"/> at <paramref name="location"/> and gives the
+    /// snapshot, made now (never before the table's last change). Row lineage (v3): its first row id is the table's next
+    /// one, and the data manifests without one get theirs (<see cref="RowIds"/>).
+    /// </summary>
+    /// <exception cref="IcebergException">A file is at the location already.</exception>
+    internal static async ValueTask<Snapshot> ListAsync(IWritableFileSystem files, TableLocations locations, string location, TableMetadata now, Snapshot? parent, long snapshotId,
+        long sequence, List<ManifestFile> manifests, Dictionary<string, string> summary, int schemaId, bool async, CancellationToken cancellationToken)
+    {
+        long? firstRowId = RowIds.First(now), addedRows = RowIds.Assign(manifests, firstRowId);
+        await ManifestWriter.WriteListAsync(files, locations.Relative(location), snapshotId, parent?.SnapshotId, sequence, manifests, now.FormatVersion, firstRowId, async, cancellationToken).ConfigureAwait(false);
+        return new Snapshot(snapshotId, parent?.SnapshotId, sequence, Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs), location, null, summary,
+            schemaId, firstRowId, addedRows);
+    }
+
+    /// <summary>What commits <paramref name="snapshot"/>: added with the change's schema change, its branch moved to it (a staged one is added alone: no ref moves to it).</summary>
+    private static TableChange Committing(SnapshotChange change, Snapshot snapshot, TableMetadata now)
+    {
+        TableChange commit = change.SchemaChange is { } evolve
+            ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot), .. change.WapId is null ? [TableChange.Moved(now, change.Branch, snapshot.SnapshotId)] : (TableUpdate[])[]],
+                [.. evolve.Requirements, .. TableChange.RefsAsSeen(now, change.Branch)])
+            : change.WapId is null ? TableChange.Snapshot(snapshot, now, change.Branch) : TableChange.Staged(snapshot, now, change.Branch);
+        return change.MinNextRowId is long minNextRowId ? commit with { Updates = [.. commit.Updates, new TableUpdate.RaiseNextRowId(minNextRowId)] } : commit;
     }
 
     /// <summary>
@@ -245,24 +277,12 @@ internal static class SnapshotProducer
     private static async ValueTask<ManifestFile> RewriteAsync(IWritableFileSystem files, TableLocations locations, TableMetadata m, ManifestFile manifest, string location, List<ContentFile> live, List<ContentFile> gone, long snapshotId, long sequence, bool async, CancellationToken cancellationToken)
     {
         HashSet<ContentFile> removed = new(gone, ReferenceEqualityComparer.Instance);
-        List<ManifestEntry> entries = [];
-        List<ContentFile> existing = [];
-        foreach (ContentFile f in live)
-        {
-            if (removed.Contains(f))
-            {
-                entries.Add(new ManifestEntry(EntryStatus.Deleted, snapshotId, f.DataSequenceNumber, f.FileSequenceNumber, f));
-                continue;
-            }
-            entries.Add(new ManifestEntry(EntryStatus.Existing, f.SnapshotId ?? manifest.AddedSnapshotId ?? snapshotId, f.DataSequenceNumber, f.FileSequenceNumber, f));
-            existing.Add(f);
-        }
-        PartitionSpec spec = m.Spec(manifest.SpecId);
-        long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m, spec, entries, manifest.Content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
-        return new ManifestFile(location, length, manifest.SpecId, manifest.Content, sequence,
-            existing.Count == 0 ? sequence : existing.Min(static f => f.DataSequenceNumber), snapshotId,
-            0, existing.Count, gone.Count, 0, existing.Sum(static f => f.RecordCount), gone.Sum(static f => f.RecordCount),
-            PartitionSummaries.Of(ManifestWriter.PartitionType(spec, m), live), null);
+        return await ManifestWriter.WriteFileAsync(files, locations, location, m, m.Spec(manifest.SpecId),
+        [
+            .. live.Select(f => removed.Contains(f)
+                ? new ManifestEntry(EntryStatus.Deleted, snapshotId, f.DataSequenceNumber, f.FileSequenceNumber, f)
+                : new ManifestEntry(EntryStatus.Existing, f.SnapshotId ?? manifest.AddedSnapshotId ?? snapshotId, f.DataSequenceNumber, f.FileSequenceNumber, f)),
+        ], manifest.Content, snapshotId, sequence, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

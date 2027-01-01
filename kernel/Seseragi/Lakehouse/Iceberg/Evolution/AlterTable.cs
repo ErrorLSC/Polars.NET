@@ -75,13 +75,10 @@ internal static class AlterTable
     {
         TableLocations locations = TableLocations.Of(m);
         IWritableFileSystem store = await files(locations, async, cancellationToken).ConfigureAwait(false);
-        long id = SnapshotProducer.NewSnapshotId(m), sequence = m.LastSequenceNumber + 1;
+        long id = SnapshotProducer.NewSnapshotId(m);
         string list = locations.MetadataFile($"snap-{id}-1-{Guid.NewGuid()}.avro");
-        long? firstRowId = RowIds.First(m);
-        await ManifestWriter.WriteListAsync(store, locations.Relative(list), id, null, sequence, [], m.FormatVersion, firstRowId, async, cancellationToken).ConfigureAwait(false);
-        long timestamp = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), m.LastUpdatedMs);
-        var snapshot = new Snapshot(id, null, sequence, timestamp, list, null, SnapshotSummary.Of(null, new SnapshotChange(), [], [], 0, 0, 0),
-            m.CurrentSchemaId, firstRowId, firstRowId is null ? null : 0);
+        Snapshot snapshot = await SnapshotProducer.ListAsync(store, locations, list, m, null, id, m.LastSequenceNumber + 1, [],
+            SnapshotSummary.Of(null, new SnapshotChange(), [], [], 0, 0, 0), m.CurrentSchemaId, async, cancellationToken).ConfigureAwait(false);
         return (snapshot, store, locations.Relative(list));
     }
 }

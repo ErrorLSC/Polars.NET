@@ -175,6 +175,38 @@ internal static class ManifestWriter
     }
 
     /// <summary>
+    /// Writes a manifest (<see cref="WriteManifest"/>, of the table's format version) at <paramref name="location"/> and
+    /// gives its entry of a manifest list: the files and rows its entries add, keep and delete, the least data sequence
+    /// number of those kept (<paramref name="sequenceNumber"/>, the manifest's own, when it keeps none), and the summaries
+    /// of its partition fields.
+    /// </summary>
+    /// <exception cref="IcebergException">A file is at the location already.</exception>
+    public static async ValueTask<ManifestFile> WriteFileAsync(IWritableFileSystem files, TableLocations locations, string location, TableMetadata metadata, PartitionSpec spec,
+        IReadOnlyList<ManifestEntry> entries, ManifestContent content, long snapshotId, long sequenceNumber, bool async, CancellationToken cancellationToken)
+    {
+        long length = await WriteManifestAsync(files, locations.Relative(location), metadata, spec, entries, content, metadata.FormatVersion, async, cancellationToken).ConfigureAwait(false);
+        var (added, addedRows) = Count(EntryStatus.Added);
+        var (existing, existingRows) = Count(EntryStatus.Existing);
+        var (deleted, deletedRows) = Count(EntryStatus.Deleted);
+        long least = entries.Where(static e => e.Status == EntryStatus.Existing).Select(static e => e.File.DataSequenceNumber).DefaultIfEmpty(sequenceNumber).Min();
+        return new ManifestFile(location, length, spec.SpecId, content, sequenceNumber, least, snapshotId, added, existing, deleted, addedRows, existingRows, deletedRows,
+            PartitionSummaries.Of(PartitionType(spec, metadata), [.. entries.Select(static e => e.File)]), null);
+
+        (int Files, long Rows) Count(EntryStatus status)
+        {
+            int count = 0;
+            long rows = 0;
+            foreach (ManifestEntry e in entries)
+            {
+                if (e.Status != status) continue;
+                count++;
+                rows += e.File.RecordCount;
+            }
+            return (count, rows);
+        }
+    }
+
+    /// <summary>
     /// Writes a manifest list of a snapshot of format version <paramref name="formatVersion"/> (2 or 3: its
     /// <paramref name="firstRowId"/> in the header, each manifest's first row id); returns its length.
     /// </summary>

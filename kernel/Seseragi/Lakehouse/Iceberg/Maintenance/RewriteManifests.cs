@@ -83,13 +83,10 @@ internal static class RewriteManifests
                     ];
                     string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{Guid.NewGuid()}.avro"), list = locations.Relative(listLocation);
                     written.Add(list);
-                    // Row lineage (v3): the new manifests (their entries' ids written out) take ids of their own, as Java's do.
-                    long? firstRowId = RowIds.First(now), addedRows = RowIds.Assign(manifests, firstRowId);
-                    await ManifestWriter.WriteListAsync(files, list, snapshotId, head.SnapshotId, sequence, manifests, now.FormatVersion, firstRowId, async, cancellationToken).ConfigureAwait(false);
                     Dictionary<string, string> summary = SnapshotSummary.Of(head, new SnapshotChange { Operation = "replace" }, [], [], created.Count, kept.Count, replaced.Count);
                     summary["entries-processed"] = "0";
-                    var snapshot = new Snapshot(snapshotId, head.SnapshotId, sequence, Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs),
-                        listLocation, null, summary, now.CurrentSchemaId, firstRowId, addedRows);
+                    // (In v3 the new manifests, their entries' row ids written out, take ids of their own, as Java's do.)
+                    Snapshot snapshot = await SnapshotProducer.ListAsync(files, locations, listLocation, now, head, snapshotId, sequence, manifests, summary, now.CurrentSchemaId, async, cancellationToken).ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     if (await target.TryCommitAsync(snapshot, async).ConfigureAwait(false)) return snapshot;
                     // Another writer committed first: this list is not the table's.
@@ -163,10 +160,8 @@ internal static class RewriteManifests
         {
             string location = locations.MetadataFile($"optimized-m-{Guid.NewGuid()}.avro");
             written.Add(locations.Relative(location));
-            long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m, spec, chunk, content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
-            List<ContentFile> held = [.. chunk.Select(static e => e.File)];
-            made.Add(new ManifestFile(location, length, spec.SpecId, content, 0, held.Min(static f => f.DataSequenceNumber), snapshotId,
-                0, held.Count, 0, 0, held.Sum(static f => f.RecordCount), 0, PartitionSummaries.Of(ManifestWriter.PartitionType(spec, m), held), null));
+            // (The sequence number is the snapshot's, set at each try.)
+            made.Add(await ManifestWriter.WriteFileAsync(files, locations, location, m, spec, chunk, content, snapshotId, 0, async, cancellationToken).ConfigureAwait(false));
         }
         return made;
     }
