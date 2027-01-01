@@ -187,7 +187,8 @@ internal static unsafe class AggregateKernels
     /// <summary>The sum of all values. Of <see cref="Int128"/>s <paramref name="bound"/> is <see cref="ColumnBlock.Bound"/>, 0 when not known.</summary>
     public static T Sum<T>(T* values, int rows, int bound = 0) where T : unmanaged, INumber<T>
     {
-        if (typeof(T) != typeof(Int128) || bound == 0 || bound + BitOperations.Log2((uint)rows | 1) + 1 > 62) return TensorPrimitives.Sum(new ReadOnlySpan<T>(values, rows));
+        if (typeof(T) != typeof(Int128)) return TensorPrimitives.Sum(new ReadOnlySpan<T>(values, rows));
+        if (bound == 0 || bound + BitOperations.Log2((uint)rows | 1) + 1 > 62) return (T)(object)Sum((Int128*)values, null, rows);
         // Few enough bits for the low halves alone, and for their sum.
         long* halves = (long*)values;
         long a = 0, b = 0, c = 0, d = 0;
@@ -202,6 +203,34 @@ internal static unsafe class AggregateKernels
         for (; row < rows; row++) a += halves[2 * row];
         return (T)(object)(Int128)(a + b + c + d);
     }
+
+    /// <summary>The sum of the values whose bit is set in <paramref name="valid"/> (null: of all), modulo 2^128.</summary>
+    /// <remarks>
+    /// Each value as four numbers of 32 bits, added up in lanes of 64, which 2^32 of them do not fill: no carry goes from one half to the other until the end.
+    /// </remarks>
+    public static Int128 Sum(Int128* values, ulong* valid, int rows)
+    {
+        Vector256<ulong> low = Vector256.Create(0xFFFF_FFFFUL), lows = default, highs = default;
+        int row = 0;
+        fixed (ulong* masks = s_pairs)
+        {
+            for (; row + 2 <= rows; row += 2)
+            {
+                Vector256<ulong> pair = Vector256.Load((ulong*)(values + row));
+                // (A mask looked up, not a branch on it: nulls come in no pattern.)
+                if (valid != null) pair &= Vector256.Load(masks + 4 * (valid[row >> 6] >> (row & 63) & 3));
+                lows += pair & low;
+                highs += Vector256.ShiftRightLogical(pair, 32);
+            }
+        }
+        // The low and the high halves of both values of a pair.
+        UInt128 sum = (UInt128)lows[0] + lows[2] + ((UInt128)highs[0] + highs[2] << 32) + ((UInt128)lows[1] + lows[3] << 64) + ((UInt128)highs[1] + highs[3] << 96);
+        if (row < rows && (valid == null || (valid[row >> 6] >> (row & 63) & 1) != 0)) sum += (UInt128)values[row];
+        return (Int128)sum;
+    }
+
+    /// <summary>For two bits the masks of two values of 128 bits.</summary>
+    private static readonly ulong[] s_pairs = [0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue];
 
     /// <summary>
     /// Adds <paramref name="count"/> columns to the states of the groups of their rows: column <c>c</c> of row <c>i</c>

@@ -67,17 +67,27 @@ internal sealed unsafe partial class AggregateTable
             for (int c = 0; c < Stride; c++)
             {
                 ref readonly ColumnBlock block = ref blocks[_columns[c].Input];
-                values[c] = _columns[c].Loader.Load(block, scratch);
+                values[c] = groups == null && TryAdd(c, block, only) ? null : _columns[c].Loader.Load(block, scratch);
                 bounds[c] = block.Bound;
             }
             Add(values, bounds, groups, only, rows);
         }
 
+        /// <summary>Adds a block to one group's sum as it lies, where that can be; else its values are loaded.</summary>
+        protected virtual bool TryAdd(int column, in ColumnBlock block, int only) => false;
+
+        /// <summary>Adds the values loaded; of a column that was added already (<see cref="TryAdd"/>) there are none.</summary>
         protected virtual void Add(T** values, int* bounds, int* groups, int only, int rows)
         {
             T* states = Pointer(States);
             if (groups != null) AggregateKernels.Add(values, Stride, groups, rows, states);
-            else for (int c = 0; c < Stride; c++) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], rows, bounds[c]);
+            else
+            {
+                for (int c = 0; c < Stride; c++)
+                {
+                    if (values[c] != null) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], rows, bounds[c]);
+                }
+            }
         }
 
         /// <summary>Adds the sums of <paramref name="other"/>: those of its group <c>g</c> to those of <c>groups[g]</c>.</summary>
@@ -265,6 +275,14 @@ internal sealed unsafe partial class AggregateTable
             if (_carrying) Extend(_carries, from * Stride, to * Stride, 0);
         }
 
+        // (Those of few digits alone: of others it is told first how far their sums reach.)
+        protected override bool TryAdd(int column, in ColumnBlock block, int only)
+        {
+            if (_carrying || _digits[column] > AlwaysFit || block is not { Storage: StorageType.Int128, Encoding: BlockEncoding.Flat }) return false;
+            Pointer(States)[(long)only * Stride + column] += AggregateKernels.Sum((Int128*)block.Values, block.Valid, block.Length);
+            return true;
+        }
+
         protected override void Add(Int128** values, int* bounds, int* groups, int only, int rows)
         {
             for (int c = 0; c < Stride && !_carrying; c++)
@@ -281,7 +299,10 @@ internal sealed unsafe partial class AggregateTable
                 return;
             }
             long first = (long)only * Stride;
-            for (int c = 0; c < Stride; c++) AggregateKernels.AddCarrying(values[c], groups, rows, Pointer(States) + first + c, Pointer(_carries) + first + c, Stride);
+            for (int c = 0; c < Stride; c++)
+            {
+                if (values[c] != null) AggregateKernels.AddCarrying(values[c], groups, rows, Pointer(States) + first + c, Pointer(_carries) + first + c, Stride);
+            }
         }
 
         public void Merge(WideSums other, ReadOnlySpan<int> groups, int first)

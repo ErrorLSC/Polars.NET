@@ -35,6 +35,36 @@ public unsafe class ColumnBlockTests
         };
     }
 
+    /// <summary>A sum of 128-bit values, of all or of the valid ones, is what adding them one by one gives: negative ones, carries between the halves, sums that wrap.</summary>
+    [Fact]
+    public void WideValues_AreSummed()
+    {
+        Random random = new(5);
+        for (int length = 0; length < 140; length++)
+        {
+            Int128[] values = [.. Enumerable.Range(0, length).Select(_ => random.Next(4) switch
+            {
+                0 => random.Next(-50, 50),
+                1 => random.NextInt64(long.MinValue, long.MaxValue),
+                2 => -((Int128)1 << random.Next(127)),
+                _ => new Int128((ulong)random.NextInt64(), ulong.MaxValue - (ulong)random.Next(3)),
+            })];
+            ulong[] valid = [.. Enumerable.Range(0, 3).Select(_ => (ulong)random.NextInt64(long.MinValue, long.MaxValue))];
+            Int128 all = 0, some = 0;
+            for (int i = 0; i < length; i++)
+            {
+                all = unchecked(all + values[i]);
+                if ((valid[i >> 6] >> i & 1) != 0) some = unchecked(some + values[i]);
+            }
+            fixed (Int128* first = values)
+            fixed (ulong* bits = valid)
+            {
+                Assert.Equal(all, AggregateKernels.Sum(first, null, length));
+                Assert.Equal(some, AggregateKernels.Sum(first, bits, length));
+            }
+        }
+    }
+
     /// <summary>Flattened, chosen between two, compacted and appended to a batch, blocks of any encoding give the model's values.</summary>
     [Fact]
     public void MovedValues_AreTheModels()
