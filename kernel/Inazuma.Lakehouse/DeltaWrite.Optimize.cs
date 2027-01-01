@@ -142,11 +142,11 @@ internal sealed partial class DeltaWrite
     // Rows of the table in new files of so many at most (0: one file), laid out by a plan where there is one.
     private async ValueTask<List<WrittenFile>> WrittenAsync(TrackingFileSystem files, DeltaScan part, long mostRows, bool inBuckets, Func<LogicalPlan, LogicalSchema, LogicalPlan>? laid, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken)
     {
-        using DeltaFiles written = new(files, _schema, _partitions, _properties, isChangeData: false, mostRows, inBuckets);
+        using DeltaFiles written = new(files, _schema, _partitions, _properties, isChangeData: false, mostRows, inBuckets, areMoved: true);
         try
         {
-            // (Spark asks of rows that are only moved what it asks of new ones.)
-            await CopyAsync(part, written, null, isChecked: true, compile, async, cancellationToken, laid).ConfigureAwait(false);
+            // (Of rows that are only moved Spark asks what the constraints say, not that NOT NULL columns have no null.)
+            await CopyAsync(part, written, null, isChecked: true, compile, async, cancellationToken, laid, areMoved: true).ConfigureAwait(false);
             return await written.FinishAsync(async).ConfigureAwait(false);
         }
         catch

@@ -19,7 +19,8 @@ namespace Kaminari.Inazuma.Lakehouse;
 /// <param name="isChangeData">Whether they are files of the change data feed, whose rows say what was done with them.</param>
 /// <param name="inBuckets">Whether the last column is one of whole numbers, none of the table's, whose every value has files of its own; it is in none of them.</param>
 /// <param name="mostRows">The rows at which a file ends, whatever its size; 0: each partition is one file. Null: a file ends at the size the table aims at.</param>
-internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, string[] partitions, IReadOnlyDictionary<string, string> properties, bool isChangeData, long? mostRows = null, bool inBuckets = false) : IDisposable
+/// <param name="areMoved">Whether the rows are the table's own, only moved to other files: a null is written wherever they have one.</param>
+internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, string[] partitions, IReadOnlyDictionary<string, string> properties, bool isChangeData, long? mostRows = null, bool inBuckets = false, bool areMoved = false) : IDisposable
 {
     /// <summary>The last column of rows that are written in buckets, which says in which files of its own a row goes.</summary>
     public const string Bucket = "\u0002bucket";
@@ -70,7 +71,7 @@ internal sealed class DeltaFiles(TrackingFileSystem files, StructType schema, st
         // (For Iceberg's readers the partition columns are in the files too.)
         if (IcebergCompat.WritesIcebergFiles(properties)) data = [.. data, .. partitions.Select(p => schema.Field(p)!)];
         int[] keys = [.. partitions.Select(p => names.IndexOf(p)), .. inBuckets ? (int[])[names.Length] : []];
-        _inFiles = new([.. schema.Fields.Select((f, i) => DataFiles.InFile(rows.FieldsList[i], f)), .. isChangeData ? (Field[])[new(ChangeType, StringViewType.Default, true)] : [], .. inBuckets ? (Field[])[new(Bucket, UInt32Type.Default, true)] : []], null);
+        _inFiles = new([.. schema.Fields.Select((f, i) => DataFiles.InFile(rows.FieldsList[i], f, areMoved)), .. isChangeData ? (Field[])[new(ChangeType, StringViewType.Default, true)] : [], .. inBuckets ? (Field[])[new(Bucket, UInt32Type.Default, true)] : []], null);
         return new(new DatasetSinkSettings(new TableFileStore(files), new TableFiles(data), keys, [.. keys.Select(static _ => true)],
             [.. data.Select(f => names.IndexOf(f.Name)), .. isChangeData ? (int[])[names.Length] : []], MaxRowsPerFile: mostRows ?? 0,
             mostRows is not null ? 0 : (long)Math.Min(DataFiles.TargetFileSize(properties), long.MaxValue), DatasetSink<object>.DefaultBudget, Environment.ProcessorCount, SyncOnCommit: false), row => DataFiles.PartitionValues(row, schema, partitions), PathFor);

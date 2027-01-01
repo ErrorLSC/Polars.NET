@@ -442,6 +442,15 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Equal(1, _catalog.Execute("DELETE FROM lake.t WHERE a = 5"));
         _catalog.Execute("INSERT INTO lake.t VALUES (3)");
         Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.t"));
+        // A null where the table has come to ask for values is moved as it is, as Spark does; a new one is refused.
+        _catalog.Execute("CREATE TABLE lake.u (a INTEGER, s STRUCT(x INTEGER), y INTEGER)");
+        for (int i = 0; i < 2; i++) _catalog.Execute("INSERT INTO lake.u VALUES (" + i + ", {'x': NULL}, NULL)");
+        meta = Log("u", 0).Split('\n').First(static l => l.Contains("\"metaData\"", StringComparison.Ordinal));
+        string asked = meta.Replace("""\"name\":\"x\",\"type\":\"integer\",\"nullable\":true""", """\"name\":\"x\",\"type\":\"integer\",\"nullable\":false""").Replace("""\"name\":\"y\",\"type\":\"integer\",\"nullable\":true""", """\"name\":\"y\",\"type\":\"integer\",\"nullable\":false""");
+        Assert.NotEqual(meta, asked);
+        File.WriteAllText(Path.Combine(_directory, "u", "_delta_log", $"{3:D20}.json"), asked);
+        Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.u"));
+        Assert.Equal(["s.x"], Assert.Throws<DeltaNotNullViolationException>(() => _catalog.Execute("INSERT INTO lake.u VALUES (3, {'x': NULL}, 1)")).Columns);
     }
 
     /// <summary>Rows are laid out by several columns at once: each file has a part of the values of either, and deleted rows are gone.</summary>

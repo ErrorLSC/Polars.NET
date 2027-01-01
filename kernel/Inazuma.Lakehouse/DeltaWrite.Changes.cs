@@ -217,7 +217,7 @@ internal sealed partial class DeltaWrite
     }
 
     // Rows of the table as they are, into new files; or as a plan gives them, in an order, or each with its bucket.
-    private async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind, bool isChecked, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken, Func<LogicalPlan, LogicalSchema, LogicalPlan>? laid = null)
+    private async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind, bool isChecked, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken, Func<LogicalPlan, LogicalSchema, LogicalPlan>? laid = null, bool areMoved = false)
     {
         PlannedTable own = Over(part, static (rows, _) => rows);
         if (isChecked) own = Checked(own, []);
@@ -228,7 +228,7 @@ internal sealed partial class DeltaWrite
             using (batch)
             {
                 if (batch.Length == 0) continue;
-                if (isChecked) Verify(batch);
+                if (isChecked) Verify(batch, areMoved);
                 into.Write(batch, kind);
             }
             await into.HoldMemoryAsync(async).ConfigureAwait(false);

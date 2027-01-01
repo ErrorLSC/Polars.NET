@@ -170,16 +170,19 @@ internal static class DataFiles
         }
     }
 
-    /// <summary>A column as the files have it: under its physical name, its structs' fields under theirs, and with nulls where the table lets it have some.</summary>
-    public static Field InFile(Field field, StructField column) => new(column.PhysicalName, Physical(field.DataType, column.Type), column.Nullable);
+    /// <summary>
+    /// A column as the files have it: under its physical name, its structs' fields under theirs, and with nulls where the table lets it have some, or anywhere with
+    /// <paramref name="asTheyAre"/>: of rows that are only moved, which may be older than what the table asks for now.
+    /// </summary>
+    public static Field InFile(Field field, StructField column, bool asTheyAre = false) => new(column.PhysicalName, Physical(field.DataType, column.Type, asTheyAre), column.Nullable || asTheyAre);
 
-    private static ArrowTypes.IArrowType Physical(ArrowTypes.IArrowType type, DeltaType own) => (type, own) switch
+    private static ArrowTypes.IArrowType Physical(ArrowTypes.IArrowType type, DeltaType own, bool asTheyAre) => (type, own) switch
     {
-        (ArrowTypes.StructType x, DeltaStruct y) => new ArrowTypes.StructType([.. x.Fields.Select((f, i) => InFile(f, y.Fields[i]))]),
+        (ArrowTypes.StructType x, DeltaStruct y) => new ArrowTypes.StructType([.. x.Fields.Select((f, i) => InFile(f, y.Fields[i], asTheyAre))]),
         (ArrowTypes.MapType x, DeltaMap y) => new ArrowTypes.MapType(
-            new Field("key", Physical(x.KeyField.DataType, y.KeyType), false), new Field("value", Physical(x.ValueField.DataType, y.ValueType), y.ValueContainsNull), x.KeySorted),
-        (ArrowTypes.ListType x, DeltaArray y) => new ArrowTypes.ListType(new Field("element", Physical(x.ValueDataType, y.ElementType), y.ContainsNull)),
-        (ArrowTypes.LargeListType x, DeltaArray y) => new ArrowTypes.LargeListType(new Field("element", Physical(x.ValueDataType, y.ElementType), y.ContainsNull)),
+            new Field("key", Physical(x.KeyField.DataType, y.KeyType, asTheyAre), false), new Field("value", Physical(x.ValueField.DataType, y.ValueType, asTheyAre), y.ValueContainsNull || asTheyAre), x.KeySorted),
+        (ArrowTypes.ListType x, DeltaArray y) => new ArrowTypes.ListType(new Field("element", Physical(x.ValueDataType, y.ElementType, asTheyAre), y.ContainsNull || asTheyAre)),
+        (ArrowTypes.LargeListType x, DeltaArray y) => new ArrowTypes.LargeListType(new Field("element", Physical(x.ValueDataType, y.ElementType, asTheyAre), y.ContainsNull || asTheyAre)),
         _ => type,
     };
 

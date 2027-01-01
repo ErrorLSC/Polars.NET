@@ -158,10 +158,10 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
         }
     }
 
-    // What the table asks of each row.
-    private void Verify(RecordBatch batch)
+    // What the table asks of each row; of rows that are only moved to other files its constraints alone.
+    private void Verify(RecordBatch batch, bool areMoved = false)
     {
-        for (int f = 0; f < _schema.Fields.Count; f++)
+        for (int f = 0; f < _schema.Fields.Count && !areMoved; f++)
         {
             if (DataFiles.NullInside(batch.Column(f), _schema.Fields[f]) is { } path) throw new DeltaNotNullViolationException([path]);
         }
