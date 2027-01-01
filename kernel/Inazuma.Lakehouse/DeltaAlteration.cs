@@ -119,7 +119,7 @@ internal static class DeltaAlteration
             StructField own = AlterTable.DefaultableColumn(table.Schema, column);
             try
             {
-                _ = TableExpressions.Defaults(new StructType([own.With(metadata: new Dictionary<string, string> { [Constraints.CurrentDefaultKey] = text })]), DateTimeOffset.UtcNow);
+                DeltaDefaults.EnsureFits(new StructType([own]), own.Name, text, compile);
                 return text;
             }
             catch (DeltaException e)

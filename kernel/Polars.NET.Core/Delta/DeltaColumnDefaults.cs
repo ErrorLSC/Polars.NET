@@ -46,22 +46,11 @@ internal sealed class DeltaColumnDefaults
     /// <exception cref="DeltaException">The default is not valid for the column.</exception>
     public static void Validate(StructType schema, string column, string expression)
     {
-        DeltaType type = schema.Field(column)!.Type;
-        LogicalType declared = TableExpressions.LogicalTypeOf(type);
-        (string, LogicalType)[] columns = TableExpressions.Columns(schema);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        string Refused(string why) => $"The default {expression} of the column {column} is not valid: {why}";
-
-        BoundSparkExpression value = TableExpressions.Bind(expression, columns, SparkExpressionUse.Default, now, e => new DeltaException(Refused(e.Reason), e));
-        if (!CanStoreAssign(value.Type, declared))
-            throw new DeltaException(Refused(
-                $"a value of type {SqlFrontend.SparkTypeName(value.Type)} cannot be stored in a column of type {SqlFrontend.SparkTypeName(declared)}."));
-        BoundSparkExpression cast = TableExpressions.Bind(
-            $"CAST(({expression}) AS {type})", columns, SparkExpressionUse.Default, now, e => new DeltaException(Refused(e.Reason), e));
+        ScalarExpr value = TableExpressions.StorableDefault(schema, column, expression, DateTimeOffset.UtcNow);
 
         // Computed once, as the column's type: a value that does not fit fails here rather than at the first write. Over one
         // row: a failing computation that reads no row runs only where there are rows (none, nothing is computed).
-        ExprHandle computed = DeltaConstraintCheck.ColumnValue(cast.Expr, type);
+        ExprHandle computed = DeltaConstraintCheck.ColumnValue(value, schema.Field(column)!.Type);
         try
         {
             using DataFrameHandle none = PolarsWrapper.DataFrameNew([]);
@@ -72,42 +61,9 @@ internal sealed class DeltaColumnDefaults
         // The engine relays a failing conversion or arithmetic as .NET's own exception (see ManagedErrorRelay).
         catch (Exception e) when (e is PolarsException or ArithmeticException or InvalidCastException or FormatException)
         {
-            throw new DeltaException(Refused($"its value cannot be stored in the column: {(e is PolarsException { InnerException: { } inner } ? inner : e).Message}"), e);
-        }
-
-        // Whether Spark stores a value of the type in a column of the other (its ANSI store assignment).
-        static bool CanStoreAssign(LogicalType from, LogicalType to)
-        {
-            if (from.Display == to.Display) return true;
-            Kind source = KindOf(from), target = KindOf(to);
-            return (source, target) switch
-            {
-                (Kind.Null, _) => true,
-                (Kind.Numeric, Kind.Numeric) => true,
-                (Kind.Datetime, Kind.Datetime) => true,
-                (not Kind.Other, Kind.Text) => true,
-                (Kind.Text, not Kind.Other) => true,
-                _ => false,
-            };
+            throw TableExpressions.DefaultRefused(column, expression, $"its value cannot be stored in the column: {(e is PolarsException { InnerException: { } inner } ? inner : e).Message}", e);
         }
     }
-
-    private enum Kind { Null, Numeric, Text, Boolean, Datetime, Binary, Other }
-
-    private static Kind KindOf(LogicalType type) => type switch
-    {
-        LogicalType.Arrow { arrowType: var t } => t switch
-        {
-            A.NullType => Kind.Null,
-            A.BooleanType => Kind.Boolean,
-            A.Int8Type or A.Int16Type or A.Int32Type or A.Int64Type or A.FloatType or A.DoubleType or A.Decimal128Type => Kind.Numeric,
-            A.StringType or A.StringViewType or A.LargeStringType => Kind.Text,
-            A.Date32Type or A.TimestampType => Kind.Datetime,
-            A.BinaryType or A.BinaryViewType or A.LargeBinaryType => Kind.Binary,
-            _ => Kind.Other,
-        },
-        _ => Kind.Other,
-    };
 
     /// <summary>The columns with a default a frame's columns lack.</summary>
     public HashSet<string> Missing(IEnumerable<string> present) => TableExpressions.Lacking(Names, present);

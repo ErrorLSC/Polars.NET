@@ -36,6 +36,62 @@ internal static class TableExpressions
         return [.. bound];
     }
 
+    /// <summary>
+    /// A default about to be declared for a column, as Spark checks it then: a constant this kernel can compute, of a type that can be stored in the column (Spark's store assignment:
+    /// numbers into numbers, any value into text and text into any, dates and timestamps into each other, null into anything). Whether the value fits the column shows as it is worked out,
+    /// which is the caller's to do, once.
+    /// </summary>
+    /// <param name="schema">The table's columns.</param>
+    /// <param name="column">The column, a top-level column of the schema.</param>
+    /// <param name="expression">The default.</param>
+    /// <param name="now">The time it is worked out at.</param>
+    /// <returns>The value in the column's type.</returns>
+    /// <exception cref="DeltaException">The default is not valid for the column.</exception>
+    public static ScalarExpr StorableDefault(StructType schema, string column, string expression, DateTimeOffset now)
+    {
+        DeltaType type = schema.Field(column)!.Type;
+        LogicalType declared = LogicalTypeOf(type);
+        (string, LogicalType)[] columns = Columns(schema);
+        BoundSparkExpression value = Bound(expression);
+        if (!CanStoreAssign(value.Type, declared))
+            throw DefaultRefused(column, expression, $"a value of type {SqlFrontend.SparkTypeName(value.Type)} cannot be stored in a column of type {SqlFrontend.SparkTypeName(declared)}.");
+        return Bound($"CAST(({expression}) AS {type})").Expr;
+
+        BoundSparkExpression Bound(string text) => Bind(text, columns, SparkExpressionUse.Default, now, e => DefaultRefused(column, expression, e.Reason, e));
+    }
+
+    /// <summary>A default that is not valid for its column.</summary>
+    public static DeltaException DefaultRefused(string column, string expression, string why, Exception? cause = null) => new($"The default {expression} of the column {column} is not valid: {why}", cause);
+
+    // Whether Spark stores a value of a type in a column of another (its ANSI store assignment).
+    private static bool CanStoreAssign(LogicalType from, LogicalType to) => from.Display == to.Display || (KindOf(from), KindOf(to)) switch
+    {
+        (Kind.Null, _) => true,
+        (Kind.Numeric, Kind.Numeric) => true,
+        (Kind.Datetime, Kind.Datetime) => true,
+        (not Kind.Other, Kind.Text) => true,
+        (Kind.Text, not Kind.Other) => true,
+        _ => false,
+    };
+
+    private enum Kind { Null, Numeric, Text, Boolean, Datetime, Binary, Other }
+
+    private static Kind KindOf(LogicalType type) => type switch
+    {
+        LogicalType.Arrow { arrowType: var t } => t switch
+        {
+            Apache.Arrow.Types.NullType => Kind.Null,
+            Apache.Arrow.Types.BooleanType => Kind.Boolean,
+            Apache.Arrow.Types.Int8Type or Apache.Arrow.Types.Int16Type or Apache.Arrow.Types.Int32Type or Apache.Arrow.Types.Int64Type
+                or Apache.Arrow.Types.FloatType or Apache.Arrow.Types.DoubleType or Apache.Arrow.Types.Decimal128Type => Kind.Numeric,
+            Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType or Apache.Arrow.Types.LargeStringType => Kind.Text,
+            Apache.Arrow.Types.Date32Type or Apache.Arrow.Types.TimestampType => Kind.Datetime,
+            Apache.Arrow.Types.BinaryType or Apache.Arrow.Types.BinaryViewType or Apache.Arrow.Types.LargeBinaryType => Kind.Binary,
+            _ => Kind.Other,
+        },
+        _ => Kind.Other,
+    };
+
     /// <summary>The table's generated columns, bound over its columns.</summary>
     /// <param name="schema">The table's columns.</param>
     /// <param name="declaring">The columns are being declared (a table created with them): a refusal says the expression is not valid rather than that this kernel cannot compute it.</param>

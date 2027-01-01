@@ -154,7 +154,7 @@ public sealed partial class SqlCatalog : ITableCatalog
         if (statement.Upkeep?.Value is { } upkeep) return await KeepAsync(statement, upkeep, change, target, async, cancellationToken).ConfigureAwait(false);
         DeltaDefinition? definition = !outside.Creates ? null
             : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)],
-                [.. outside.Options.ClusteredBy.Select(static c => ColumnNames.Quoted(c.Select(static p => p.Text)))], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
+                [.. outside.Options.ClusteredBy.Select(static c => ColumnNames.Quoted(c.Select(static p => p.Text)))], Properties(statement, outside.Options), target.Snapshot, outside.Replaces, static rows => new Query(rows).Execution);
         DeltaWrite write = new(target.Directory, target.Snapshot, definition);
         if (change.Counted is SqlCounted.Marked or SqlCounted.Removed)
         {

@@ -1,4 +1,6 @@
 using Apache.Arrow.Types;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -37,8 +39,9 @@ internal sealed class DeltaDefinition
     /// <param name="properties">The table's properties.</param>
     /// <param name="replaced">The table there is; null for none.</param>
     /// <param name="replaces">Whether the statement says that it may take the place of another.</param>
+    /// <param name="compile">Makes a query of a plan.</param>
     /// <exception cref="DeltaException">No table can be so.</exception>
-    public static DeltaDefinition Of(IEnumerable<SqlTableColumn> columns, string[] partitions, string[] clustered, Dictionary<string, string> properties, Snapshot? replaced, bool replaces)
+    public static DeltaDefinition Of(IEnumerable<SqlTableColumn> columns, string[] partitions, string[] clustered, Dictionary<string, string> properties, Snapshot? replaced, bool replaces, Func<PlannedTable, CompiledQuery> compile)
     {
         StructField[] fields = [.. columns.Select(c => new StructField
         {
@@ -56,7 +59,7 @@ internal sealed class DeltaDefinition
         partitions = [.. partitions.Select(p => fields.FirstOrDefault(f => f.Name.Equals(p, StringComparison.OrdinalIgnoreCase))?.Name ?? p)];
         if (fields.All(f => partitions.Contains(f.Name))) throw new DeltaException("A table needs a column beside those it is partitioned by.");
         StructType declared = new(fields);
-        _ = TableExpressions.Defaults(declared, DateTimeOffset.UtcNow);
+        foreach (var (column, text) in Constraints.ColumnDefaults(declared)) DeltaDefaults.EnsureFits(declared, column, text, compile);
         if (replaced is not null)
         {
             TableDefinitions.RefuseConstraintProperties(properties);

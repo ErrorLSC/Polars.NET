@@ -31,6 +31,7 @@ this project runs the queries whose rows go in and out. Everything is internal: 
 | `DeltaDirectory.cs`, `LakeTable.cs` | The tables of a directory: found by name in any case, listed, known as missing while there is none. |
 | `DeltaTarget.cs` | `DeltaTarget`: a directory and the version a statement reads, its columns as SQL sees them, its rows with the file and number of each. |
 | `DeltaDefinition.cs` | `DeltaDefinition`: metadata, protocol and clustering of a table that is made, and the transaction that makes it or puts it in the place of another. |
+| `DeltaDefaults.cs` | `DeltaDefaults`: a default that is declared, worked out once to see that its column can hold it. |
 | `DeltaWrite.cs` | `DeltaWrite`: a query's rows planned in the table's types, with generated columns and a column for each check; written and committed. |
 | `DeltaWrite.Changes.cs` | `DeltaChange`, and the files of an update, a delete or a merge: removed, marked in deletion vectors, or written again; change data. |
 | `DeltaWrite.Optimize.cs` | The bins of Seseragi's `Compaction` and the cubes of its `Cubes` read, laid out by the engine and written. |
