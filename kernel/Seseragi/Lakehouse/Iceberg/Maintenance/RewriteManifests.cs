@@ -122,7 +122,6 @@ internal static class RewriteManifests
         ManifestContent content, long count, long snapshotId, List<string> written, bool async, CancellationToken cancellationToken)
     {
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
-        IcebergSchema schema = m.CurrentSchema;
         List<ManifestEntry> entries = [];
         foreach (ManifestFile manifest in chosen)
         {
@@ -142,13 +141,14 @@ internal static class RewriteManifests
         }
         else
         {
-            Comparison<object?[]> order = PartitionOrder(spec, schema);
-            entries.Sort((a, b) => order(a.File.Partition, b.File.Partition));
+            Comparison<byte[]?[]> order = PartitionOrder(spec, m);
+            List<(ManifestEntry Entry, byte[]?[] Partition)> sorted = [.. entries.Select(static e => (e, SingleValues(e.File.Partition)))];
+            sorted.Sort((a, b) => order(a.Partition, b.Partition));
             List<ManifestEntry> chunk = [];
-            for (int i = 0; i < entries.Count; i++)
+            for (int i = 0; i < sorted.Count; i++)
             {
-                chunk.Add(entries[i]);
-                bool partitionEnds = i + 1 == entries.Count || order(entries[i].File.Partition, entries[i + 1].File.Partition) != 0;
+                chunk.Add(sorted[i].Entry);
+                bool partitionEnds = i + 1 == sorted.Count || order(sorted[i].Partition, sorted[i + 1].Partition) != 0;
                 if (partitionEnds && chunk.Count >= share)
                 {
                     chunks.Add(chunk);
@@ -171,10 +171,13 @@ internal static class RewriteManifests
         return made;
     }
 
-    /// <summary>Partition tuples in order: field by field, nulls first, values as their bounds compare.</summary>
-    private static Comparison<object?[]> PartitionOrder(PartitionSpec spec, IcebergSchema schema)
+    /// <summary>A partition tuple's values in the single-value serialization, as <see cref="PartitionOrder"/> compares them.</summary>
+    private static byte[]?[] SingleValues(object?[] partition) => [.. partition.Select(static v => v is null ? null : PartitionSummaries.SingleValue(v))];
+
+    /// <summary>Partition tuples (<see cref="SingleValues"/>) in order: field by field, nulls first, values as their bounds compare.</summary>
+    private static Comparison<byte[]?[]> PartitionOrder(PartitionSpec spec, TableMetadata m)
     {
-        PrimitiveKind[] kinds = [.. spec.Fields.Select(f => ManifestWriter.ResultType(f, schema).Kind)];
+        PrimitiveKind[] kinds = [.. spec.Fields.Select(f => ManifestWriter.ResultType(f, m).Kind)];
         return (a, b) =>
         {
             for (int i = 0; i < kinds.Length; i++)
@@ -184,7 +187,7 @@ internal static class RewriteManifests
                     (null, null) => 0,
                     (null, _) => -1,
                     (_, null) => 1,
-                    var (x, y) => PartitionSummaries.Compare(PartitionSummaries.SingleValue(x), PartitionSummaries.SingleValue(y), kinds[i]),
+                    var (x, y) => PartitionSummaries.Compare(x, y, kinds[i]),
                 };
                 if (c != 0) return c;
             }

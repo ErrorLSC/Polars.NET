@@ -348,6 +348,28 @@ public sealed class IcebergRewriteTests
     }
 
     [Fact]
+    public async Task Manifests_partitioned_by_a_column_dropped_since_are_written_again()
+    {
+        using var dir = new TempDirectory("iceberg-manifests-");
+        var fs = new LocalFileSystem(dir.Path);
+        IcebergSchema both = new(0, new IcebergStruct([.. Schema.Fields, new(2, "gone", false, IcebergPrimitive.Long)]), []);
+        PathTables.Create(fs, new NewTableMetadata("u", dir.Path, both, 2, new PartitionSpec(0, [new PartitionField([2], 1000, "gone", new Transform(TransformKind.Void, 0, "void"))]),
+            new SortOrder(0, []), new Dictionary<string, string>(), 1), dir.Path);
+        foreach (string name in (string[])["a", "b"])
+        {
+            using PathTable t = PathTables.Load(fs, dir.Path)!;
+            SnapshotProducer.Append(fs, t, dir.Path, [File(dir.Path, name, 1) with { Partition = [null] }]);
+        }
+        using PathTable table = PathTables.Load(fs, dir.Path)!;
+        using var target = new PathTarget(fs, table, dir.Path);
+        Assert.True(target.TryCommit(new TableChange([new TableUpdate.AddSchema(new IcebergSchema(1, Schema.Struct, []), 2), new TableUpdate.SetCurrentSchema(1)], [])));
+        await target.RefreshAsync(async: true, default);
+
+        await RewriteManifests.RunAsync(target, fs, async: true, default);
+        Assert.Equal(["a b"], Manifests(fs).Select(static m => Names(m.Entries)));
+    }
+
+    [Fact]
     public async Task A_small_target_size_gives_a_manifest_per_partition_never_splitting_one()
     {
         using var dir = new TempDirectory("iceberg-manifests-");
