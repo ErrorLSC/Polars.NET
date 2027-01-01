@@ -262,6 +262,7 @@ if (args[1] is "tpch" or "sql")
                 continue;
             }
             List<string> line = [];
+            double bound = 0;
             foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
             {
                 EngineOptions knobs = new(Threads: int.Parse(o));
@@ -273,7 +274,9 @@ if (args[1] is "tpch" or "sql")
                 // MEMLIMIT=<MiB>: what the process may hold before rows go to files (-1: none ever do), in SPILLDIR; ONCE=1: each query once, with the peak of its data and what it wrote.
                 Kaminari.Inazuma.Execution.SpillWatch spills = new();
                 if (Environment.GetEnvironmentVariable("MEMLIMIT") is { } limit) knobs = knobs with { MemoryLimit = long.Parse(limit) << 20, SpillDirectory = Environment.GetEnvironmentVariable("SPILLDIR"), Spills = spills };
+                long binding = Stopwatch.GetTimestamp();
                 var query = CompiledQuery.Create(plan, sources, knobs, inOrder);
+                bound = Stopwatch.GetElapsedTime(binding).TotalMilliseconds;
                 if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q.Split(' ')[0] + ".tsv"), Lines(query)); continue; }
                 if (Environment.GetEnvironmentVariable("ONCE") is not null)
                 {
@@ -314,7 +317,7 @@ if (args[1] is "tpch" or "sql")
                 }
                 if (o == (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(',')[^1]) { sum += m; logs += Math.Log(m); ran++; }
             }
-            Console.WriteLine($"{q}  {string.Join("  ", line)}   (planned in {planned:F0} ms)");
+            Console.WriteLine($"{q}  {string.Join("  ", line)}   (planned in {planned:F0} ms, bound in {bound:F1} ms)");
         }
         catch (UnsupportedPlanException e) { Console.WriteLine($"{q}  refused: {string.Join("; ", e.Parts.Select(static p => p.Length > 110 ? p[..110] : p).Distinct().Take(4)).ReplaceLineEndings(" ")}"); }
     }
