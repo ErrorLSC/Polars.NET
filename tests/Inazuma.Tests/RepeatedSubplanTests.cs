@@ -138,6 +138,23 @@ public sealed class RepeatedSubplanTests : IDisposable
         static ScalarExpr Wide(string name) => ScalarExpr.NewCast(Col(name), LogicalTypes.Int64, false);
     }
 
+    /// <summary>Of the same rows all that is asked for is computed at once, whoever asks for which part of it.</summary>
+    [Fact]
+    public void AggregatesOfTheSameRows_AreComputedTogether()
+    {
+        LogicalPlan Asked(string place, params (string, ScalarExpr)[] aggs) => GroupBy(Rows(place), [("k" + place, Col("i" + place))], aggs, null, true);
+        Shares(1, 2, Join(Asked("1", ("a", Agg(AggKind.Max, Col("l1")))), Asked("2", ("a", Agg(AggKind.Len, null)), ("b", Agg(AggKind.Max, Col("l2")))), "k1", "k2", null, "_right"));
+        // Of all rows: one row of each, other rows apart.
+        LogicalPlan Whole(string place, int above, ScalarExpr value) => Project(Rows(place, above), ("c", value));
+        Shares(1, 3, Union(Union(Whole("1", 0, Agg(AggKind.Max, Col("l1"))), Whole("2", 0, Agg(AggKind.Min, Col("l2")))), Whole("3", 0, Agg(AggKind.Max, Col("l3")))));
+        Shares(0, 0, Union(Whole("1", 0, Agg(AggKind.Max, Col("l1"))), Whole("2", 1, Agg(AggKind.Min, Col("l2")))));
+        // (A value of each row beside an aggregate is a row for each.)
+        LogicalPlan eachRow = Union(Whole("1", 0, Bin(BinaryOp.Add, Col("l1"), Agg(AggKind.Max, Col("l1")))), Whole("2", 0, Agg(AggKind.Min, Col("l2"))));
+        Assert.Same(eachRow, RepeatedSubplans.apply(eachRow));
+        // Other keys, and groups chosen by what they hold.
+        Shares(0, 0, Join(Asked("1", ("a", Agg(AggKind.Len, null))), GroupBy(Rows("2"), [("k2", Col("s2"))], [("b", Agg(AggKind.Max, Col("l2")))], null, true), "k1", "k2"));
+    }
+
     /// <summary>The SQL front end's plans: the ranks of TPC-DS Q44, upwards and downwards, over one grouping.</summary>
     [Fact]
     public void AQueryThatRanksTheSameGroupsTwice_GroupsThemOnce()

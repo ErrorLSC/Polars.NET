@@ -30,6 +30,25 @@ module internal RepeatedSubplans =
         | ScalarExpr.Alias(inner, _) -> inner
         | _ -> expr
 
+    /// Whether a projection makes one row of all its input's: aggregates, nothing of a single row beside them.
+    let private isOfAllRows (columns: (string * ScalarExpr) list) =
+        let rec isOfGroup (expr: ScalarExpr) =
+            match expr with
+            | ScalarExpr.Aggregation _ -> true
+            | ScalarExpr.Column _
+            | ScalarExpr.OuterColumn _
+            | ScalarExpr.Window _
+            | ScalarExpr.Subquery _
+            | ScalarExpr.Udf _ -> false
+            | _ -> ScalarExprOps.children expr |> List.forall isOfGroup
+        columns |> List.forall (snd >> isOfGroup) && columns |> List.exists (snd >> ScalarExprOps.aggregatesRows)
+
+    /// Whether computing a subplan once is worth holding its rows: what joins or groups, and what reads a table for one row.
+    let private isWorthSharing (plan: LogicalPlan) =
+        match plan with
+        | LogicalPlan.Project(_, columns) when isOfAllRows columns -> true
+        | _ -> CommonSubplanSharing.isWorthSharing plan
+
     /// What expressions that are the same but for the names of the columns they read have in common.
     let rec private shapeOfValue (expr: ScalarExpr) : int =
         let own =
@@ -116,19 +135,8 @@ module internal RepeatedSubplans =
         | LogicalPlan.Join(_, _, _, _, how, suffix, coalesce, nullsEqual, inOrder) -> Some(how, suffix, coalesce, nullsEqual, inOrder)
         | _ -> None
 
-    /// One position of a node in the plan's tree.
-    [<AllowNullLiteral>]
-    type private Place(node: LogicalPlan, children: Place list) =
-        member _.Node = node
-        member _.Children = children
-        /// Whether it is in a copy that is no longer computed.
-        member val IsGone = false with get, set
-        /// The shared subplan it is a copy of: its number, and its first place.
-        member val Copies: struct (int * Place) voption = ValueNone with get, set
-
-    /// Shares the subplans that `isWorthSharing` and that the plan holds more than once, the largest first.
-    let apply (plan: LogicalPlan) : LogicalPlan =
-        // What subplans that are the same have in common, told at once; how many nodes they have; and whether they may be computed once.
+    /// What subplans that are the same have in common, told at once; how many nodes they have; and whether they may be computed once.
+    let private shapesOf () : LogicalPlan -> struct (int * int * bool) =
         let shapes = Dictionary<LogicalPlan, struct (int * int * bool)>(HashIdentity.Reference)
         let rec shapeOf (node: LogicalPlan) : struct (int * int * bool) =
             match shapes.TryGetValue node with
@@ -154,7 +162,105 @@ module internal RepeatedSubplans =
                     repeatable <- repeatable && r
                 shapes.[node] <- struct (shape, size, repeatable)
                 struct (shape, size, repeatable)
+        shapeOf
 
+    /// Groupings of the same rows by the same keys, and aggregates of all of the same rows, that differ in what they compute alone, as one that computes all of it, which
+    /// each then reads its own columns of. (TPC-DS Q9 asks for a count and two averages of the same rows, each in a subquery of its own.)
+    let private withAggregatesTogether (plan: LogicalPlan) : LogicalPlan =
+        let shapeOf = shapesOf ()
+        /// The input, the keys and the aggregates of a node that may compute more of them.
+        let parts (node: LogicalPlan) =
+            match node with
+            | LogicalPlan.Project(input, columns) when isOfAllRows columns -> ValueSome(struct (input, [], columns))
+            | LogicalPlan.GroupBy(input, keys, aggs, None, _) -> ValueSome(struct (input, keys, aggs))
+            | _ -> ValueNone
+        let orderOf (node: LogicalPlan) = match node with LogicalPlan.GroupBy(_, _, _, _, inOrder) -> Some inOrder | _ -> None
+        let found, met = ResizeArray<LogicalPlan>(), HashSet<LogicalPlan>(HashIdentity.Reference)
+        plan
+        |> LogicalPlanOps.sharedOnce (fun visit node ->
+            // (A node met again by another way is one object, and is shared as it is.)
+            if (parts node).IsSome && (let struct (_, _, repeatable) = shapeOf node in repeatable) && met.Add node then found.Add node
+            LogicalPlanOps.getInputs node |> List.iter visit)
+        /// For each node, the one whose input is read instead, the name its columns have there, and all that is computed there.
+        let instead = Dictionary<LogicalPlan, struct (LogicalPlan * string list * Dictionary<ScalarExpr, string>)>(HashIdentity.Reference)
+        for _, alike in
+            found
+            |> Seq.groupBy (fun node ->
+                let struct (input, keys, _) = (parts node).Value
+                let struct (shape, _, _) = shapeOf input
+                struct (shape, orderOf node, keys |> List.map (withoutAlias >> shapeOfValue))) do
+            let firsts = ResizeArray<struct (LogicalPlan * Dictionary<ScalarExpr, string> * ResizeArray<struct (LogicalPlan * string list)>)>()
+            for node in alike do
+                let struct (input, keys, aggs) = (parts node).Value
+                let first =
+                    firsts
+                    |> Seq.tryFind (fun struct (first, _, _) ->
+                        let struct (input', keys', _) = (parts first).Value
+                        isSame input input' && keys |> List.map (withoutAlias >> renamed input input') = (keys' |> List.map withoutAlias))
+                let struct (first, all, readers) =
+                    match first with
+                    | Some known -> known
+                    | None ->
+                        let added = struct (node, Dictionary(HashIdentity.Structural), ResizeArray())
+                        firsts.Add added
+                        added
+                let struct (input', _, _) = (parts first).Value
+                let taken = keys.Length
+                let own =
+                    aggs
+                    |> List.map (fun (_, e) ->
+                        let e = renamed input input' (withoutAlias e)
+                        match all.TryGetValue e with
+                        | true, name -> name
+                        | _ ->
+                            let name = $"together#{taken + all.Count}"
+                            all.[e] <- name
+                            name)
+                readers.Add(struct (node, own))
+            for struct (first, all, readers) in firsts do
+                // (Where each computes all there is they are the same as they stand.)
+                if readers.Exists(fun struct (_, own) -> (List.distinct own).Length < all.Count) then
+                    for struct (node, own) in readers do
+                        instead.[node] <- struct (first, own, all)
+        if instead.Count = 0 then
+            plan
+        else
+            let together = Dictionary<LogicalPlan, LogicalPlan>(HashIdentity.Reference)
+            plan
+            |> LogicalPlanOps.sharedOnce (fun rewrite node ->
+                match instead.TryGetValue node with
+                | true, struct (first, own, all) ->
+                    let one =
+                        match together.TryGetValue first with
+                        | true, known -> known
+                        | _ ->
+                            // (In the order they were met: nothing is taken out.)
+                            let computed = all |> Seq.map (fun entry -> entry.Value, entry.Key) |> List.ofSeq
+                            let known =
+                                match first with
+                                | LogicalPlan.GroupBy(input, keys, _, _, inOrder) ->
+                                    LogicalPlan.GroupBy(rewrite input, keys |> List.mapi (fun i key -> ScalarExpr.Alias(withoutAlias key, $"together#{i}")), computed, None, inOrder)
+                                | _ -> LogicalPlan.Project(rewrite (LogicalPlanOps.getInputs first).Head, computed)
+                            together.[first] <- known
+                            known
+                    let keys = match first with LogicalPlan.GroupBy(_, keys, _, _, _) -> keys |> List.mapi (fun i _ -> $"together#{i}") | _ -> []
+                    LogicalPlan.Project(one, List.zip (namesOf node) (keys @ own) |> List.map (fun (name, there) -> name, ScalarExpr.Column there))
+                | _ -> LogicalPlanOps.mapInputs rewrite node)
+
+    /// One position of a node in the plan's tree.
+    [<AllowNullLiteral>]
+    type private Place(node: LogicalPlan, children: Place list) =
+        member _.Node = node
+        member _.Children = children
+        /// Whether it is in a copy that is no longer computed.
+        member val IsGone = false with get, set
+        /// The shared subplan it is a copy of: its number, and its first place.
+        member val Copies: struct (int * Place) voption = ValueNone with get, set
+
+    /// Shares the subplans that `isWorthSharing` and that the plan holds more than once, the largest first.
+    let apply (plan: LogicalPlan) : LogicalPlan =
+        let plan = withAggregatesTogether plan
+        let shapeOf = shapesOf ()
         let places = ResizeArray<Place>()
         let met = HashSet<int>()
         let mutable nextId = 0
@@ -179,7 +285,7 @@ module internal RepeatedSubplans =
             places
             |> Seq.filter (fun place ->
                 let struct (_, _, repeatable) = shapeOf place.Node
-                repeatable && not place.Node.IsShared && CommonSubplanSharing.isWorthSharing place.Node)
+                repeatable && not place.Node.IsShared && isWorthSharing place.Node)
             |> Seq.groupBy (fun place -> shapeOf place.Node)
             |> Seq.map (fun (struct (_, size, _), alike) -> size, List.ofSeq alike)
             |> Seq.filter (fun (_, alike) -> alike.Length > 1)
