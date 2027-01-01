@@ -150,7 +150,7 @@ public static class Clustering
             if (!HasStatistics(type))
                 throw new DeltaException(
                     $"CLUSTER BY is not supported because the column '{name}' of type {type} does not support data skipping.");
-            if (result.Any(p => LogicalName(p).Equals(LogicalName(path), StringComparison.OrdinalIgnoreCase)))
+            if (result.Any(p => p.SequenceEqual(path)))
                 throw new DeltaException($"The clustering column '{name}' is given twice.");
             result.Add(path);
         }
@@ -179,7 +179,7 @@ public static class Clustering
     /// <summary>Whether Spark's statistics include the column (see <see cref="FileStatistics.IndexedLeaves(IReadOnlyList{StructField}, IReadOnlyDictionary{string, string}?)"/>).</summary>
     private static bool InStatistics(StructType schema, StructField[] path, IReadOnlyDictionary<string, string>? configuration)
     {
-        string logical = LogicalName(path);
-        return FileStatistics.IndexedLeaves(schema.Fields, configuration).Any(leaf => LogicalName(leaf) == logical);
+        // (The fields themselves are compared: both paths are of this schema, and a name may have a dot.)
+        return FileStatistics.IndexedLeaves(schema.Fields, configuration).Any(leaf => leaf.SequenceEqual(path));
     }
 }

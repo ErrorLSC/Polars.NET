@@ -80,6 +80,22 @@ public class AlterTableConstraintTests
     }
 
     [Fact]
+    public void AChangeOfAColumnAConstraintReads_IsRefused_ThoughItsNameHasADot()
+    {
+        var fs = new MemoryFileSystem();
+        var metadata = new MetadataAction
+        {
+            Id = "t", Configuration = new Dictionary<string, string> { ["delta.constraints.c"] = "`a.b` > 0" },
+            SchemaString = """{"type":"struct","fields":[{"name":"a","type":"integer","nullable":true,"metadata":{}},{"name":"a.b","type":"integer","nullable":true,"metadata":{}}]}""",
+        };
+        Transaction.Create(fs, P(1, 3), metadata).Commit();
+        Snapshot table = Snapshot.Load(fs);
+
+        Assert.Contains("delta.constraints.c", Assert.Throws<DeltaException>(() => TableExpressions.RefuseDependents(table, ["a.b"])).Message);
+        TableExpressions.RefuseDependents(table, ["a"]);
+    }
+
+    [Fact]
     public void DropConstraint_MatchesAnyCase_RecordsWhatSparkRecords_AndSkipsAMissingOneOnlyWhenAsked()
     {
         MemoryFileSystem fs = Table(P(1, 3), new() { ["delta.constraints.c1"] = "a > 0", ["delta.constraints.c2"] = "a < 9" });

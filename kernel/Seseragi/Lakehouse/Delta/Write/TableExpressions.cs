@@ -175,7 +175,7 @@ internal static class TableExpressions
                 $"Cannot alter column {column}: this kernel cannot read the expression {expression} ({e.Reason}), so whether it reads the "
                 + "column is unknown; drop the constraint or generated column first.", e));
             return ReadPaths(bound.Expr).Any(read =>
-                read.Split('.').Zip(path).All(p => string.Equals(p.First, p.Second, StringComparison.OrdinalIgnoreCase)));
+                read.Zip(path).All(p => string.Equals(p.First, p.Second, StringComparison.OrdinalIgnoreCase)));
         }
     }
 
@@ -217,12 +217,14 @@ internal static class TableExpressions
         return [.. columns.Where(n => !have.Contains(n))];
     }
 
-    /// <summary>The columns an expression reads, a struct's field by its path (<c>st.x</c>).</summary>
-    public static HashSet<string> ReadPaths(ScalarExpr expr)
+    /// <summary>
+    /// The columns an expression reads, each once, in the order of their names: a column by its name alone, a struct's field by the names down to it. (Not joined: a name may have a dot.)
+    /// </summary>
+    public static string[][] ReadPaths(ScalarExpr expr)
     {
-        var paths = new HashSet<string>(StringComparer.Ordinal);
+        List<string[]> paths = [];
         Visit(expr);
-        return paths;
+        return [.. paths.DistinctBy(static p => string.Join('\0', p), StringComparer.Ordinal).OrderBy(static p => string.Join('.', p), StringComparer.Ordinal)];
 
         void Visit(ScalarExpr e)
         {
@@ -234,11 +236,11 @@ internal static class TableExpressions
             foreach (ScalarExpr child in ScalarExprOps.children(e)) Visit(child);
         }
 
-        static string? PathOf(ScalarExpr e) => e switch
+        static string[]? PathOf(ScalarExpr e) => e switch
         {
-            ScalarExpr.Column c => c.name,
+            ScalarExpr.Column c => [c.name],
             ScalarExpr.Function { func.IsStructFieldByName: true, args: [var inner, ScalarExpr.Literal { value: LiteralValue.String field }] }
-                when PathOf(inner) is { } parent => parent + "." + field.Item,
+                when PathOf(inner) is { } parent => [.. parent, field.Item],
             _ => null,
         };
     }

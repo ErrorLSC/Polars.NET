@@ -64,7 +64,7 @@ internal static class DeltaConstraintCheck
         BoundSparkExpression bound = TableExpressions.Bind(constraint.Text, columns, SparkExpressionUse.Check, DateTimeOffset.UtcNow, e => new DeltaProtocolException(
             $"The table's CHECK constraint {constraint.Name} ({constraint.Expression}) cannot be enforced by this kernel: {e.Reason}"));
         // The values a violation reports: the columns and struct fields the expression reads, by name.
-        string[] paths = [.. TableExpressions.ReadPaths(bound.Expr).Order(StringComparer.Ordinal)];
+        string[][] paths = TableExpressions.ReadPaths(bound.Expr);
         ExprHandle violated = PolarsWrapper.Not(PolarsWrapper.FillNull(PolarsScalarLowerer.Lower(bound.Expr), PolarsWrapper.Lit(false)));
         ExprHandle payload = PolarsWrapper.AsStruct(
         [
@@ -75,7 +75,7 @@ internal static class DeltaConstraintCheck
         return PolarsWrapper.Map(payload, batch => Passes(batch, constraint, paths), boolean);
 
         // True for every row of a batch, or the violation of its first violating row (relayed to the caller).
-        static IArrowArray Passes(IArrowArray batch, DeltaConstraint constraint, string[] paths)
+        static IArrowArray Passes(IArrowArray batch, DeltaConstraint constraint, string[][] paths)
         {
             var payload = (StructArray)batch;
             var violated = (BooleanArray)payload.Fields[0];
@@ -83,7 +83,7 @@ internal static class DeltaConstraintCheck
             {
                 if (violated.GetValue(i) == true)
                 {
-                    KeyValuePair<string, string>[] values = [.. paths.Select((path, f) => KeyValuePair.Create(path, TableExpressions.SparkText(payload.Fields[f + 1], i)))];
+                    KeyValuePair<string, string>[] values = [.. paths.Select((path, f) => KeyValuePair.Create(string.Join('.', path), TableExpressions.SparkText(payload.Fields[f + 1], i)))];
                     throw ManagedErrorRelay.Capture(new DeltaConstraintViolationException(constraint.Name, constraint.Expression, values));
                 }
             }
@@ -91,12 +91,10 @@ internal static class DeltaConstraintCheck
         }
     }
 
-    private static ExprHandle PathExpr(string path)
+    private static ExprHandle PathExpr(string[] path)
     {
-        string[] parts = path.Split('.');
-        ExprHandle e = PolarsWrapper.Col(parts[0]);
-        for (int i = 1; i < parts.Length; i++) e = PolarsWrapper.StructFieldByName(e, [parts[i]]);
+        ExprHandle e = PolarsWrapper.Col(path[0]);
+        for (int i = 1; i < path.Length; i++) e = PolarsWrapper.StructFieldByName(e, [path[i]]);
         return e;
     }
-
 }

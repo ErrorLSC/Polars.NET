@@ -32,7 +32,7 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
     private readonly IReadOnlyDictionary<string, string> _properties = (definition?.Metadata ?? read!.Metadata).Configuration;
 
     private DeltaConstraint[] _checks = [];
-    private string[][] _checked = []; // what each of them reads
+    private string[][][] _checked = []; // what each of them reads
 
     /// <summary>
     /// The rows as the table takes them, each column in its type: those of generated columns that were <paramref name="left"/> out are worked out, and behind the columns lies for each check
@@ -78,7 +78,7 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
             var columns = TableExpressions.Columns(_schema);
             BoundSparkExpression[] bound = [.. _checks.Select(check => TableExpressions.Bind(check.Text, columns, Kaminari.Samidare.Sql.SparkExpressionUse.Check, DateTimeOffset.UtcNow,
                 e => new DeltaProtocolException($"The table's CHECK constraint {check.Name} ({check.Expression}) cannot be enforced by this kernel: {e.Reason}")))];
-            _checked = [.. bound.Select(static b => (string[])[.. TableExpressions.ReadPaths(b.Expr).Order(StringComparer.Ordinal)])];
+            _checked = [.. bound.Select(static b => TableExpressions.ReadPaths(b.Expr))];
             ScalarExpr no = ScalarExpr.NewLiteral(LiteralValue.NewBool(false));
             plan = LogicalPlan.NewProject(plan, ListModule.OfSeq(
             [
@@ -171,17 +171,16 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
             for (int row = 0; row < broken.Length; row++)
             {
                 if (broken.GetValue(row) != true) continue;
-                throw new DeltaConstraintViolationException(_checks[c].Name, _checks[c].Expression, [.. _checked[c].Select(path => KeyValuePair.Create(path, ValueAt(batch, path, row)))]);
+                throw new DeltaConstraintViolationException(_checks[c].Name, _checks[c].Expression, [.. _checked[c].Select(path => KeyValuePair.Create(string.Join('.', path), ValueAt(batch, path, row)))]);
             }
         }
     }
 
-    private string ValueAt(RecordBatch batch, string path, int row)
+    private string ValueAt(RecordBatch batch, string[] path, int row)
     {
-        string[] parts = path.Split('.');
-        int at = batch.Schema.GetFieldIndex(parts[0]);
+        int at = batch.Schema.GetFieldIndex(path[0]);
         IArrowArray array = batch.Column(at);
-        foreach (string part in parts.Skip(1))
+        foreach (string part in path.Skip(1))
         {
             if (array.IsNull(row)) return "null";
             StructArray record = (StructArray)array;
