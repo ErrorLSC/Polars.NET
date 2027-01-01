@@ -16,7 +16,7 @@ public class AwsCredentialTests
     // ---- the cache ----
 
     [Fact]
-    public void TheCache_RefreshesWhenLessThanTheMinimumLifeIsLeft_AndForgetsFailures()
+    public void TheCache_RefreshesWhenLessThanTheMinimumLifeIsLeft_AndHoldsWhatStillWorksWhileThatFails()
     {
         var now = new DateTimeOffset(2026, 11, 11, 0, 0, 0, TimeSpan.Zero);
         int fetches = 0;
@@ -35,19 +35,27 @@ public class AwsCredentialTests
         Assert.Equal("v2", cache.Get()); // four minutes left: refreshed
         now = now.AddMinutes(6);
         fail = true;
-        Assert.Throws<StorageException>(cache.Get);
+        Assert.Equal("v2", cache.Get()); // four minutes left, and no others to be had
         fail = false;
-        Assert.Equal("v4", cache.Get()); // the failure was not remembered
+        Assert.Equal("v2", cache.Get()); // not asked again at every request
+        now = now.AddSeconds(1);
+        Assert.Equal("v4", cache.Get());
+        now = now.AddMinutes(10);
+        fail = true;
+        Assert.Throws<StorageException>(cache.Get); // expired
+        fail = false;
+        Assert.Equal("v6", cache.Get()); // the failure was not remembered
     }
 
     [Fact]
-    public void TheCache_UsesAShortLivedCredentialJustFetched_AndCredentialsWithoutExpiry()
+    public void TheCache_UsesAShortLivedCredentialForHalfItsLife_AndCredentialsWithoutExpiry()
     {
         var now = new DateTimeOffset(2026, 11, 11, 0, 0, 0, TimeSpan.Zero);
         int fetches = 0;
         var shortLived = new CachedCredential<string>(() => new Temporary<string>($"v{++fetches}", now.AddMinutes(1)), clock: () => now);
         Assert.Equal("v1", shortLived.Get());
-        Assert.Equal("v1", shortLived.Get()); // within the fetch backoff
+        now = now.AddSeconds(29);
+        Assert.Equal("v1", shortLived.Get());
         now = now.AddSeconds(1);
         Assert.Equal("v2", shortLived.Get());
 
@@ -86,7 +94,7 @@ public class AwsCredentialTests
         Assert.Equal("v1", await synchronous);
         Assert.Equal(1, fetches);
 
-        now = now.AddMinutes(8); // two minutes left: refreshed
+        now = now.AddMinutes(11); // expired
         fail = true;
         Task<string>[] failing = [.. Enumerable.Range(0, 10).Select(_ => cache.GetAsync(default).AsTask())];
         foreach (Task<string> task in failing) await Assert.ThrowsAsync<StorageException>(() => task);

@@ -28,29 +28,30 @@ internal sealed class StaticCredential<T>(T value) : CredentialSource<T> where T
 internal readonly record struct Temporary<T>(T Value, DateTimeOffset? Expires);
 
 /// <summary>
-/// Temporary credentials, fetched when first needed and again when less than <c>minTtl</c> of their life is left
-/// (as the object_store library's token cache: a credential fetched a moment ago is used even when short-lived, a
-/// failed fetch is not remembered). The fetch is one implementation for both modes: a blocking caller fetches on its
+/// Temporary credentials, fetched when first needed and again when less than <c>minTtl</c> of their life is left, or
+/// less than half of it where it is short. When fetching fails while those held still work, they are used until they
+/// expire, and fetching is tried again at most once a second (<see cref="Renewing{T}"/>, which a catalog's credentials
+/// go by, has the same rule; the object_store library fails there); without any, a failed fetch is not remembered. The fetch is one implementation for both modes: a blocking caller fetches on its
 /// own thread; asynchronous callers share one asynchronous fetch and wait for it without blocking (many requests in
 /// flight wait for one token); a blocking caller arriving meanwhile waits for that fetch too.
 /// </summary>
 internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
 {
-    private static readonly TimeSpan FetchBackoff = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromSeconds(1);
 
     private readonly Func<bool, CancellationToken, ValueTask<Temporary<T>>> _fetch;
     private readonly TimeSpan _minTtl;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _lock = new();
     private Temporary<T>? _current;
-    private DateTimeOffset _fetchedAt;
+    private DateTimeOffset _renewAt;
     private Task<Temporary<T>>? _fetching; // the asynchronous callers' fetch in flight
 
     /// <param name="fetch">
     /// Fetches fresh credentials, asynchronously or (false) on the calling thread; throws <see cref="StorageException"/>
     /// when it cannot.
     /// </param>
-    /// <param name="minTtl">The life a credential must have left to be used (five minutes by default).</param>
+    /// <param name="minTtl">The life left at which credentials are renewed (five minutes by default; half of their life where that is less).</param>
     /// <param name="clock">The current time (tests move it).</param>
     public CachedCredential(Func<bool, CancellationToken, ValueTask<Temporary<T>>> fetch, TimeSpan? minTtl = null, Func<DateTimeOffset>? clock = null)
     {
@@ -71,15 +72,18 @@ internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
         Task<Temporary<T>>? fetching;
         lock (_lock)
         {
-            DateTimeOffset now = _clock();
-            if (_current is { } current && Valid(current, now)) return current.Value;
+            if (_current is { } current && _clock() < _renewAt) return current.Value;
             fetching = _fetching;
             if (fetching is null)
             {
-                Temporary<T> fresh = DualMode.Sync(_fetch(false, CancellationToken.None));
-                _current = fresh;
-                _fetchedAt = _clock();
-                return fresh.Value;
+                try
+                {
+                    return Accept(DualMode.Sync(_fetch(false, CancellationToken.None))).Value;
+                }
+                catch (Exception) when (StillWorking() is { } held)
+                {
+                    return held.Value;
+                }
             }
         }
         // The asynchronous callers' fetch, under way: a network request whose completions need the pool's workers, as
@@ -93,7 +97,7 @@ internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
         Task<Temporary<T>> fetching;
         lock (_lock)
         {
-            if (_current is { } current && Valid(current, _clock())) return current.Value;
+            if (_current is { } current && _clock() < _renewAt) return current.Value;
             fetching = _fetching ??= FetchAsync();
         }
         return (await fetching.WaitAsync(cancellationToken).ConfigureAwait(false)).Value;
@@ -106,12 +110,11 @@ internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
             try
             {
                 Temporary<T> fresh = await _fetch(true, CancellationToken.None).ConfigureAwait(false);
-                lock (_lock)
-                {
-                    _current = fresh;
-                    _fetchedAt = _clock();
-                }
-                return fresh;
+                lock (_lock) return Accept(fresh);
+            }
+            catch (Exception) when (StillWorking() is { } held)
+            {
+                return held;
             }
             finally
             {
@@ -120,10 +123,29 @@ internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
         }
     }
 
-    private bool Valid(Temporary<T> current, DateTimeOffset now) =>
-        current.Expires is not { } expires
-        || expires - now > _minTtl
-        || (now - _fetchedAt < FetchBackoff && expires > now);
+    private Temporary<T> Accept(Temporary<T> fresh)
+    {
+        _current = fresh;
+        if (fresh.Expires is not { } expires) _renewAt = DateTimeOffset.MaxValue;
+        else
+        {
+            TimeSpan half = (expires - _clock()) / 2;
+            _renewAt = expires - (half < _minTtl ? half : _minTtl);
+        }
+        return fresh;
+    }
+
+    // After a failed fetch: the credentials held, where they still work; they are then asked for again in a second.
+    private Temporary<T>? StillWorking()
+    {
+        lock (_lock)
+        {
+            DateTimeOffset now = _clock();
+            if (_current is not { Expires: { } expires } || expires <= now) return null;
+            _renewAt = now + RetryAfterFailure < expires ? now + RetryAfterFailure : expires;
+            return _current;
+        }
+    }
 }
 
 /// <summary>
