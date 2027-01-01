@@ -979,6 +979,9 @@ type ScalarFunction =
     /// scale; null on NaN, an infinity or a value beyond its precision, where .NET throws (see NarrowOrNull). Null
     /// stays null. Pure.
     | FloatingToDecimal
+    /// `[value; guard]`: as FloatingToDecimal, null on every row whose guard is not true; on a guarded row a value .NET has a decimal for and the function's type does
+    /// not hold (1e25) fails the query with `QueryErrorKind.Overflow`. See SEMANTICS.md, Guards. It has an effect, as AssertCount. Of the managed engine's plans alone.
+    | CheckedFloatingToDecimal
 
     // --- Custom / Extension Function ---
     | Custom of name: string
@@ -1197,6 +1200,7 @@ type ScalarFunction =
         | ScalarFunction.DecimalProduct -> "decimal_product"
         | ScalarFunction.DecimalQuotient -> "decimal_quotient"
         | ScalarFunction.FloatingToDecimal -> "floating_to_decimal"
+        | ScalarFunction.CheckedFloatingToDecimal -> "checked_floating_to_decimal"
         | ScalarFunction.RequireListed _ -> "require_listed"
         | ScalarFunction.RequirePresent _ -> "require_present"
         | ScalarFunction.FloatOrderKey -> "float_order_key"

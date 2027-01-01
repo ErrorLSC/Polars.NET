@@ -52,7 +52,7 @@ internal sealed partial class ExpressionBinder
                     : Made(e, type, [values, otherwise], target => new LookupOrStep(target, values, otherwise, lookup));
             }
             // Where a guard is not true there is null, and no failure.
-            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast || f.IsRequireListed || f.IsJsonRead || f.IsJsonReadAll || f.IsParsedDecimal) && !IsTrue(guard):
+            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow || f.IsCheckedCast || f.IsRequireListed || f.IsJsonRead || f.IsJsonReadAll || f.IsParsedDecimal || f.IsCheckedFloatingToDecimal) && !IsTrue(guard):
                 return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
             case ScalarExpr.Function { func: { IsRequirePresent: true } required, args: var given } when !IsTrue(given.Last()) && TypeOf(given.Head) is { } present:
                 return Guarded(given.Last(), LogicalType.NewArrow(present), always => ScalarExpr.NewFunction(required, ListModule.OfArray([.. given.SkipLast(1), always]), LogicalType.NewArrow(present)));

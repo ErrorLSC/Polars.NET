@@ -667,7 +667,11 @@ module internal EnumResolution =
                 ScalarExpr.Function(ScalarFunction.DecimalToFloating, [ inner' ], t)
             | LogicalType.Arrow(:? Apache.Arrow.Types.FloatType | :? Apache.Arrow.Types.DoubleType),
               LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type) ->
-                ScalarExpr.Function(ScalarFunction.FloatingToDecimal, [ inner' ], t)
+                // (One the type does not hold is told of by the managed engine, which looks at it on the rows that are reached alone.)
+                if CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack) then
+                    ScalarExpr.Function(ScalarFunction.CheckedFloatingToDecimal, [ inner'; ScalarExprOps.unguarded ], t)
+                else
+                    ScalarExpr.Function(ScalarFunction.FloatingToDecimal, [ inner' ], t)
             // Text as a date, a timestamp or a time: read by the ISO 8601 forms, which a backend does as it can.
             | LogicalType.Arrow(:? Apache.Arrow.Types.StringViewType | :? Apache.Arrow.Types.StringType | :? Apache.Arrow.Types.LargeStringType),
               LogicalType.Arrow(:? Apache.Arrow.Types.Date32Type | :? Apache.Arrow.Types.Time64Type | :? Apache.Arrow.Types.TimestampType)

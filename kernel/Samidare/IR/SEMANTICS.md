@@ -198,7 +198,8 @@ range give MinValue / MaxValue, so `(byte)-2.7` is 0 and `(byte)300.5` is 255. O
 LINQ to Objects reaches a type narrower than `int` through `int` and wraps (`(byte)-2.7` is 254); the provider
 deliberately follows .NET 11. Integer-to-integer narrowing still wraps. The frontend emits this saturation.
 A floating value converted to a decimal is .NET 11's `(decimal)x` rounded half to even at the scale (`FloatingToDecimal`; a
-non-strict `Cast` is made one), null for NaN and where it does not fit. As a `CheckedCast`, SQL's `CAST`, it is the exact
+non-strict `Cast` is made one), null for NaN and where it does not fit. For the managed engine it is made a `CheckedFloatingToDecimal`
+(`[value; guard]`): null where .NET throws, and a number .NET has a decimal for and the type does not hold (1e25) fails the query (`QueryErrorKind.Overflow`). As a `CheckedCast`, SQL's `CAST`, it is the exact
 binary value rounded once, half away from zero (0.125 to two places is 0.13), and fails where it does not fit; SQL's
 `TRY_CAST` (`RescaleOrNull`, of decimals too) rounds alike and gives null there. (The Polars
 backend takes its engine's cast for that one, which multiplies by the power of ten first.)
@@ -348,6 +349,8 @@ The flag is always explicit. A backend never chooses it.
 - a member or method called on a null string;
 - an index out of range (`ListGet`, `SeriesGet`);
 - a text searched that is null, or what is searched for in it (`IndexOf`, `LastIndexOf`, `IndexOfAny`: -1 says that a text was searched and has it not);
+- a part of a text that starts behind its end, and the character at a place it has none at (`"abc".Substring(7)`, `"abc"[3]`); a part that
+  starts within the text and is longer than what is left is what is left, where .NET throws;
 - a key a map lacks (`MapGet`), and every map function of a null map (`MapGet`, `MapContainsKey`, `MapLen`, `MapKeys`,
   `MapValues`);
 - a failed parse (`StrToDate`, `StrToInteger`: digits behind a sign or none, of the base it is given, without white space;

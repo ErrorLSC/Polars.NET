@@ -50,6 +50,15 @@ public class LinqBclTranslationFixesTests
         Assert.Equal([(1, 1, 1), (null, null, null), (null, null, -1), (-1, -1, -1)], found.Select(f => (f.A, f.B, f.C)));
     }
 
+    /// <summary>A part of a text that starts behind its end is none; one that starts within it is what there is of it.</summary>
+    [Fact]
+    public void Substring_Behind_The_End_Is_Null()
+    {
+        using var df = DataFrame.FromRows([new Note("abcd", ""), new Note("abc", ""), new Note("", ""), new Note(null, "")]);
+        var found = df.AsQueryable<Note>().Select(n => new { A = n.Text.Substring(3), B = n.Text.Substring(3, 2), C = (char?)n.Text[3], D = n.Text.Substring(0, 2) }).ToArray();
+        Assert.Equal([("d", "d", 'd', "ab"), ("", null, null, "ab"), (null, null, null, ""), (null, null, null, null)], found.Select(f => (f.A, f.B, f.C, f.D)));
+    }
+
     private record Note(string Text, string Part);
 
     [Fact]

@@ -90,6 +90,8 @@ internal sealed partial class ExpressionBinder
             // (.NET's conversion is null where it has no value; SQL's cast fails.)
             case ScalarExpr.Function { func.IsFloatingToDecimal: true, args: [var value], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } made } } when TypeOf(value) is FloatType or DoubleType:
                 return OfFloating(e, value, made, strict: false, once: false, node);
+            case ScalarExpr.Function { func.IsCheckedFloatingToDecimal: true, args: [var value, var guard], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } made } } when IsTrue(guard) && TypeOf(value) is FloatType or DoubleType:
+                return OfFloating(e, value, made, strict: true, once: false, node);
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var value, var guard], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } made } } when IsTrue(guard) && TypeOf(value) is FloatType or DoubleType:
                 return OfFloating(e, value, made, strict: true, once: true, node);
             case ScalarExpr.Function { func.IsRescaleOrNull: true, args: [var value], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } made } } when TypeOf(value) is { } given && (given is FloatType or DoubleType || IsExact(given)):
@@ -283,7 +285,7 @@ internal sealed partial class ExpressionBinder
         return Failing(e, type, [source.Register], strict, mayFail, digits, node, (target, active, shown) => new DecimalCastStep(target, source.Bound, type, awayFromZero, active, shown));
     }
 
-    /// <summary>Floating values as decimals: as .NET has them, or rounded <paramref name="once"/> as SQL's casts do; where there is none it is null, or fails the query where it is <paramref name="strict"/>.</summary>
+    /// <summary>Floating values as decimals: as .NET has them, or rounded <paramref name="once"/> as SQL's casts do; where there is none it is null, or fails the query where it is <paramref name="strict"/> (of .NET's: where .NET has one).</summary>
     private int OfFloating(ScalarExpr e, ScalarExpr value, Decimal128Type type, bool strict, bool once, string node)
     {
         int numbers = Bind(value, node);

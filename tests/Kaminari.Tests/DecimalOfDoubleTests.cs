@@ -33,6 +33,17 @@ public sealed class DecimalOfDoubleTests
         Assert.Equal([4], rows.AsQuery().Where(static m => (decimal)m.X > 0).Select(static m => m.Id).ToList());
     }
 
+    /// <summary>A number .NET has a decimal for and a decimal(38, 18) does not hold is told of, where it is reached.</summary>
+    [Fact]
+    public void InLinq_WhatTheTypeDoesNotHold_Fails()
+    {
+        Measure[] rows = [new(1, 1e25, 1e22f, null), new(2, 2.5, 1, null), new(3, double.NaN, float.NaN, null), new(4, 7.9228162514264338e28, 1, null)];
+        Assert.StartsWith("1E+25 does not fit Decimal(38, 18) (at most 20 digits before the point", Assert.Throws<OverflowException>(() => rows.AsQuery().Select(static m => (decimal?)m.X).ToList()).Message);
+        Assert.Throws<OverflowException>(() => rows.AsQuery().Select(static m => (decimal?)new decimal(m.F)).ToList());
+        Assert.Equal([-1, 2.5m, null, null], rows.AsQuery().Select(static m => m.Id == 1 ? -1 : (decimal?)m.X).ToList());
+        Assert.Equal([2], rows.AsQuery().Where(static m => m.X < 100 && (decimal)m.X > 0).Select(static m => m.Id).ToList());
+    }
+
     private static List<decimal?> Sql(string sql, params Measure[] rows)
     {
         SqlCatalog catalog = new();

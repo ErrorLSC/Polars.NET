@@ -67,6 +67,17 @@ public sealed class TextFunctionTests
         }
     }
 
+    /// <summary>A part behind the end of a text is none; one that starts within it is what there is of it.</summary>
+    [Fact]
+    public void APartBehindTheEnd_IsNull()
+    {
+        (string? Text, int At)[] rows = [("abc", 1), ("abc", 3), ("abc", 7), ("", 0), (null, 0), ("éb", 1)];
+        Assert.Equal([("bc", "b", 'b', "c"), ("", null, null, "c"), (null, null, null, "c"), ("", null, null, null), (null, null, null, null), ("b", "b", 'b', "")], rows.AsQuery().Select(static x => new
+        {
+            A = (string?)x.Item1!.Substring(x.Item2), B = (string?)x.Item1!.Substring(x.Item2, 1), C = (char?)x.Item1![x.Item2], D = (string?)x.Item1!.Substring(2, x.Item2 + 1),
+        }).ToList().Select(static x => (x.A, x.B, x.C, x.D)));
+    }
+
     /// <summary>-1 is for a text that was searched.</summary>
     [Fact]
     public void AMissingText_IsNotSearched()

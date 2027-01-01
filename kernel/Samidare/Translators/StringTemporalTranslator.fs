@@ -114,6 +114,18 @@ module internal StringTemporalTranslator =
             | Some n -> ScalarExpr.Conditional(atLeastZero n, n, int32 0)
         ScalarExpr.Function(ScalarFunction.Slice, [ text; offset; count ], LogicalTypes.String)
 
+    /// A part of a text, null where it starts behind the text's end (.NET throws). One that is longer than what is left is what is left.
+    let private partWithin (text: ScalarExpr) (start: ScalarExpr) (length: ScalarExpr option) : ScalarExpr =
+        let part = substring text start length
+        let orNull (isBehind: ScalarExpr) = ScalarExpr.Conditional(isBehind, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String), part)
+        match start, length with
+        | ScalarExpr.Literal(LiteralValue.Int32 0), _ -> part
+        // (A part of one character or more that has none.)
+        | _, Some(ScalarExpr.Literal(LiteralValue.Int32 n)) when n > 0 -> orNull (ScalarExpr.Binary(BinaryOp.Eq, part, ScalarExpr.Literal(LiteralValue.String "")))
+        | _ ->
+            let long (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+            orNull (ScalarExpr.Binary(BinaryOp.Gt, long start, long (ScalarExpr.Function(ScalarFunction.LenChars, [ text ], LogicalTypes.UInt32))))
+
     /// Where a text was found, or -1 where it was not; null where one of `operands`, the texts and the numbers the search is given, is (.NET throws).
     let private orAbsent (operands: ScalarExpr list) (found: ScalarExpr) : ScalarExpr =
         let absent = int32 -1
@@ -499,11 +511,11 @@ module internal StringTemporalTranslator =
         | "ToLowerInvariant", [] -> targetS () |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ToLower, [ t ], LogicalTypes.String))
         | "Substring", [ startExpr ] ->
             match targetS (), eval ctx startExpr with
-            | Some t, Some startS -> Some(substring t startS None)
+            | Some t, Some startS -> Some(partWithin t startS None)
             | _ -> None
         | "Substring", [ startExpr; lenExpr ] ->
             match targetS (), eval ctx startExpr, eval ctx lenExpr with
-            | Some t, Some startS, Some lenS -> Some(substring t startS (Some lenS))
+            | Some t, Some startS, Some lenS -> Some(partWithin t startS (Some lenS))
             | _ -> None
 
         // --- Replace ---
@@ -578,7 +590,8 @@ module internal StringTemporalTranslator =
         | "get_Chars", [ idxExpr ] ->
             match targetS (), eval ctx idxExpr with
             | Some t, Some idxS ->
-                Some(substring t idxS (Some(int32 1)))
+                let found = substring t idxS (Some(int32 1))
+                Some(ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, found, ScalarExpr.Literal(LiteralValue.String "")), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String), found))
             | _ -> None
 
         // --- Split ---

@@ -575,7 +575,7 @@ module ScalarExprOps =
     let mapKeysNeverNull (args: ScalarExpr list) : bool = mapKeys args |> List.forall mapKeyNeverNull
 
     /// Whether evaluating the expression may fail the query (SEMANTICS.md, Exceptional cases): a raising function
-    /// (CheckedNarrow, CheckedRescale, CheckedCast, CheckedDivide, RequireListed, RequirePresent, AssertCount, VectorDistance, SeriesCount, MapOfEntries, JsonRead, ParsedDecimal), a `MapOf` one of whose
+    /// (CheckedNarrow, CheckedRescale, CheckedCast, CheckedDivide, RequireListed, RequirePresent, AssertCount, VectorDistance, SeriesCount, MapOfEntries, JsonRead, ParsedDecimal, CheckedFloatingToDecimal), a `MapOf` one of whose
     /// keys may be null, a checked sum, or a user function, which
     /// may throw. Passes never move such an expression to rows its plan position does not reach (below a filter or a join).
     let rec raises (expr: ScalarExpr) : bool =
@@ -593,6 +593,7 @@ module ScalarExprOps =
                               | ScalarFunction.JsonRead _
                               | ScalarFunction.JsonReadAll _
                               | ScalarFunction.ParsedDecimal _
+                              | ScalarFunction.CheckedFloatingToDecimal
                               | ScalarFunction.AssertCount _),
                               _,
                               _)

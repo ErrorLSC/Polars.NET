@@ -350,13 +350,40 @@ internal sealed unsafe class FloatingToDecimalStep(int target, int source, bool 
 {
     protected override int[] Inputs => [source];
 
-    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => isSingle
-        ? DecimalBlocks.FromFloating<float>(worker.Registers[source], type.Precision, type.Scale, once, worker.Scratch, out failed)
-        : DecimalBlocks.FromFloating<double>(worker.Registers[source], type.Precision, type.Scale, once, worker.Scratch, out failed);
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed)
+    {
+        ColumnBlock made = isSingle
+            ? DecimalBlocks.FromFloating<float>(worker.Registers[source], type.Precision, type.Scale, once, worker.Scratch, out failed)
+            : DecimalBlocks.FromFloating<double>(worker.Registers[source], type.Precision, type.Scale, once, worker.Scratch, out failed);
+        return failed == null || once || !MayFail ? made : isSingle ? NullBeyondDotNets<float>(made, worker, ref failed) : NullBeyondDotNets<double>(made, worker, ref failed);
+    }
 
-    protected override Exception Error(string message) => new InvalidCastException(message);
+    // What .NET has no decimal for (a NaN, 2^96 and above) is null; what is left of the failed ones is a number the type does not hold.
+    private ColumnBlock NullBeyondDotNets<T>(in ColumnBlock made, Worker worker, ref ulong* failed) where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        ColumnBlock flat = BlockKernels.Flatten(worker.Registers[source], StorageTypes.Of<T>(), worker.Scratch);
+        int words = Masks.Words(flat.Length);
+        ulong* beyond = worker.Scratch.RentPointer<ulong>(words); // every word is written
+        bool any = false;
+        for (int w = 0; w < words; w++)
+        {
+            beyond[w] = 0;
+            for (ulong rows = failed[w]; rows != 0; rows &= rows - 1)
+            {
+                int bit = BitOperations.TrailingZeroCount(rows);
+                if (!(double.CreateChecked(T.Abs(((T*)flat.Values)[(w << 6) + bit])) < 79228162514264337593543950336d)) beyond[w] |= 1UL << bit;
+            }
+            failed[w] &= ~beyond[w];
+            any |= failed[w] != 0;
+        }
+        if (!any) failed = null;
+        return DecimalBlocks.Without(made, beyond, worker.Scratch);
+    }
 
-    protected override string Failure(Worker worker, int row) => $"{Text(worker, source, 0, row)} does not fit Decimal({type.Precision}, {type.Scale}) (TRY_CAST gives null instead)";
+    protected override Exception Error(string message) => once ? new InvalidCastException(message) : new OverflowException(message);
+
+    protected override string Failure(Worker worker, int row) =>
+        $"{Text(worker, source, 0, row)} does not fit Decimal({type.Precision}, {type.Scale}) ({(once ? "TRY_CAST gives null instead" : $"at most {type.Precision - type.Scale} digits before the point: leave it a double, or scale it down first")})";
 }
 
 /// <summary>

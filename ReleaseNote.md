@@ -36,6 +36,7 @@
 
 ### Fixed
 
+* A member of an enum based on `long` or `ulong` whose value is beyond 32 bits was read wrongly from a column of numbers (`1L << 40` as 0).
 * A null within a list or a map read as a type that holds none (`int[]`, `List<double>`, `Dictionary<string, int>`) fails with an error that names the column and the row, as a null in a plain column does. It was read as 0 without a word. Read the values as nullable (`int?[]`) to receive nulls.
 * The row named for a null in an object within a list is the row of the frame; it was the place of the object among those of all lists.
 * Arrow columns of decimal32 and decimal64 are read as decimals by the typed readers and by `ArrowToDbStream`: they were taken for binaries, or read as nulls. A fixed-size binary column of another width than 16 bytes is given as `byte[]`; it was taken for a `Guid`, and reading it failed.
@@ -97,6 +98,7 @@ The options of the writers were put in order; code that writes files with `Kamin
 
 ### Changed
 
+* `x.Name.Substring(7)`, `x.Name.Substring(7, 1)` and `x.Name[7]` of a text that ends before that place are null, where .NET throws. They gave the empty text. A part that starts within the text and asks for more than is left still gives what is left.
 * `IndexOf`, `LastIndexOf` and `IndexOfAny` of a text that is null, or for one that is, give null. They gave -1, as for a text that was searched and has it not. .NET throws there; `(int?)x.Note.IndexOf("a")` receives the null.
 * `Math.Max(a, b)` and `Math.Min(a, b)` with a null on either side (the missing side of a left join) give null. One in the first place was passed over.
 * `First(predicate)`, `Last(predicate)`, `Single` and `SingleOrDefault` of a list column are computed by the engine. Where .NET throws for a row (no such item, or several), the row is null, as with `First()`; the whole query failed.
