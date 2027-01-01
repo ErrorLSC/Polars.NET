@@ -4,6 +4,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files;
@@ -95,6 +96,31 @@ internal sealed class DeletedRows(string dataFile) : IDisposable
     }
 
     public void Dispose() => _positions.Dispose();
+}
+
+/// <summary>The rows deleted of several data files, by the files' paths as the manifests name them; disposing it disposes them.</summary>
+internal sealed class DeletedRowsByFile() : Dictionary<string, DeletedRows>(StringComparer.Ordinal), IDisposable
+{
+    /// <summary>Adds rows, each by its data file's path and its position there.</summary>
+    /// <param name="paths">The paths: texts or binaries.</param>
+    /// <param name="positions">The positions, as many.</param>
+    public void Add(IArrowArray paths, ReadOnlySpan<long> positions)
+    {
+        // The rows come file by file (mostly): a path is made a string only where it changes.
+        for (int start = 0, end; start < paths.Length; start = end)
+        {
+            ReadOnlySpan<byte> path = ArrowBytes.Of(paths, start);
+            for (end = start + 1; end < paths.Length && ArrowBytes.Of(paths, end).SequenceEqual(path);) end++;
+            string name = Encoding.UTF8.GetString(path);
+            if (!TryGetValue(name, out DeletedRows? rows)) this[name] = rows = new(name);
+            rows.Add(positions[start..end]);
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (DeletedRows rows in Values) rows.Dispose();
+    }
 }
 
 /// <summary>

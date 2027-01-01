@@ -14,7 +14,9 @@ entries of data files; and the commit that makes them the table's.
 | Whether rows go into a table's columns; batches converted to them | `ColumnFit.CheckNames`, `CheckFits`, `NeedsReshape`; `ColumnFit.Reshaper` |
 | The entry of a data file, with its metrics | `DataFileMetrics.Of`, `OrcDataFiles.Of`, `AvroDataFiles.Of`, by the table's `MetricsConfig` |
 | Format, codec and sizes of a table's files | `WriteSettings` |
-| Rows deleted by position | `PositionDeleteFiles.Write` (format version 2), `DeletionVectorFiles.WriteAsync` (3) |
+| Rows deleted by position, as the table takes them | `DeletedRowFiles.WriteAsync`, from `DeletedRowsByFile`; one file by `PositionDeleteFiles.Write` (format version 2), `DeletionVectorFiles.WriteAsync` (3) |
+| The snapshot of a delete, an update or a merge; whether it is merge-on-read | `RowLevelChange`: `Append`, `Overwrite`, `Remove`, `Delta`; `IsMergeOnRead` |
+| A change whose files are made from rows read: planned, committed, planned again on a conflict | `PlannedCommit.RunAsync` |
 | A snapshot of an operation Java's library has | a `SnapshotOperation`, then its `CommitAsync` |
 | A snapshot with rules of its own | a `SnapshotChange`, then `SnapshotProducer.CommitAsync` |
 | A snapshot applied to `main` | `CherryPick.RunAsync` |
@@ -26,6 +28,8 @@ entries of data files; and the commit that makes them the table's.
 |---|---|
 | `SnapshotProducer.cs` | `SnapshotProducer`: a snapshot made and committed, again when another writer was first; `SnapshotChange`: what it adds and removes, and what conflicts with it. |
 | `SnapshotOperations.cs` | `SnapshotOperation` and its kinds: `AppendFiles`, `OverwriteFiles`, `DeleteFiles`, `ReplacePartitions`, `RowDelta`; `IsolationLevel`. |
+| `RowLevelChange.cs` | `RowLevelChange`: the operations a row-level change may end in, with its isolation level, filter, branch and id; the mode its command is made in. |
+| `PlannedCommit.cs` | `PlannedCommit`: the loop around a plan and its commit, and the removal of files that did not become the table's. |
 | `CommitValidation.cs` | `CommitValidation`: whether what other writers committed meanwhile conflicts with a change. |
 | `CherryPick.cs` | `CherryPick`; `Wap`: the summary members of write-audit-publish. |
 | `TableChange.cs` | `TableChange`: a commit as `TableUpdate`s and the `TableRequirement`s it was made for, in the REST catalog's terms. |
@@ -40,7 +44,8 @@ entries of data files; and the commit that makes them the table's.
 | `RowIds.cs` | `RowIds`: the first row ids of a snapshot and its manifests. |
 | `DataFileMetrics.cs` | `DataFileMetrics`: an entry from a Parquet footer; `MetricsConfig`, `MetricsMode`: which columns get metrics; `AvroDataFiles`. |
 | `OrcDataFiles.cs` | `OrcDataFiles`: an entry from an ORC file's statistics. |
-| `PositionDeleteFiles.cs` | `PositionDeleteFiles`, `DeletedRows`: position delete files, and which data file one is of. |
+| `DeletedRowFiles.cs` | `DeletedRowFiles`: the delete files of the rows a change deletes, by the table's format version and granularity, and those they replace. |
+| `PositionDeleteFiles.cs` | `PositionDeleteFiles`, `DeletedRows`, `DeletedRowsByFile`: position delete files, and which data file one is of. |
 | `DeletionVectorFiles.cs` | `DeletionVectorFiles`: deletion vectors in Puffin files. |
 | `NewTables.cs` | `NewTables`, `NewPartitionField`: ids, partition spec, format version and properties of a new table; whether a table that is there is the one defined; which transforms apply to which types. |
 | `SortOrders.cs` | `SortOrders`, `NewSortField`: sort orders checked, compared, numbered; whether this kernel sorts by one. |
@@ -59,7 +64,8 @@ entries of data files; and the commit that makes them the table's.
 * **What is chosen is chosen again.** `SnapshotChange.Removes` is a question asked of the table as each attempt finds it, not
   a list; `Required` and `RequiredDeletes` make a file that is gone a conflict.
 * **Lost is not a conflict.** A lost commit is made again here, up to the table's retries. A conflict
-  (`IcebergCommitConflictException`) is thrown to the caller, whose files were made from rows that changed.
+  (`IcebergCommitConflictException`) is thrown to the caller, whose files were made from rows that changed: `PlannedCommit` plans
+  them again. Each has the table's retries for itself.
 * **Entries carry no sequence number when added**: readers take the manifest's. A rewrite that must keep an older one sets
   `SnapshotChange.AddedDataSequenceNumber`.
 * **A file keeps its own partition spec**: one manifest per spec, also for the files of one commit.

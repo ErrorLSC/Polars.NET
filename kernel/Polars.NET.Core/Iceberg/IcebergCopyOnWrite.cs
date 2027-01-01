@@ -86,55 +86,26 @@ internal static class IcebergCopyOnWrite
     public static async ValueTask<Snapshot?> ReplaceRowsAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate,
         IReadOnlyList<ContentFile> added, bool overwrite, bool async, CancellationToken cancellationToken, TableChange? schemaChange = null, string branch = "main", string? wapId = null)
     {
-        for (int attempt = 1; ; attempt++)
-        {
-            TableMetadata m = target.Metadata;
-            List<ContentFile> rewritten = [];
-            try
-            {
-                SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
-                if (operation is null) return null;
-                TableLocations locations = TableLocations.Of(m);
-                return await operation.CommitAsync(target, (await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false)), locations, async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
-            {
-                // Made again on the table as the other writer left it: these rewrites are not the table's.
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, rewritten, async).ConfigureAwait(false);
-                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
-            {
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, rewritten, async).ConfigureAwait(false);
-                throw;
-            }
+        return await PlannedCommit.RunAsync(target, t.FilesAsync, (m, written) => EngineWork.RunAsync(token => Plan(m, written, token), async, cancellationToken), async, cancellationToken)
+            .ConfigureAwait(false);
 
-            // The engine's part: the files found, those holding rows kept written again; null when nothing changes.
-            SnapshotOperation? Plan(CancellationToken token)
-            {
-                PlannedScans? scans = Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(m, branch, target.Name) is { } snapshot ? new PlannedScans(t, m, snapshot, branch) : null;
-                Found found = scans is null ? Found.None : Find(scans, predicate);
-                if (found.Whole.Count + found.Partial.Count == 0 && added.Count == 0 && schemaChange is null) return null;
-                token.ThrowIfCancellationRequested();
-                if (found.Partial.Count > 0)
-                    rewritten = IcebergKernelWrite.WriteDataFiles(t, m, KeptRows(scans!, found.Partial, predicate), null, token, lineage: IcebergRowLineage.Kept(m));
-                HashSet<string> removed = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
-                IsolationLevel isolation = Isolation.Of(m.Properties, "delete");
-                return overwrite || rewritten.Count > 0 || added.Count > 0
-                    ? new OverwriteFiles
-                    {
-                        Added = [.. added, .. rewritten], Removed = removed, BaseSnapshotId = scans?.Snapshot?.SnapshotId, ConflictDetectionFilter = found.Pushed,
-                        Isolation = isolation, SchemaChange = schemaChange, Branch = branch, WapId = wapId,
-                        // An overwrite by a predicate takes the delete files of the partitions it takes whole, as Java's by a row
-                        // filter; a delete that writes files again keeps them (Java's copy-on-write delete names its files).
-                        RowFilter = overwrite ? RowFilter.Of(m, found.KeptPushed) : null,
-                    }
-                    : new DeleteFiles
-                    {
-                        Removed = removed, RowFilter = RowFilter.Of(m, found.KeptPushed), BaseSnapshotId = scans?.Snapshot?.SnapshotId,
-                        ConflictDetectionFilter = found.Pushed, Isolation = isolation, Branch = branch, WapId = wapId,
-                    };
-            }
+        // The engine's part: the files found, those holding rows kept written again; null when nothing changes.
+        SnapshotChange? Plan(TableMetadata m, List<ContentFile> written, CancellationToken token)
+        {
+            PlannedScans? scans = SnapshotProducer.Head(m, branch, target.Name) is { } snapshot ? new PlannedScans(t, m, snapshot, branch) : null;
+            Found found = scans is null ? Found.None : Find(scans, predicate);
+            if (found.Whole.Count + found.Partial.Count == 0 && added.Count == 0 && schemaChange is null) return null;
+            token.ThrowIfCancellationRequested();
+            if (found.Partial.Count > 0)
+                written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, KeptRows(scans!, found.Partial, predicate), null, token, lineage: IcebergRowLineage.Kept(m)));
+            HashSet<string> removed = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
+            RowLevelChange change = new(m, RowLevelCommand.Delete, scans?.Snapshot?.SnapshotId, found.Pushed) { SchemaChange = schemaChange, Branch = branch, WapId = wapId };
+            // An overwrite by a predicate takes the delete files of the partitions it takes whole, as Java's by a row filter; a
+            // delete that writes files again keeps them (Java's copy-on-write delete names its files).
+            SnapshotOperation operation = overwrite || written.Count > 0 || added.Count > 0
+                ? change.Overwrite([.. added, .. written], removed, overwrite ? RowFilter.Of(m, found.KeptPushed) : null)
+                : change.Remove(removed, RowFilter.Of(m, found.KeptPushed));
+            return operation.ChangeFor(m);
         }
     }
 

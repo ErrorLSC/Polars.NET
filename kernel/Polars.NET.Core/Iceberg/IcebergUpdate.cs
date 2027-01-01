@@ -1,3 +1,4 @@
+using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
@@ -37,88 +38,55 @@ internal static class IcebergUpdate
     public static async ValueTask<Snapshot?> UpdateAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<MergeAssignment> set,
         bool async, CancellationToken cancellationToken, string branch = "main", string? wapId = null)
     {
-        for (int attempt = 1; ; attempt++)
+        return await PlannedCommit.RunAsync(target, t.FilesAsync, async (m, written) =>
         {
-            TableMetadata m = target.Metadata;
-            if (Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(m, branch, target.Name) is not { } snapshot) return null;
+            if (SnapshotProducer.Head(m, branch, target.Name) is not { } snapshot) return null;
             Check(m.CurrentSchema, set, t.Location);
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false);
-            IsolationLevel isolation = Isolation.Of(m.Properties, "update");
-            List<ContentFile> written = [];
-            Dictionary<string, DeletedRows> positions = [];
-            try
+            return await EngineWork.RunAsync(token => Plan(m, snapshot, locations, store, written, token), async, cancellationToken).ConfigureAwait(false);
+        }, async, cancellationToken).ConfigureAwait(false);
+
+        // The engine's part: the rows found and the files written; null when no row matches.
+        SnapshotChange? Plan(TableMetadata m, Snapshot snapshot, TableLocations locations, IWritableFileSystem store, List<ContentFile> written, CancellationToken token)
+        {
+            var scans = new PlannedScans(t, m, snapshot, branch);
+            bool lineage = IcebergRowLineage.Kept(m);
+            if (!RowLevelChange.IsMergeOnRead(m, RowLevelCommand.Update, t.Location))
             {
-                SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
-                if (operation is null) return null;
-                return await operation.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
-            {
-                // Made again on the table as the other writer left it: these files are not the table's.
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
-                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
-            {
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
-                throw;
-            }
-            finally
-            {
-                foreach (DeletedRows rows in positions.Values) rows.Dispose();
+                // Every file holding a matching row, written again: its rows, those matching updated.
+                IcebergCopyOnWrite.Found found = IcebergCopyOnWrite.Find(scans, predicate);
+                HashSet<string> files = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
+                if (files.Count == 0) return null;
+                token.ThrowIfCancellationRequested();
+                // Rows updated keep their ids (their sequence numbers the commit's), the others their lineage as it is.
+                LazyFrameHandle rows = PolarsWrapper.LazySelect(scans.Rows(files, lineage: lineage),
+                    [.. Updated(m.CurrentSchema, set, Matches(predicate)), .. IcebergRowLineage.Carried(m, Matches(predicate))]);
+                written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, rows, null, token, lineage: lineage));
+                return Change(found.Pushed).Overwrite([.. written], files).ChangeFor(m);
             }
 
-            // The engine's part: the rows found and the files written (each noted in written as soon as it is); null
-            // when no row matches.
-            SnapshotOperation? Plan(CancellationToken token)
-            {
-                var scans = new PlannedScans(t, m, snapshot, branch);
-                if (!IcebergRowLevel.MergeOnRead(m, t.Location, "update"))
-                {
-                    // Every file holding a matching row, written again: its rows, those matching updated.
-                    IcebergCopyOnWrite.Found found = IcebergCopyOnWrite.Find(scans, predicate);
-                    HashSet<string> files = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
-                    if (files.Count == 0) return null;
-                    token.ThrowIfCancellationRequested();
-                    // Rows updated keep their ids (their sequence numbers the commit's), the others their lineage as it is.
-                    LazyFrameHandle rows = PolarsWrapper.LazySelect(scans.Rows(files, lineage: IcebergRowLineage.Kept(m)),
-                        [.. Updated(m.CurrentSchema, set, Matches(predicate)), .. IcebergRowLineage.Carried(m, Matches(predicate))]);
-                    written = IcebergKernelWrite.WriteDataFiles(t, m, rows, null, token, lineage: IcebergRowLineage.Kept(m));
-                    return new OverwriteFiles
-                    {
-                        Added = written, Removed = files, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = found.Pushed, Isolation = isolation,
-                        Branch = branch, WapId = wapId,
-                    };
-                }
+            // The matching rows: their positions deleted, their updated values written as new rows.
+            IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
+            if (candidates.Files.Count == 0) return null;
+            HashSet<string> candidateFiles = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal);
+            using DeletedRowsByFile positions = IcebergMergeOnRead.Positions(scans, candidateFiles, predicate);
+            if (positions.Count == 0) return null;
+            token.ThrowIfCancellationRequested();
+            // A column of the rows goes along: a selection of literals alone (every column set to one) would make one row.
+            // Each updated row keeps its id (its sequence number the commit's).
+            LazyFrameHandle updatedRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
+                    PolarsWrapper.LazyFilter(scans.Rows(candidateFiles, paths: true, lineage: lineage), PolarsWrapper.CloneExpr(predicate)),
+                    [.. Updated(m.CurrentSchema, set, null), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(PlannedScans.FileColumn)]),
+                [.. m.CurrentSchema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
+            List<ContentFile> updated = IcebergKernelWrite.WriteDataFiles(t, m, updatedRows, null, token, lineage: lineage);
+            written.AddRange(updated);
+            token.ThrowIfCancellationRequested();
+            DeletedRowFiles deletes = IcebergMergeOnRead.WriteDeleteFiles(t, m, locations, store, candidates.Files, positions);
+            written.AddRange(deletes.Files);
+            return Change(candidates.Pushed).Delta(updated, deletes).ChangeFor(m);
 
-                // The matching rows: their positions deleted, their updated values written as new rows.
-                IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
-                if (candidates.Files.Count == 0) return null;
-                HashSet<string> candidateFiles = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal);
-                positions = IcebergMergeOnRead.Positions(scans, candidateFiles, predicate);
-                if (positions.Count == 0) return null;
-                token.ThrowIfCancellationRequested();
-                // A column of the rows goes along: a selection of literals alone (every column set to one) would make one row.
-                // Each updated row keeps its id (its sequence number the commit's).
-                bool lineage = IcebergRowLineage.Kept(m);
-                LazyFrameHandle updatedRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
-                        PolarsWrapper.LazyFilter(scans.Rows(candidateFiles, paths: true, lineage: lineage), PolarsWrapper.CloneExpr(predicate)),
-                        [.. Updated(m.CurrentSchema, set, null), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(PlannedScans.FileColumn)]),
-                    [.. m.CurrentSchema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
-                List<ContentFile> updated = IcebergKernelWrite.WriteDataFiles(t, m, updatedRows, null, token, lineage: lineage);
-                written = [.. updated];
-                token.ThrowIfCancellationRequested();
-                HashSet<string> merged = new(StringComparer.Ordinal);
-                List<ContentFile> deletes = IcebergMergeOnRead.WriteDeleteFiles(t, m, locations, store, candidates.Files, positions, merged);
-                written.AddRange(deletes);
-                return new RowDelta
-                {
-                    AddedRows = updated, AddedDeletes = deletes, RemovedDeletes = merged,
-                    ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal), Command = RowLevelCommand.Update,
-                    BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation, Branch = branch, WapId = wapId,
-                };
-            }
+            RowLevelChange Change(ScalarExpr? pushed) => new(m, RowLevelCommand.Update, snapshot.SnapshotId, pushed) { Branch = branch, WapId = wapId };
         }
     }
 

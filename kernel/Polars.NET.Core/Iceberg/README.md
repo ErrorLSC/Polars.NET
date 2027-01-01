@@ -27,9 +27,9 @@ commit. Tables are found at a path or through a REST catalog. The C# and F# APIs
 | `IcebergWriteColumns.cs` | Rows and a table's columns: aligned by name and cast where Seseragi's `ColumnFit` lets them, types of Polars and Iceberg each way, write defaults as literals. |
 | `IcebergWriteSettings.cs` | The Parquet codec of Seseragi's `WriteSettings` as Polars' enum and the sink's options. |
 | `IcebergSortKeys.cs` | The table's sort order, or a Z-order curve, as a sort of Polars. |
-| `IcebergRowLevel.cs` | Which mode a change is made in, the candidates of a predicate; `PlannedScans`: the scans of one snapshot, planned once. |
+| `IcebergRowLevel.cs` | A delete in the table's mode, the candidates of a predicate; `PlannedScans`: the scans of one snapshot, planned once. |
 | `IcebergCopyOnWrite.cs` | Files whose rows all match removed, those with some written again without them; `overwriteWhere`. |
-| `IcebergMergeOnRead.cs` | Deleted rows as position delete files (format version 2) or deletion vectors (3). |
+| `IcebergMergeOnRead.cs` | The places of deleted rows found, for Seseragi's `DeletedRowFiles` to write. |
 | `IcebergUpdate.cs`, `IcebergMerge.cs` | UPDATE and MERGE in either mode; MERGE by the clauses and the join of [`Merging/`](../Merging/README.md). |
 | `IcebergRowLineage.cs` | The row ids and sequence numbers that rows written again carry. |
 | `IcebergMaintenance.cs` | Maintenance at a path, and its bodies over any commit target. |
@@ -42,8 +42,8 @@ commit. Tables are found at a path or through a REST catalog. The C# and F# APIs
 
 * **One body for paths and catalogs.** An operation takes the storage (`IcebergTableFiles`) and the table it commits to
   (`ICommitTarget`: a `PathTarget` or a `RestTarget`). What opens them differs, the rest does not.
-* **Plan, then commit.** Row-level changes and compaction find rows and write files as `EngineWork`, and give back one
-  operation to commit. A conflict deletes those files and plans again over the table as it is then. Commits without a conflict are repeated by the kernel.
+* **Plan, then commit.** Row-level changes and compaction are plans given to Seseragi's `PlannedCommit`: they find rows and
+  write files as `EngineWork`, note each file they write, and give back one change to commit. A conflict deletes those files and plans again over the table as it is then.
 * **`IcebergCommitStateUnknownException` leaves the files**: the commit may have landed. Any other failure deletes them.
 * **Names match exactly**, columns of a source and of an assignment too, unlike in Delta. Columns the table lacks are refused, not added, unless the schema may evolve.
 * **Values are never changed on the way in**: a type is cast only where each value stays what it is, the rest is refused by column. UPDATE and MERGE cast what they assign, and fail on a value that does not fit.

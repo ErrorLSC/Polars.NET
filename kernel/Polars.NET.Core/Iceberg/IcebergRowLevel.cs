@@ -41,26 +41,9 @@ internal static class IcebergRowLevel
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public static ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
         CancellationToken cancellationToken, string branch = "main", string? wapId = null) =>
-        MergeOnRead(target.Metadata, t.Location, "delete")
+        RowLevelChange.IsMergeOnRead(target.Metadata, RowLevelCommand.Delete, t.Location)
             ? IcebergMergeOnRead.DeleteAsync(t, target, predicate, async, cancellationToken, branch, wapId)
             : IcebergCopyOnWrite.ReplaceRowsAsync(t, target, predicate, [], overwrite: false, async, cancellationToken, branch: branch, wapId: wapId);
-
-    /// <summary>
-    /// Whether the table's row-level <paramref name="operation"/>s (<c>delete</c>, <c>update</c>, <c>merge</c>) are
-    /// merge-on-read (<c>write.OPERATION.mode</c>; copy-on-write by default).
-    /// </summary>
-    /// <exception cref="IcebergException">The property names neither mode.</exception>
-    internal static bool MergeOnRead(TableMetadata m, string location, string operation)
-    {
-        string property = $"write.{operation}.mode";
-        if (!m.Properties.TryGetValue(property, out string? mode)) return false;
-        return mode.Trim().ToLowerInvariant() switch
-        {
-            "copy-on-write" => false,
-            "merge-on-read" => true,
-            _ => throw new IcebergException($"The table at {location} has {property} '{mode}', which is no mode: set it to copy-on-write or merge-on-read."),
-        };
-    }
 
     /// <summary>
     /// The candidates of <paramref name="predicate"/> (not consumed) in the scans' snapshot: the files a scan the engine

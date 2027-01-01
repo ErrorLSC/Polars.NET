@@ -402,7 +402,7 @@ public static class IcebergKernelWrite
         }
         catch (Exception e) when (e is not IcebergCommitStateUnknownException)
         {
-            await DeleteDataFilesAsync(t, m, files, async).ConfigureAwait(false);
+            await PlannedCommit.DeleteAsync(m, t.FilesAsync, files, async).ConfigureAwait(false);
             throw;
         }
     }
@@ -556,15 +556,6 @@ public static class IcebergKernelWrite
             lock (locationOf) locationOf[relative] = at;
             return relative;
         }
-    }
-
-    /// <summary>Removes data files this write made (they are not the table's); not cancelled: they go whatever stopped the write.</summary>
-    internal static async ValueTask DeleteDataFilesAsync(IcebergTableFiles t, TableMetadata m, IEnumerable<ContentFile> files, bool async)
-    {
-        TableLocations locations = TableLocations.Of(m);
-        IWritableFileSystem store = await t.FilesAsync(locations, async, default).ConfigureAwait(false);
-        foreach (ContentFile file in files)
-            await store.DeleteAsync(locations.Relative(file.FilePath), async, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>The last column of rows written with overwriteWhere: whether the row matches it.</summary>

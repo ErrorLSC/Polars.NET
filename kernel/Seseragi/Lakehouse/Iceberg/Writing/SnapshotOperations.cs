@@ -41,6 +41,9 @@ internal abstract class SnapshotOperation
     /// <summary>What the snapshot changes, as the producer commits it, for the table as <paramref name="m"/> describes it.</summary>
     internal abstract SnapshotChange Change(TableMetadata m);
 
+    /// <summary>The same with its schema change, branch and write-audit-publish id: what <see cref="SnapshotProducer"/> commits.</summary>
+    internal SnapshotChange ChangeFor(TableMetadata m) => Change(m) with { SchemaChange = SchemaChange, Branch = Branch, WapId = WapId };
+
     /// <summary>A schema change committed with the snapshot (a write that evolves the schema); null: none.</summary>
     public TableChange? SchemaChange { get; init; }
 
@@ -57,12 +60,12 @@ internal abstract class SnapshotOperation
     /// <exception cref="IcebergCommitConflictException">Another writer's commit conflicts with the operation: it is to be
     /// made again on the table as it is now.</exception>
     public Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations) =>
-        SnapshotProducer.Commit(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange, Branch = Branch, WapId = WapId });
+        SnapshotProducer.Commit(target, files, locations, ChangeFor(target.Metadata));
 
     /// <inheritdoc cref="Commit"/>
     public ValueTask<Snapshot> CommitAsync(ICommitTarget target, IWritableFileSystem files, TableLocations locations, bool async,
         CancellationToken cancellationToken) =>
-        SnapshotProducer.CommitAsync(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange, Branch = Branch, WapId = WapId }, async, cancellationToken);
+        SnapshotProducer.CommitAsync(target, files, locations, ChangeFor(target.Metadata), async, cancellationToken);
 
     /// <summary>
     /// With serializable isolation, whether a data file another writer added may hold a row the operation is for, by the

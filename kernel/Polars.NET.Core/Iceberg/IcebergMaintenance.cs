@@ -167,61 +167,40 @@ internal static class IcebergMaintenance
     internal static async ValueTask<Snapshot?> RewriteDataFilesAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle? where, IReadOnlyList<string>? zOrderBy, bool async,
         CancellationToken cancellationToken)
     {
-        for (int attempt = 1; ; attempt++)
+        return await PlannedCommit.RunAsync(target, t.FilesAsync, (m, written) => EngineWork.RunAsync(token => Plan(m, written, token), async, cancellationToken), async, cancellationToken)
+            .ConfigureAwait(false);
+
+        // The engine's part: the groups planned, their rows written again; null when nothing is rewritten.
+        SnapshotChange? Plan(TableMetadata m, List<ContentFile> written, CancellationToken token)
         {
-            TableMetadata m = target.Metadata;
             if (m.FormatVersion is not (2 or 3))
                 throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting data files writes version 2 and 3 tables only.");
-            List<ContentFile> written = [];
-            try
+            if (m.CurrentSnapshot is not { } start) return null;
+            var scans = new PlannedScans(t, m, start);
+            IReadOnlyList<ScanTask> all = scans.Plan(PolarsWrapper.Lit(true), null).Tasks, chosen = all;
+            if (where is not null)
             {
-                SnapshotChange? change = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
-                if (change is null) return null;
-                TableLocations locations = TableLocations.Of(m);
-                return await SnapshotProducer.CommitAsync(target, (await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false)), locations, change, async, cancellationToken).ConfigureAwait(false);
+                (chosen, ScalarExpr? pushed) = scans.Plan(PolarsWrapper.CloneExpr(where), null);
+                if (pushed is null)
+                    throw new IcebergException($"The predicate a rewrite of the table {target.Name} was given cannot choose its data files by their partition "
+                                               + "values and metrics: give one over the table's columns that a scan can filter files by (comparisons, IN, "
+                                               + "IS NULL, AND, OR).");
             }
-            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
-            {
-                // Made again on the table as the other writer left it: these files are not the table's.
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
-                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
-            {
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
-                throw;
-            }
-
-            // The engine's part: the groups planned, their rows written again; null when nothing is rewritten.
-            SnapshotChange? Plan(CancellationToken token)
-            {
-                if (m.CurrentSnapshot is not { } start) return null;
-                var scans = new PlannedScans(t, m, start);
-                IReadOnlyList<ScanTask> all = scans.Plan(PolarsWrapper.Lit(true), null).Tasks, chosen = all;
-                if (where is not null)
-                {
-                    (chosen, ScalarExpr? pushed) = scans.Plan(PolarsWrapper.CloneExpr(where), null);
-                    if (pushed is null)
-                        throw new IcebergException($"The predicate a rewrite of the table {target.Name} was given cannot choose its data files by their partition "
-                                                   + "values and metrics: give one over the table's columns that a scan can filter files by (comparisons, IN, "
-                                                   + "IS NULL, AND, OR).");
-                }
-                IReadOnlyList<ZOrderColumn>? zOrder = zOrderBy is null ? null : ZOrdering.Columns(m, zOrderBy, $"The table {target.Name} was not compacted: ");
-                List<RewriteGroup> groups = Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Plan(m, chosen,
-                    (long)Math.Min(WriteSettings.TargetFileSize(m.Properties), long.MaxValue), everyFile: zOrder is not null);
-                if (groups.Count == 0) return null;
-                // Row lineage (v3): every row keeps its id and sequence number, written out (Spark's rewrite_data_files).
-                bool lineage = IcebergRowLineage.Kept(m);
-                // Small groups written several at once (RewriteGroups.Window), their files taken in the groups' order; when
-                // one fails, the files of those written meanwhile are the rewrite's too (deleted with the rest).
-                foreach (List<ContentFile> files in OrderedParallel.Map(groups, group =>
-                         {
-                             token.ThrowIfCancellationRequested();
-                             return IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths, lineage: lineage), null, token, (ulong)group.FileSize, lineage, zOrder);
-                         }, RewriteGroups.Window(groups.Select(static g => g.InputBytes)), written.AddRange))
-                    written.AddRange(files);
-                return Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Change(start, all, groups, written);
-            }
+            IReadOnlyList<ZOrderColumn>? zOrder = zOrderBy is null ? null : ZOrdering.Columns(m, zOrderBy, $"The table {target.Name} was not compacted: ");
+            List<RewriteGroup> groups = Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Plan(m, chosen,
+                (long)Math.Min(WriteSettings.TargetFileSize(m.Properties), long.MaxValue), everyFile: zOrder is not null);
+            if (groups.Count == 0) return null;
+            // Row lineage (v3): every row keeps its id and sequence number, written out (Spark's rewrite_data_files).
+            bool lineage = IcebergRowLineage.Kept(m);
+            // Small groups written several at once (RewriteGroups.Window), their files taken in the groups' order; when
+            // one fails, the files of those written meanwhile are the rewrite's too (deleted with the rest).
+            foreach (List<ContentFile> files in OrderedParallel.Map(groups, group =>
+                     {
+                         token.ThrowIfCancellationRequested();
+                         return IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths, lineage: lineage), null, token, (ulong)group.FileSize, lineage, zOrder);
+                     }, RewriteGroups.Window(groups.Select(static g => g.InputBytes)), written.AddRange))
+                written.AddRange(files);
+            return Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Change(start, all, groups, written);
         }
     }
 

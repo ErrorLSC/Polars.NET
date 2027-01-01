@@ -67,129 +67,100 @@ internal static class IcebergMerge
         HashSet<string> evolving = canEvolve ? MergeEvolution.Columns(clauses, sourceColumns) : [];
         // Counted by each attempt's plan: those of the attempt committed are given.
         MergeRowCounts counts = MergeRowCounts.None;
-        for (int attempt = 1; ; attempt++)
+        await PlannedCommit.RunAsync(target, t.FilesAsync, async (table, written) =>
         {
-            TableMetadata m = target.Metadata;
             // The schema evolved first (committed with the merge): the table read and the files written by the new one.
-            TableChange? evolution = null;
-            if (evolving.Count > 0)
-            {
-                IcebergStruct columns;
-                using (SchemaHandle sourceSchema = PolarsWrapper.GetDataFrameSchema(source)) columns = IcebergWriteColumns.Columns(sourceSchema);
-                columns = new IcebergStruct([.. columns.Fields.Where(f => evolving.Contains(f.Name))]);
-                List<TableEdit> edits = WriteEvolution.Edits(m.CurrentSchema, columns, target.Name);
-                evolution = edits.Count == 0 ? null : TableEditor.Apply(m, edits, target.Name);
-                m = evolution?.WithSchema(m) ?? m;
-            }
-            IcebergSchema schema = m.CurrentSchema;
-            Check(schema, keys, sourceColumns, clauses, canEvolve, t.Location);
-            CheckTagged(schema, source);
+            TableChange? evolution = evolving.Count == 0 ? null : Evolution(table);
+            TableMetadata m = evolution?.WithSchema(table) ?? table;
+            Check(m.CurrentSchema, keys, sourceColumns, clauses, canEvolve, t.Location);
+            CheckTagged(m.CurrentSchema, source);
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false);
-            List<ContentFile> written = [];
-            Dictionary<string, DeletedRows> touched = [];
-            try
-            {
-                SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
-                if (operation is not null) await operation.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
-                return counts;
-            }
-            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
-            {
-                // Made again on the table as the other writer left it: these files are not the table's.
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
-                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
-            {
-                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
-                throw;
-            }
-            finally
-            {
-                foreach (DeletedRows rows in touched.Values) rows.Dispose();
-            }
+            return await EngineWork.RunAsync(token => Plan(table, m, evolution, locations, store, written, token), async, cancellationToken).ConfigureAwait(false);
+        }, async, cancellationToken).ConfigureAwait(false);
+        return counts;
 
-            // The engine's part: the candidate files planned, the rows joined and checked, the files written (each noted in
-            // written as soon as it is); null when the merge changes nothing.
-            SnapshotOperation? Plan(CancellationToken token)
+        // The change of the table's schema that the source's columns make; null: none.
+        TableChange? Evolution(TableMetadata table)
+        {
+            IcebergStruct columns;
+            using (SchemaHandle sourceSchema = PolarsWrapper.GetDataFrameSchema(source)) columns = IcebergWriteColumns.Columns(sourceSchema);
+            columns = new IcebergStruct([.. columns.Fields.Where(f => evolving.Contains(f.Name))]);
+            List<TableEdit> edits = WriteEvolution.Edits(table.CurrentSchema, columns, target.Name);
+            return edits.Count == 0 ? null : TableEditor.Apply(table, edits, target.Name);
+        }
+
+        // The engine's part: the candidate files planned, the rows joined and checked, the files written; null when the merge
+        // changes nothing. The table is read and written as m describes it, with its schema evolved, and committed to as table does.
+        SnapshotChange? Plan(TableMetadata table, TableMetadata m, TableChange? evolution, TableLocations locations, IWritableFileSystem store, List<ContentFile> written,
+            CancellationToken token)
+        {
+            IcebergSchema schema = m.CurrentSchema;
+            var scans = new PlannedScans(t, m, SnapshotProducer.Head(m, branch, target.Name), branch);
+
+            // The data files that may hold a matching key (every file when unmatched table rows are changed).
+            Dictionary<string, ScanTask> candidates = new(StringComparer.Ordinal);
+            ScalarExpr? pushed = null;
+            if (scans.Snapshot is not null)
             {
-                var scans = new PlannedScans(t, m, Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(m, branch, target.Name), branch);
+                ExprHandle filter = bySource ? PolarsWrapper.Lit(true) : KeyRange(schema, source, keys) ?? PolarsWrapper.Lit(true);
+                (IReadOnlyList<ScanTask> tasks, pushed) = scans.Plan(filter, null);
+                foreach (ScanTask task in tasks) candidates.TryAdd(task.File.FilePath, task);
+            }
+            HashSet<string> files = candidates.Keys.ToHashSet(StringComparer.Ordinal);
+            Dictionary<string, MergeStructs.Shape> sourceShapes = MergeStructs.Shapes(source);
+            LazyFrameHandle Joined() => Join(scans, files, source, schema, sourceColumns, sourceShapes, keys, clauses);
 
-                // The data files that may hold a matching key (every file when unmatched table rows are changed).
-                Dictionary<string, ScanTask> candidates = new(StringComparer.Ordinal);
-                ScalarExpr? pushed = null;
-                if (scans.Snapshot is not null)
-                {
-                    ExprHandle filter = bySource ? PolarsWrapper.Lit(true) : KeyRange(schema, source, keys) ?? PolarsWrapper.Lit(true);
-                    (IReadOnlyList<ScanTask> tasks, pushed) = scans.Plan(filter, null);
-                    foreach (ScanTask task in tasks) candidates.TryAdd(task.File.FilePath, task);
-                }
-                HashSet<string> files = candidates.Keys.ToHashSet(StringComparer.Ordinal);
-                Dictionary<string, MergeStructs.Shape> sourceShapes = MergeStructs.Shapes(source);
-                LazyFrameHandle Joined() => Join(scans, files, source, schema, sourceColumns, sourceShapes, keys, clauses);
+            // The type of an assignment's value over the joined rows (for columns holding structs).
+            MergeStructs.Shape TypeOf(ExprHandle value) => MergeStructs.TypeOf(Joined(), value);
 
-                // The type of an assignment's value over the joined rows (for columns holding structs).
-                MergeStructs.Shape TypeOf(ExprHandle value) => MergeStructs.TypeOf(Joined(), value);
+            // Spark's cardinality check, when matched rows are updated.
+            if (clauses.Any(static c => c.Kind == MergeClauseKind.MatchedUpdate)
+                && MergeJoin.RepeatedMatch(Joined(), keys, PlannedScans.FileColumn, PlannedScans.PositionColumn) is var (shown, count))
+            {
+                throw new IcebergException($"The merge matched a row of the table at {t.Location} ({shown}) with {count} source rows, and an "
+                                           + "update of matched rows would take it more than once: make the source's keys unique among the rows that match.");
+            }
+            token.ThrowIfCancellationRequested();
+            counts = MergeJoin.Counts(Joined(), clauses);
 
-                // Spark's cardinality check, when matched rows are updated.
-                if (clauses.Any(static c => c.Kind == MergeClauseKind.MatchedUpdate)
-                    && MergeJoin.RepeatedMatch(Joined(), keys, PlannedScans.FileColumn, PlannedScans.PositionColumn) is var (shown, count))
-                {
-                    throw new IcebergException($"The merge matched a row of the table at {t.Location} ({shown}) with {count} source rows, and an "
-                                               + "update of matched rows would take it more than once: make the source's keys unique among the rows that match.");
-                }
+            // The table rows the clauses replace or delete, by data file; the rows they write (updated, inserted).
+            using DeletedRowsByFile touched = IcebergMergeOnRead.PositionsOf(PolarsWrapper.LazyFilter(Joined(), MergeJoin.Taking(clauses,
+                MergeClauseKind.MatchedUpdate, MergeClauseKind.MatchedDelete, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedBySourceDelete)));
+            bool mergeOnRead = RowLevelChange.IsMergeOnRead(m, RowLevelCommand.Merge, t.Location);
+            // Copy-on-write rewrites the files Spark rewrites: those holding a matched row (whether a clause takes it
+            // or not), every file with a clause of unmatched table rows.
+            HashSet<string> affected = mergeOnRead || touched.Count == 0 ? [] : bySource ? files : MatchedFiles(Joined());
+            token.ThrowIfCancellationRequested();
+            // A column of the joined rows goes along: a selection of literals alone would make one row of none. Row
+            // lineage (v3): an updated row keeps its id, an inserted one has none (its table side is null); both
+            // have the commit's sequence number.
+            bool lineage = IcebergRowLineage.Kept(m);
+            LazyFrameHandle newRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
+                    PolarsWrapper.LazyFilter(Joined(), MergeJoin.Taking(clauses, MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedInsert)),
+                    [.. NewColumns(schema, sourceColumns, clauses, t.Location, sourceShapes, TypeOf, canEvolve), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(MergeJoin.ClauseColumn)]),
+                [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
+            RowLevelChange change = new(m, RowLevelCommand.Merge, scans.Snapshot?.SnapshotId, bySource ? null : pushed) { SchemaChange = evolution, Branch = branch, WapId = wapId };
+            if (touched.Count == 0)
+            {
+                // Nothing replaced: the rows inserted are appended (none: nothing is committed).
+                written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token, lineage: lineage));
+                return written.Count == 0 ? null : change.Append([.. written]).ChangeFor(table);
+            }
+            if (mergeOnRead)
+            {
+                List<ContentFile> rows = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token, lineage: lineage);
+                written.AddRange(rows);
                 token.ThrowIfCancellationRequested();
-                counts = MergeJoin.Counts(Joined(), clauses);
-
-                // The table rows the clauses replace or delete, by data file; the rows they write (updated, inserted).
-                touched = IcebergMergeOnRead.PositionsOf(PolarsWrapper.LazyFilter(Joined(), MergeJoin.Taking(clauses,
-                    MergeClauseKind.MatchedUpdate, MergeClauseKind.MatchedDelete, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedBySourceDelete)));
-                bool mergeOnRead = IcebergRowLevel.MergeOnRead(m, t.Location, "merge");
-                // Copy-on-write rewrites the files Spark rewrites: those holding a matched row (whether a clause takes it
-                // or not), every file with a clause of unmatched table rows.
-                HashSet<string> affected = mergeOnRead || touched.Count == 0 ? [] : bySource ? files : MatchedFiles(Joined());
-                token.ThrowIfCancellationRequested();
-                // A column of the joined rows goes along: a selection of literals alone would make one row of none. Row
-                // lineage (v3): an updated row keeps its id, an inserted one has none (its table side is null); both
-                // have the commit's sequence number.
-                bool lineage = IcebergRowLineage.Kept(m);
-                LazyFrameHandle newRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
-                        PolarsWrapper.LazyFilter(Joined(), MergeJoin.Taking(clauses, MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedInsert)),
-                        [.. NewColumns(schema, sourceColumns, clauses, t.Location, sourceShapes, TypeOf, canEvolve), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(MergeJoin.ClauseColumn)]),
-                    [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
-                IsolationLevel isolation = Isolation.Of(m.Properties, "merge");
-                if (touched.Count == 0)
-                {
-                    // Nothing replaced: the rows inserted are appended (none: nothing is committed).
-                    written = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token, lineage: lineage);
-                    return written.Count == 0 ? null : new AppendFiles(written) { SchemaChange = evolution, Branch = branch, WapId = wapId };
-                }
-                if (mergeOnRead)
-                {
-                    List<ContentFile> rows = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token, lineage: lineage);
-                    written = [.. rows];
-                    token.ThrowIfCancellationRequested();
-                    HashSet<string> merged = new(StringComparer.Ordinal);
-                    List<ContentFile> deletes = IcebergMergeOnRead.WriteDeleteFiles(t, m, locations, store, candidates, touched, merged);
-                    written.AddRange(deletes);
-                    return new RowDelta
-                    {
-                        AddedRows = rows, AddedDeletes = deletes, RemovedDeletes = merged, ReferencedDataFiles = touched.Keys.ToHashSet(StringComparer.Ordinal),
-                        Command = RowLevelCommand.Merge, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
-                        Isolation = isolation, SchemaChange = evolution, Branch = branch, WapId = wapId,
-                    };
-                }
-                // Those files written again: their rows not replaced or deleted, then the rows written.
-                LazyFrameHandle kept = PolarsWrapper.LazySelect(Untouched(scans.Rows(affected, paths: true, positions: true, lineage: lineage), touched),
-                    [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Carried(m)]);
-                written = IcebergKernelWrite.WriteDataFiles(t, m, EngineExprs.Concat([kept, newRows])!, null, token, lineage: lineage);
-                return new OverwriteFiles
-                {
-                    Added = written, Removed = affected, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
-                    Isolation = isolation, SchemaChange = evolution, Branch = branch, WapId = wapId,
-                };
+                DeletedRowFiles deletes = IcebergMergeOnRead.WriteDeleteFiles(t, m, locations, store, candidates, touched);
+                written.AddRange(deletes.Files);
+                return change.Delta(rows, deletes).ChangeFor(table);
             }
+            // Those files written again: their rows not replaced or deleted, then the rows written.
+            LazyFrameHandle kept = PolarsWrapper.LazySelect(Untouched(scans.Rows(affected, paths: true, positions: true, lineage: lineage), touched),
+                [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Carried(m)]);
+            written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, EngineExprs.Concat([kept, newRows])!, null, token, lineage: lineage));
+            return change.Overwrite([.. written], affected).ChangeFor(table);
         }
     }
 
@@ -398,7 +369,7 @@ internal static class IcebergMerge
     }
 
     /// <summary>The rows (consumed; with their file and position) that <paramref name="touched"/> does not hold.</summary>
-    private static LazyFrameHandle Untouched(LazyFrameHandle rows, Dictionary<string, DeletedRows> touched)
+    private static LazyFrameHandle Untouched(LazyFrameHandle rows, DeletedRowsByFile touched)
     {
         List<string> paths = [];
         List<long> positions = [];
