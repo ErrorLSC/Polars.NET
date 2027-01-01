@@ -71,7 +71,7 @@ internal sealed partial class CheckpointStatistics
         StructType schema = StructType.Parse(metadata.SchemaString);
         var partitionNames = new HashSet<string>(metadata.PartitionColumns, StringComparer.Ordinal);
         StructField[] dataFields = [.. schema.Fields.Where(f => !partitionNames.Contains(f.Name))];
-        IReadOnlyList<StructField[]> indexed = FileStatistics.IndexedLeaves(dataFields, metadata.Configuration, includeContainers: true);
+        IReadOnlyList<StructField[]> indexed = StatisticsColumns.IndexedLeaves(dataFields, metadata.Configuration, includeContainers: true);
 
         Leaf[] bounds = [.. indexed.Where(p => Clustering.HasStatistics(p[^1].Type)).Select(p => LeafOf(p, p[^1].Type))];
         string[][] nullCounts = [.. indexed.Select(Physical)];
