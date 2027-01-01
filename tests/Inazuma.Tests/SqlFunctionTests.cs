@@ -509,7 +509,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     }
 
     /// <summary>
-    /// Lists side by side and maps of entries where they are ours: the structs' fields go by the lists' names, a key that comes again takes the last value (DuckDB: fails), and a NULL
+    /// Lists side by side and maps of entries where they are ours: the structs' fields go by the lists' names, a key that comes again fails the query, and a NULL
     /// key or entry fails the query on the rows that reach it alone.
     /// </summary>
     [Fact]
@@ -518,8 +518,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         void Gives(List<object?[]> expected, string sql) => Assert.Null(SqlOracle.Difference(expected, Rows(sql)));
         Gives([[1, 1, 3, "b", 2], [1, 2, 1, "a", null], [1, 3, 2, null, null]], "SELECT id, n, z.a, z.S, z.f3 FROM arrays, UNNEST(list_zip(a, arrays.s, [id + 1])) WITH ORDINALITY u(z, n) WHERE id = 1 ORDER BY n");
         Gives([[1, "x"]], "SELECT z.n, z.p FROM (SELECT list_zip(n := [1], p := ['x'])[1] AS z) q");
-        Gives([[2, 3]], "SELECT cardinality(m), m['a'] FROM (SELECT map_from_entries([{'k': 'a', 'v': 1}, {'k': 'b', 'v': 2}, {'k': 'a', 'v': 3}]) AS m) q");
-        Gives([[new object?[] { "a", "b" }]], "SELECT map_keys(map_from_entries([{'k': 'a', 'v': 1}, {'k': 'b', 'v': 2}, {'k': 'a', 'v': 3}]))");
+        Assert.Contains("is given a key twice", Assert.Throws<InvalidOperationException>(() => Rows("SELECT map_from_entries([{'k': 'a', 'v': 1}, {'k': 'b', 'v': 2}, {'k': 'a', 'v': 3}])")).Message);
         const string Entries = "SELECT id, list_transform(a, x -> {'k': x, 'v': id}) AS e FROM arrays";
         Assert.Contains("A map key is NULL", Assert.Throws<InvalidOperationException>(() => Rows($"SELECT map_from_entries(e) FROM ({Entries}) q")).Message);
         Assert.Contains("A map key is NULL", Assert.Throws<InvalidOperationException>(() => Rows("SELECT map_from_entries(list_transform(a, x -> CASE WHEN x > 2 THEN {'k': x, 'v': id} END)) FROM arrays")).Message);

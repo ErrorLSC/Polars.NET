@@ -15,6 +15,13 @@ module internal SqlMapFunctions =
         set [ "map"; "struct_extract"; "element_at"; "cardinality"; "array_length"; "len"; "map_contains_key"; "map_contains"; "map_keys"; "map_values"; "map_entries"
               "map_from_entries" ]
 
+    /// A map made of entries with these keys, of which none may come twice: it fails the query, as no value of two is to be lost.
+    let private eachKeyOnce (what: string) (keys: SqlValue) (made: ScalarExpr) (mapType: LogicalType) : ScalarExpr =
+        let error = { Kind = QueryErrorKind.InvalidOperation; Message = $"{what} is given a key twice: a map has each key once" }
+        let isRepeated = ScalarExpr.Binary(BinaryOp.NotEq, itemCount keys.Expr, itemCount (fn ScalarFunction.ListUnique [ keys.Expr ] keys.Type))
+        let count = ScalarExpr.Conditional(isRepeated, lit (LiteralValue.Int64 0L), lit (LiteralValue.Int64 1L))
+        fn (ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }) [ count; made; ScalarExprOps.unguarded ] mapType
+
     /// The value of a call of one of them.
     let bind (f: SqlScalarCall) : SqlValue =
         let binder = f.Binder
@@ -35,10 +42,8 @@ module internal SqlMapFunctions =
                     let anyNull = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNull, keys.Expr), ScalarExpr.Unary(UnaryOp.IsNull, values.Expr))
                     let entries = zipped true [ "key", keys.Expr, keyType; "value", values.Expr, valueType ]
                     let made = ScalarExpr.Function(ScalarFunction.MapOfEntries, [ ScalarExpr.Conditional(anyNull, lit (LiteralValue.Null entries.Type), entries.Expr); ScalarExprOps.unguarded ], mapType)
-                    let repeated = { error with Message = "map(keys, values) is given a key twice: a map has each key once" }
-                    let each = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.NotEq, itemCount keys.Expr, itemCount (fn ScalarFunction.ListUnique [ keys.Expr ] keys.Type)), lit (LiteralValue.Int64 0L), lit (LiteralValue.Int64 1L))
-                    let checkedBy (count: ScalarExpr) (error: QueryError) (made: ScalarExpr) = fn (ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }) [ count; made; ScalarExprOps.unguarded ] mapType
-                    value (made |> checkedBy each repeated |> checkedBy alike error) mapType
+                    let made = eachKeyOnce "map(keys, values)" keys made mapType
+                    value (fn (ScalarFunction.AssertCount { Min = 1L; Max = None; TooFew = error; TooMany = error }) [ alike; made; ScalarExprOps.unguarded ] mapType) mapType
                 | None -> fail binder span $"A map of {SqlTypes.display keyType} keys and {SqlTypes.display valueType} values is not supported" None
             | _ -> nullOf LogicalTypes.Null
         | "map" ->
@@ -101,7 +106,11 @@ module internal SqlMapFunctions =
                 match SqlTypes.classify item with
                 | SqlTypeClass.Struct [ _, keyType; _, valueType ] when not (SqlTypes.isNull keyType || SqlTypes.isNull valueType) ->
                     match SqlTypes.mapOf keyType valueType with
-                    | Some mapType -> value (ScalarExpr.Function(ScalarFunction.MapOfEntries, [ args.[0].Expr; ScalarExprOps.unguarded ], mapType)) mapType
+                    | Some mapType ->
+                        let keyName = match SqlTypes.classify item with SqlTypeClass.Struct((name, _) :: _) -> name | _ -> ""
+                        let t = LogicalType.ListOf keyType
+                        let keys = value (fn ScalarFunction.ListEval [ args.[0].Expr; fieldOf (ScalarExpr.Column "") (keyName, keyType) ] t) t
+                        value (eachKeyOnce "map_from_entries()" keys (fn ScalarFunction.MapOfEntries [ args.[0].Expr; ScalarExprOps.unguarded ] mapType) mapType) mapType
                     | None -> refuse ()
                 | _ -> refuse ()
             | SqlTypeClass.Null -> nullOf LogicalTypes.Null

@@ -28,6 +28,7 @@ public class SqlOtherNameTests
     [InlineData("SELECT n, l[n], l[n:], l[:n], l[-2:n] FROM (VALUES ([4, 5, 6])) t(l), (VALUES (-4), (-1), (0), (1), (4), (NULL)) w(n) ORDER BY n NULLS LAST", "-4|NULL|[4, 5, 6]|[]|[]/-1|6|[6]|[4, 5, 6]|[5, 6]/0|NULL|[4, 5, 6]|[]|[]/1|4|[4, 5, 6]|[4]|[]/4|NULL|[]|[4, 5, 6]|[5, 6]/NULL|NULL|NULL|NULL|NULL")]
     // A NULL list has no items to the function, and makes || NULL.
     [InlineData("SELECT list_concat([1], l), list_concat(l, l), list_concat(l, NULL), list_concat([1], NULL), [1] || l FROM (VALUES (NULL::INTEGER[])) t(l)", "[1]|[]|[]|[1]|NULL")]
+    [InlineData("SELECT map_from_entries(l) FROM (VALUES ([{'k': 1, 'v': 2}, {'k': 3, 'v': NULL}]), (NULL)) t(l)", "{1=2, 3=NULL}/NULL")]
     // An entry of each key and the value at its place.
     [InlineData("SELECT map(k, v), map(k, v)[2] FROM (VALUES ([1, 2], ['a', NULL]), (NULL, ['a']), ([2], ['c'])) t(k, v)", "{1=a, 2=NULL}|NULL/NULL|NULL/{2=c}|c")]
     public void OneAnswersAsDuckDB(string sql, string answer) => Assert.Equal(answer, SqlAnswers.Of(sql));
@@ -35,6 +36,7 @@ public class SqlOtherNameTests
     [Theory]
     [InlineData("SELECT map(k, ['a']) FROM (VALUES ([1, 2])) t(k)", "as many values as keys")]
     [InlineData("SELECT map(k, ['a', 'b']) FROM (VALUES ([1, 1])) t(k)", "is given a key twice")]
+    [InlineData("SELECT map_from_entries(l) FROM (VALUES ([{'k': 1, 'v': 2}, {'k': 1, 'v': 3}])) t(l)", "map_from_entries() is given a key twice")]
     [InlineData("SELECT [1, 2][1:2:0]", "A slice's step is not 0")]
     [InlineData("SELECT 'abc'[1:3:2]", "A slice of a text has no step")]
     [InlineData("SELECT regexp_matches()", "regexp_matches() takes more than 0 argument(s)")]
