@@ -381,7 +381,7 @@ module internal SqlQueries =
     /// The aggregates of an expression over the rows of a condition alone, beside their own FILTER.
     let private filtered (condition: SqlExpr) (e: SqlExpr) : SqlExpr =
         let over (call: SqlFunctionCall) =
-            if SqlExpressions.isAggregateCall call then
+            if SqlCalls.isAggregateCall call then
                 { call with Filter = Some(match call.Filter with Some own -> { own with Kind = SqlExprKind.Binary(SqlBinaryOp.And, condition, own) } | None -> condition) }
             else call
         rewriteCalls (fun _ -> None) id over e
@@ -450,7 +450,7 @@ module internal SqlQueries =
             let field (name, fieldType) = name, ScalarExpr.Function(ScalarFunction.StructFieldByName, [ col items; ScalarExpr.Literal(LiteralValue.String name) ], fieldType)
             let fields = (lists |> List.map (fun (name, _, itemType) -> name, itemType)) @ (number |> Option.toList |> List.map (fun name -> name, LogicalTypes.Int64))
             let apart = kept @ List.map field fields
-            exploded items (SqlExpressions.sideBySide lists number).Expr >> (fun rows -> LogicalPlan.Project(rows, apart))
+            exploded items (SqlConversions.sideBySide lists number).Expr >> (fun rows -> LogicalPlan.Project(rows, apart))
 
     /// The name a SELECT item shows: its alias, a column's name, otherwise its text.
     let private displayName (t: SqlTranslation) (e: SqlExpr) (alias: SqlIdentifier option) =
@@ -492,7 +492,7 @@ module internal SqlQueries =
 
     /// A FROM item whose rows are each row's of the items to its left, by its name: UNNEST, and a series over a column.
     let private (|PerRow|_|) (ref: SqlTableRef) : string option =
-        let rec readsColumn (e: SqlExpr) = e.Kind.IsColumn || SqlExpressions.children e |> List.exists readsColumn
+        let rec readsColumn (e: SqlExpr) = e.Kind.IsColumn || SqlCalls.children e |> List.exists readsColumn
         match ref with
         | SqlTableRef.Unnest _ -> Some "UNNEST"
         | SqlTableRef.Call(call, _, _, _) -> Some (call.Name |> List.map _.Text |> String.concat ".")
@@ -847,7 +847,7 @@ module internal SqlQueries =
                         if ty.Display = c.Type.Display then col c.Internal
                         else
                             match SqlTypes.common ty c.Type with
-                            | Some met when met.Display = ty.Display -> SqlExpressions.widen t.Zone c.Type ty (col c.Internal)
+                            | Some met when met.Display = ty.Display -> SqlConversions.widen t.Zone c.Type ty (col c.Internal)
                             | _ -> ScalarExprOps.checkedRescale ty ScalarExprOps.unguarded (ScalarExpr.Cast(col c.Internal, SqlTypes.decimal (SqlTypes.asDecimal c.Type).Value, true))
                     LogicalPlan.Project(bound.Plan, List.map3 (fun field ty c -> field, cast ty c) fields types bound.Columns))
                 |> unionOf
@@ -977,7 +977,7 @@ module internal SqlQueries =
                 |> List.map (fun (_, bound) ->
                     LogicalPlan.Project(
                         bound.Plan,
-                        List.map2 (fun (o: SqlOutput) (c: SqlOutput) -> o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen t.Zone c.Type o.Type (col c.Internal))) outputs bound.Columns
+                        List.map2 (fun (o: SqlOutput) (c: SqlOutput) -> o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlConversions.widen t.Zone c.Type o.Type (col c.Internal))) outputs bound.Columns
                     ))
                 |> unionOf
             { Plan = (match rows with LogicalPlan.Union(a, b, _) -> LogicalPlan.Union(a, b, all) | one -> one); Columns = outputs }
@@ -1000,7 +1000,7 @@ module internal SqlQueries =
                     b.Plan,
                     List.map2
                         (fun (o: SqlOutput) (c: SqlOutput) ->
-                            o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlExpressions.widen t.Zone c.Type o.Type (col c.Internal)))
+                            o.Internal, (if o.Type.Display = c.Type.Display then col c.Internal else SqlConversions.widen t.Zone c.Type o.Type (col c.Internal)))
                         outputs
                         b.Columns)
             let lp, rp = side l, side r
@@ -1077,7 +1077,7 @@ module internal SqlQueries =
         let rowPlan (row: SqlValue list) =
             LogicalPlan.Project(
                 oneRow,
-                List.map2 (fun (c: SqlOutput) (v: SqlValue) -> c.Internal, (if v.Type.Display = c.Type.Display then v.Expr else SqlExpressions.widen t.Zone v.Type c.Type v.Expr)) columns row)
+                List.map2 (fun (c: SqlOutput) (v: SqlValue) -> c.Internal, (if v.Type.Display = c.Type.Display then v.Expr else SqlConversions.widen t.Zone v.Type c.Type v.Expr)) columns row)
         let plan = bound |> List.map rowPlan |> unionOf
         { Plan = plan; Columns = columns }
 
@@ -1284,7 +1284,7 @@ module internal SqlQueries =
                     |> List.map (fun (a, b) ->
                         match SqlTypes.common a.Type b.Type with
                         | Some c ->
-                            let cast (x: SqlColumn) = if x.Type.Display = c.Display then col x.Internal else SqlExpressions.widen t.Zone x.Type c (col x.Internal)
+                            let cast (x: SqlColumn) = if x.Type.Display = c.Display then col x.Internal else SqlConversions.widen t.Zone x.Type c (col x.Internal)
                             (cast a, cast b), c
                         | None -> fail t span $"USING compares {a.Name} of types {SqlTypes.display a.Type} and {SqlTypes.display b.Type}" (SqlTypes.nestedAdvice a.Type b.Type))
                 let keys = typed |> List.map fst
@@ -1649,7 +1649,7 @@ module internal SqlQueries =
             (pivot.On, [ [], [] ])
             ||> List.foldBack (fun on behind ->
                 let column = over on.Column
-                let values = on.Values |> List.collect (fun (e, label) -> SqlExpressions.itemsOf e |> List.map (fun item -> item, label))
+                let values = on.Values |> List.collect (fun (e, label) -> SqlCalls.itemsOf e |> List.map (fun item -> item, label))
                 if values.IsEmpty then fail t on.Column.Span "PIVOT needs values that get columns, and the list of them is empty" None
                 [ for value in values do
                     for conditions, names in behind do
@@ -1669,7 +1669,7 @@ module internal SqlQueries =
             | [ e, None ] -> [ over e, "" ]
             | several -> several |> List.map (fun (e, alias) -> over e, "_" + (match alias with Some a -> a.Text | None -> written e))
         for e, _ in aggregates do
-            if not (SqlExpressions.containsAggregate e) then
+            if not (SqlCalls.containsAggregate e) then
                 fail t e.Span "PIVOT puts the rows of a group together by an aggregate" (Some $"Where there is one row for each value, single({written e}) gives its value, and fails where there are several.")
         let keys =
             match pivot.GroupBy with
@@ -1767,7 +1767,7 @@ module internal SqlQueries =
                     fail t span $"UNPIVOT puts {a} ({SqlTypes.display x}) and {b} ({SqlTypes.display y}) in one column, and no type holds both" (Some hint))
             |> fun (_, _, common) -> common
         let keptColumns = kept |> List.map (fun c -> { c with Internal = (if c.Field.IsNone then c.Internal else t.Fresh c.Name); Field = None }, valueOf c)
-        let values = items |> List.map (fun (label, e, itemType) -> t.Fresh label, (if itemType.Display = valueType.Display then e else SqlExpressions.widen t.Zone itemType valueType e))
+        let values = items |> List.map (fun (label, e, itemType) -> t.Fresh label, (if itemType.Display = valueType.Display then e else SqlConversions.widen t.Zone itemType valueType e))
         let name, value = t.Fresh unpivot.Name.Text, t.Fresh unpivot.Value.Text
         let index = keptColumns |> List.map (fun (c, e) -> c.Internal, e) |> List.distinctBy fst
         let rows =
@@ -1935,8 +1935,8 @@ module internal SqlQueries =
         let bound =
             lists
             |> List.map (fun list ->
-                let v = SqlExpressions.ofAnySize (SqlExpressions.bind binder list)
-                let itemType = SqlExpressions.unnestedItem binder list.Span v
+                let v = SqlConversions.ofAnySize (SqlExpressions.bind binder list)
+                let itemType = SqlConversions.unnestedItem binder list.Span v
                 v.Expr, itemType)
         let given =
             (match lists with
@@ -2230,7 +2230,7 @@ module internal SqlQueries =
         let selectExprs = s.Items |> List.choose (function SqlSelectItem.Expr(e, alias) -> Some(e, alias) | _ -> None)
         let aggregating =
             not s.GroupBy.IsEmpty || s.Having.IsSome
-            || (let contains = SqlExpressions.containsAggregateIn (Dictionary<SqlExpr, bool>(HashIdentity.Reference))
+            || (let contains = SqlCalls.containsAggregateIn (Dictionary<SqlExpr, bool>(HashIdentity.Reference))
                 selectExprs |> List.exists (fst >> contains)
                 || orderBy |> List.exists (fun o -> contains o.Expr)
                 || s.DistinctOn |> List.exists contains
@@ -2334,8 +2334,8 @@ module internal SqlQueries =
                             | SqlExprKind.ScalarSubquery _
                             | SqlExprKind.InSubquery _
                             | SqlExprKind.Quantified _ -> true
-                            | _ -> SqlExpressions.children e |> List.exists readsRow
-                        [ selectExprs |> List.filter (fun (e, _) -> readsRow e && not (SqlExpressions.containsAggregate e)) |> List.map (fun (e, _) -> keyIndex (SqlExpressions.bind keyBinder e)) ]
+                            | _ -> SqlCalls.children e |> List.exists readsRow
+                        [ selectExprs |> List.filter (fun (e, _) -> readsRow e && not (SqlCalls.containsAggregate e)) |> List.map (fun (e, _) -> keyIndex (SqlExpressions.bind keyBinder e)) ]
                     | SqlGroupingItem.Set(es, _) -> [ es |> List.map bindKey ]
                     | SqlGroupingItem.Rollup(items, _) ->
                         let parts = items |> List.map (fun i -> List.concat (setsOf i))

@@ -175,7 +175,7 @@ module internal SqlChanges =
         set
         |> List.map (fun (name, e) ->
             let c = columnOf text table columns name
-            if SqlExpressions.containsAggregate e then
+            if SqlCalls.containsAggregate e then
                 fail text e.Span "SET takes a value of the row, and an aggregate is one of many rows" "Write it as a query: SET a = (SELECT max(b) FROM t)."
             c.Name, given reading c e)
         |> Map.ofList

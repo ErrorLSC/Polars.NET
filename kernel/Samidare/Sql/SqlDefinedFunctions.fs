@@ -24,7 +24,7 @@ module internal SqlDefinedFunctions =
             let within = ScalarExprOps.elementsFromWithin
             let others = others |> List.map (fun (name, v) -> name, { v with Expr = within v.Expr })
             let inner = putOnce t others (given |> Map.map (fun _ -> within) |> Map.add name (ScalarExpr.Column(ScalarExprOps.elementName 0))) body
-            let made = ScalarExpr.Function(ScalarFunction.ListEval, [ (SqlExpressions.listValue [ v.Expr ] v.Type).Expr; inner ], LogicalType.ListOf t)
+            let made = ScalarExpr.Function(ScalarFunction.ListEval, [ (SqlConversions.listValue [ v.Expr ] v.Type).Expr; inner ], LogicalType.ListOf t)
             ScalarExpr.Function(ScalarFunction.ListGet, [ made; ScalarExpr.Literal(LiteralValue.Int64 0L) ], t)
 
     let typeNamed (text: string) (written: SqlTypeName) : LogicalType =
@@ -47,7 +47,7 @@ module internal SqlDefinedFunctions =
               Aggregates = SqlAggregates.Refused where
               WindowsRefused = Some where
               Unnests = SqlUnnests.Refused where
-              Subquery = fun binder query -> SqlExpressions.fail binder query.Span $"Subqueries are not allowed {where}" None
+              Subquery = fun binder query -> SqlBinding.fail binder query.Span $"Subqueries are not allowed {where}" None
               NextScope = fun () -> failwith "[Samidare Bug] A subquery in the body of a function."
               WindowRefusal = fun _ -> None }
         let unbound = binderOf (columns [ for _ in definition.Parameters -> LogicalTypes.Null ]) Map.empty
