@@ -199,11 +199,14 @@ public sealed class NarrowDecimalTests : IDisposable
         Assert.Equal(want, got);
     }
 
-    /// <summary>Filters of a file's decimals never see them in 128 bits; where nobody asks for 64 the file is read in 128.</summary>
+    /// <summary>Sums, counts, extremes and filters of a file's decimals never see them in 128 bits; where nobody asks for 64 the file is read in 128.</summary>
     [Theory]
-    [InlineData("SELECT sum(t.k) FROM t JOIN t u ON t.n = u.n WHERE t.a > u.b", 0, 2)]
+    [InlineData("SELECT sum(a), count(a), min(a), max(b) FROM t WHERE n > 5", 0, 2)]
+    [InlineData("SELECT k, sum(CASE WHEN n > 9 THEN a ELSE 0 END) FROM t GROUP BY k", 0, 1)]
+    [InlineData("SELECT t.k, sum(t.a) FROM t JOIN t u ON t.n = u.n WHERE t.a > u.b GROUP BY t.k", 0, 2)]
     [InlineData("SELECT a, b FROM t", 0, 0)]
     [InlineData("SELECT sum(n) FROM (SELECT * FROM t LIMIT 250) x WHERE a > b AND a > 2", 0, 2)]
+    [InlineData("SELECT sum(a), sum(a * 2) FROM t", 1, 1)]
     public void DecimalsStayIn64BitsWhereNothingElseIsAsked(string sql, int widened, int narrow)
     {
         using RecordBatch rows = Money();

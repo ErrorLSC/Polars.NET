@@ -78,7 +78,7 @@ internal sealed partial class PlanBinder
             int noted = _unsupported.Count;
             if ((tests.Register ??= _input.Expressions.Placed(tests.Of, tests.Values, _input.Scope, _node)) is var register and not ExpressionBinder.None
                 && Read() is var (read, scope)
-                && _input.Expressions.Aggregate((ScalarExpr.Aggregation)ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(read), distinct), scope, _node) is { } ofAll)
+                && _input.Expressions.Aggregate((ScalarExpr.Aggregation)ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(read), distinct), scope, _node, mayBeNarrow: true) is { } ofAll)
             {
                 tests.IsUsed = true;
                 return ofAll with { Cell = new(register, number, tests.Values.Count) };

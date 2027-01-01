@@ -84,6 +84,7 @@ internal sealed unsafe partial class AggregateTable
                 if (other._nulls[i] is { } nulls) Add(NullsOf(i), nulls, groups, first);
             }
             _wide.Merge(other._wide, groups, first);
+            _narrow.Merge(other._narrow, groups, first);
             _longs.Merge(other._longs, groups, first);
             _doubles.Merge(other._doubles, groups, first);
             _deviations.Merge(other._deviations, groups, first);
@@ -545,6 +546,7 @@ internal sealed unsafe partial class AggregateTable
             if (parts.Any(p => p._nulls[i] is not null)) (_nulls[i] = new())!.Reserve(count);
         }
         _wide.Reserve(count, [.. parts.Select(static p => p._wide)]);
+        _narrow.Reserve(count);
         _longs.Reserve(count);
         _doubles.Reserve(count);
         _deviations.Reserve(count);
@@ -572,6 +574,7 @@ internal sealed unsafe partial class AggregateTable
             else nulls.AsSpan(at, count).Clear();
         }
         _wide.Put(part._wide, count, at);
+        _narrow.Put(part._narrow, count, at);
         _longs.Put(part._longs, count, at);
         _doubles.Put(part._doubles, count, at);
         _deviations.Put(part._deviations, count, at);
@@ -590,7 +593,7 @@ internal sealed unsafe partial class AggregateTable
     private void Renumber(ReadOnlySpan<int> order, bool places, int threads)
     {
         // Side by side: each looks through all of its memory.
-        List<Action<ReadOnlySpan<int>>> states = [.. _groups is null ? (ReadOnlySpan<Action<ReadOnlySpan<int>>>)[] : [_groups.Seal], By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder, _regressions.Reorder, _shapes.Reorder, _tallies.Reorder];
+        List<Action<ReadOnlySpan<int>>> states = [.. _groups is null ? (ReadOnlySpan<Action<ReadOnlySpan<int>>>)[] : [_groups.Seal], By(_rows), _wide.Reorder, _narrow.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder, _regressions.Reorder, _shapes.Reorder, _tallies.Reorder];
         states.AddRange(_nulls.OfType<NativeArray<long>>().Select(By));
         states.AddRange(_extremes.Select(static e => (Action<ReadOnlySpan<int>>)e.Reorder));
         states.AddRange(_distincts.Select(static d => (Action<ReadOnlySpan<int>>)d.Reorder));

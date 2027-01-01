@@ -25,9 +25,10 @@ internal sealed partial class ExpressionBinder
 
     /// <summary>
     /// An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).
+    /// Where it <paramref name="mayBeNarrow"/> it is taken of decimals in 64 bits as they are held, where such are to be had; what it gives is the same.
     /// A list, a first or a last value and a count of distinct values may be of the rows <paramref name="where"/> is true for alone, a list of what <paramref name="steps"/> leave of those, in the order they put them.
     /// </summary>
-    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default)
+    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default, bool mayBeNarrow = false)
     {
         List<RowStep> program = [];
         // (A first or a last value is chosen by one order alone, with no value kept: other steps are a list's.)
@@ -71,15 +72,23 @@ internal sealed partial class ExpressionBinder
             if (!takes || TypeOf(keep) is not (BooleanType or NullType)) return Refused();
         }
         int input = None;
-        if (!e.kind.IsLen)
+        ScalarExpr? narrow = null; // what it is of, over registers, where the input has its values in 64 bits
+        if (mayBeNarrow && (e.kind.IsSum || e.kind.IsSumOrNull || e.kind.IsCount || PlanBinder.IsExtreme(e.kind)) && InRegisters(e.expr.Value, scope, node) is { } over64)
+        {
+            int before = unsupported.Count;
+            input = Narrow(over64, node);
+            if (unsupported.Count > before) return null;
+            if (input != None) narrow = over64;
+        }
+        if (input == None && !e.kind.IsLen)
         {
             input = Bind(e.expr.Value, scope, node);
             if (input == None) return null;
         }
         // The least and the greatest value are those of the distinct ones.
         bool distinct = e.isDistinct && !PlanBinder.IsExtreme(e.kind);
-        ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), distinct);
-        IArrowType from = input == None ? NullType.Default : TypeOf(input);
+        ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(narrow ?? Name(input)), distinct);
+        IArrowType from = input == None ? NullType.Default : narrow is null ? TypeOf(input) : TypeOf(narrow)!;
         // A group's list is of the values as the blocks hold them (strings as views), whatever the plan says its items are.
         IArrowType? type = e.kind.IsCounts && input != None ? CountedType(e.kind, from) : !e.kind.IsList ? TypeOf(over) : StorageTypes.Carried(from) is null ? null : new ListType(ValueTypes.AsViews(ValueTypes.ValueType(from)));
         if (distinct && !(e.kind.IsCount && StorageTypes.Carried(from) is not null) || !Aggregates(e.kind, from) || type is null)
@@ -88,7 +97,7 @@ internal sealed partial class ExpressionBinder
             else Note($"{node}: {ExactExpressions.Text(whole)}");
             return null;
         }
-        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep, Steps = [.. program] };
+        return new(e.kind, input, narrow is null ? from : TypeOf(input), input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep, Steps = [.. program] };
 
         Aggregate? Refused()
         {

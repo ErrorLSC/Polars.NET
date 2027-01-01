@@ -287,6 +287,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private readonly NativeArray<long> _rows = new();
     private readonly NativeArray<long>?[] _nulls; // by input; null: it has none so far
     private readonly WideSums _wide = new();
+    private readonly NarrowSums _narrow = new();
     private readonly Sums<long> _longs = new();
     private readonly Sums<double> _doubles = new();
     private readonly Deviations _deviations = new();
@@ -361,6 +362,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             return aggregate.InputType switch
             {
                 Decimal128Type => _wide.Of(input, aggregate.Digits),
+                Decimal64Type => _narrow.Of(input, aggregate.Digits),
                 HalfFloatType or FloatType or DoubleType => _doubles.Of(input, ValueTypes.Visit<Converter<double>, Loader<double>>(aggregate.InputType, default)),
                 BooleanType => _longs.Of(input, new BooleanLoader()),
                 _ => _longs.Of(input, ValueTypes.Visit<Converter<long>, Loader<long>>(aggregate.InputType, default)),
@@ -518,6 +520,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         for (int s = 0; s < _cells.Length; s++) _cells[s].Expect(groups * _sink.Cells.Sets[s].Width);
         _rows.Reserve(groups);
         _wide.Reserve(groups);
+        _narrow.Reserve(groups);
         _longs.Reserve(groups);
         _doubles.Reserve(groups);
         _deviations.Reserve(groups);
@@ -541,6 +544,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             else AggregateKernels.Count(groups, length, Pointer(_rows));
             for (int i = 0; i < _nulls.Length; i++) CountNulls(i, columns[i], groups, only, scratch);
             _wide.Add(columns, groups, only, length, scratch);
+            _narrow.Add(columns, groups, only, length, scratch);
             _longs.Add(columns, groups, only, length, scratch);
             _doubles.Add(columns, groups, only, length, scratch);
             _deviations.Add(columns, groups, only, length, scratch);
@@ -614,6 +618,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             if (nulls is not null) Extend(nulls, _count, count, 0);
         }
         _wide.Grow(_count, count);
+        _narrow.Grow(_count, count);
         _longs.Grow(_count, count);
         _doubles.Grow(_count, count);
         _deviations.Grow(_count, count);
@@ -768,10 +773,11 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
         ColumnBlock block = aggregate.Collects || aggregate.Lists ? _quantiles[_states[number]].Values.Read(_quantiles[_states[number]].Pick, start, length, scratch)
             : kind.IsMean ? Means(_states[number], start, rows, nulls, scratch)
-            : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length, scratch)
+            : !kind.IsSum && !kind.IsSumOrNull ? Extreme(_extremes[_states[number]].Read(start, length, scratch))
             : aggregate.InputType switch
             {
                 Decimal128Type => _wide.Read(_states[number], start, length, aggregate.Shown, scratch),
+                Decimal64Type => _narrow.Read<Int128>(_states[number], start, length, scratch),
                 HalfFloatType => _doubles.Read<Half>(_states[number], start, length, scratch),
                 FloatType => _doubles.Read<float>(_states[number], start, length, scratch),
                 DoubleType => _doubles.Read<double>(_states[number], start, length, scratch),
@@ -791,6 +797,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         if (Masks.IsFull(valid, length)) return block;
         fixed (ulong* bits = valid) block.Valid = bits; // scratch: native memory, whose address holds
         return block;
+
+        // (The least and the greatest of decimals held in 64 bits are given in 128.)
+        ColumnBlock Extreme(ColumnBlock of) => aggregate.InputType is Decimal64Type ? DecimalBlocks.FromIntegers(of, scratch) : of;
     }
 
     /// <summary>A number of rows as a count.</summary>
@@ -811,6 +820,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _rows.Dispose();
         foreach (NativeArray<long>? nulls in _nulls) nulls?.Dispose();
         _wide.Dispose();
+        _narrow.Dispose();
         _longs.Dispose();
         _doubles.Dispose();
         _deviations.Dispose();

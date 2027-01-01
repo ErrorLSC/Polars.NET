@@ -250,7 +250,8 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
 * **Those of at most 18 digits are carried in 64 bits** where the source can give them so (`INarrowDecimals`: Parquet files). Such a column has two
   registers: the one that holds it, and the one it is named by, of 128 bits, which a `WidenStep` fills before the first step that reads it
   (`Pipeline.Widened`). Binding a name gives the wide one, so a part that knows nothing of this is slower, never wrong. What knows of it asks for the other
-  (`ExpressionBinder.Held`): filters, and whatever goes on to another stage or pipeline as it is. Where nobody asks for it the source gives 128 bits. Plans, schemas, results and messages have 128 bits alone.
+  (`ExpressionBinder.Narrow`, `Held`): filters, sums (added up in 128 bits), counts, the least and the greatest, `CASE` and `COALESCE` between such
+  values, and whatever goes on to another stage or pipeline as it is. Where nobody asks for it the source gives 128 bits. Plans, schemas, results and messages have 128 bits alone.
 * **Digits are proved when the plan is bound** where they can be: each decimal register knows how many digits its values
   have at most. A cast that changes no value is left out, so a product widened to the places of both operands is the
   product of the unscaled values, and a step that cannot fail needs no guard.

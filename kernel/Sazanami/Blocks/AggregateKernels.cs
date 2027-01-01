@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Sazanami.Blocks;
 
@@ -160,6 +161,12 @@ internal static unsafe class AggregateKernels
             BlockKernels.Pick(new(flat.Valid, Masks.Words(length)), (Int128*)flat.Values, &none, 0, (Int128*)target, length);
             return target;
         }
+        if (typeof(TFrom) == typeof(T) && sizeof(T) == 8)
+        {
+            ulong none = Unsafe.As<T, ulong>(ref missing);
+            BlockKernels.Pick(new(flat.Valid, Masks.Words(length)), (ulong*)flat.Values, &none, 0, (ulong*)target, length);
+            return target;
+        }
         if (typeof(TFrom) == typeof(T)) flat.As<T>().CopyTo(new Span<T>(target, length));
         else TensorPrimitives.ConvertTruncating(flat.As<TFrom>(), new Span<T>(target, length));
         if (flat.Valid == null) return target;
@@ -226,55 +233,106 @@ internal static unsafe class AggregateKernels
         return (Int128)sum;
     }
 
+    /// <summary>The sum in 128 bits of the values, of at most <paramref name="digits"/> (18) digits each, whose bit is set in <paramref name="valid"/> (null: of all).</summary>
+    public static Int128 Sum(long* values, ulong* valid, int rows, int digits)
+    {
+        int row = 0;
+        Int128 sum;
+        if (digits + DecimalMath.Digits(rows) <= 18)
+        {
+            // No sum of so many leaves 64 bits.
+            Vector256<long> sums = default;
+            fixed (ulong* masks = BlockKernels.QuadMasks)
+            {
+                if (valid == null) for (; row + 4 <= rows; row += 4) sums += Vector256.Load(values + row);
+                else for (; row + 4 <= rows; row += 4) sums += Vector256.Load(values + row) & Vector256.Load((long*)masks + 4 * (valid[row >> 6] >> (row & 63) & 15));
+            }
+            sum = Vector256.Sum(sums);
+        }
+        else
+        {
+            // Each value moved up by 2^63, to be none below 0, as two numbers of 32 bits: lanes of 64 hold the sums of 2^32 of those.
+            Vector256<ulong> low = Vector256.Create(0xFFFF_FFFFUL), sign = Vector256.Create(1UL << 63), lows = default, highs = default;
+            fixed (ulong* masks = BlockKernels.QuadMasks)
+            {
+                for (; row + 4 <= rows; row += 4)
+                {
+                    Vector256<ulong> four = Vector256.Load((ulong*)values + row);
+                    if (valid != null) four &= Vector256.Load(masks + 4 * (valid[row >> 6] >> (row & 63) & 15));
+                    four ^= sign;
+                    lows += four & low;
+                    highs += Vector256.ShiftRightLogical(four, 32);
+                }
+            }
+            sum = (Int128)Vector256.Sum(lows) + ((Int128)Vector256.Sum(highs) << 32) - ((Int128)row << 63);
+        }
+        for (; row < rows; row++) sum += valid == null || (valid[row >> 6] >> (row & 63) & 1) != 0 ? values[row] : 0;
+        return sum;
+    }
+
     /// <summary>
     /// Adds <paramref name="count"/> columns to the states of the groups of their rows: column <c>c</c> of row <c>i</c>
     /// to <c>states[groups[i] * count + c]</c>. Up to <see cref="Lanes"/> columns go in one pass: rows after another of
     /// one group wait for each other's sum, those columns do not.
     /// </summary>
-    public static void Add<T>(T** columns, int count, int* groups, int rows, T* states) where T : unmanaged, IAdditionOperators<T, T, T>
+    public static void Add<T>(T** columns, int count, int* groups, int rows, T* states) where T : unmanaged, IAdditionOperators<T, T, T> => Add<T, T>(columns, count, groups, rows, states);
+
+    /// <summary>The same of values of 64 bits added up in 128.</summary>
+    public static void Add(long** columns, int count, int* groups, int rows, Int128* states) => Add<long, Int128>(columns, count, groups, rows, states);
+
+    /// <summary>A value as the type it is added up in: its own, or 128 bits for 64.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static T As<TValue, T>(TValue value) where TValue : unmanaged where T : unmanaged
+    {
+        if (typeof(TValue) == typeof(T)) return Unsafe.As<TValue, T>(ref value);
+        Int128 wide = Unsafe.As<TValue, long>(ref value);
+        return Unsafe.As<Int128, T>(ref wide);
+    }
+
+    private static void Add<TValue, T>(TValue** columns, int count, int* groups, int rows, T* states) where TValue : unmanaged where T : unmanaged, IAdditionOperators<T, T, T>
     {
         for (int first = 0; first < count; first += Lanes)
         {
             T* state = states + first;
-            T* a = columns[first];
+            TValue* a = columns[first];
             switch (count - first)
             {
                 case 1:
-                    for (int i = 0; i < rows; i++) state[(long)groups[i] * count] += a[i];
+                    for (int i = 0; i < rows; i++) state[(long)groups[i] * count] += As<TValue, T>(a[i]);
                     break;
                 case 2:
                 {
-                    T* b = columns[first + 1];
+                    TValue* b = columns[first + 1];
                     for (int i = 0; i < rows; i++)
                     {
                         T* s = state + (long)groups[i] * count;
-                        s[0] += a[i];
-                        s[1] += b[i];
+                        s[0] += As<TValue, T>(a[i]);
+                        s[1] += As<TValue, T>(b[i]);
                     }
                     break;
                 }
                 case 3:
                 {
-                    T* b = columns[first + 1], c = columns[first + 2];
+                    TValue* b = columns[first + 1], c = columns[first + 2];
                     for (int i = 0; i < rows; i++)
                     {
                         T* s = state + (long)groups[i] * count;
-                        s[0] += a[i];
-                        s[1] += b[i];
-                        s[2] += c[i];
+                        s[0] += As<TValue, T>(a[i]);
+                        s[1] += As<TValue, T>(b[i]);
+                        s[2] += As<TValue, T>(c[i]);
                     }
                     break;
                 }
                 default:
                 {
-                    T* b = columns[first + 1], c = columns[first + 2], d = columns[first + 3];
+                    TValue* b = columns[first + 1], c = columns[first + 2], d = columns[first + 3];
                     for (int i = 0; i < rows; i++)
                     {
                         T* s = state + (long)groups[i] * count;
-                        s[0] += a[i];
-                        s[1] += b[i];
-                        s[2] += c[i];
-                        s[3] += d[i];
+                        s[0] += As<TValue, T>(a[i]);
+                        s[1] += As<TValue, T>(b[i]);
+                        s[2] += As<TValue, T>(c[i]);
+                        s[3] += As<TValue, T>(d[i]);
                     }
                     break;
                 }

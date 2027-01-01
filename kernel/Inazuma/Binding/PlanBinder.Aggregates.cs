@@ -214,7 +214,7 @@ internal sealed partial class PlanBinder
                 case ScalarExpr.Aggregation { kind.IsCount: true, isDistinct: true, expr.Value: var filtered } when Where(filtered) is var (value, condition):
                 {
                     var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(WhereHolds(condition, value)), true);
-                    if (input.Expressions.Aggregate(read, input.Scope, node, e, condition) is { } counted) return Known(counted);
+                    if (input.Expressions.Aggregate(read, input.Scope, node, e, condition, mayBeNarrow: true) is { } counted) return Known(counted);
                     return Failed(e);
                 }
                 // An aggregate of each value once: of the list of them, whatever rows they are of.
@@ -248,10 +248,10 @@ internal sealed partial class PlanBinder
                     when input.Expressions.WithFewerPlaces(added, input.Scope, node) is { } fewer && input.Expressions.TypeOf(sum, input.Scope, node) is { } wanted:
                 {
                     var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(sum.kind, FSharpOption<ScalarExpr>.Some(fewer), false);
-                    return input.Expressions.Aggregate(read, input.Scope, node, sum) is { } narrow ? ScalarExpr.NewCast(Known(narrow), LogicalType.NewArrow(wanted), true) : Failed(e);
+                    return input.Expressions.Aggregate(read, input.Scope, node, sum, mayBeNarrow: true) is { } narrow ? ScalarExpr.NewCast(Known(narrow), LogicalType.NewArrow(wanted), true) : Failed(e);
                 }
                 case ScalarExpr.Aggregation a:
-                    return input.Expressions.Aggregate(a, input.Scope, node) is { } aggregate ? Known(aggregate) : Failed(e);
+                    return input.Expressions.Aggregate(a, input.Scope, node, mayBeNarrow: true) is { } aggregate ? Known(aggregate) : Failed(e);
                 // (A list over steps that are not built, or in an order that is not: by keys after rows were left out by their number.)
                 case ScalarExpr.Function { func.IsImplode: true }:
                     return Refused(e);

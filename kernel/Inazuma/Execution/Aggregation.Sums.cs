@@ -39,17 +39,17 @@ internal sealed unsafe partial class AggregateTable
         public Loader<T> Visit<TFrom>(bool floating) where TFrom : unmanaged, INumber<TFrom> => new NumberLoader<TFrom, T>();
     }
 
-    /// <summary>Sums of one kind of number, those of a group side by side.</summary>
-    private class Sums<T> : IDisposable where T : unmanaged, INumber<T>
+    /// <summary>Sums of one kind of number, those of a group side by side: of values of <typeparamref name="TValue"/>, added up as <typeparamref name="T"/>.</summary>
+    private abstract class Sums<TValue, T> : IDisposable where TValue : unmanaged where T : unmanaged, INumber<T>
     {
-        private readonly List<(int Input, Loader<T> Loader)> _columns = [];
+        private readonly List<(int Input, Loader<TValue> Loader)> _columns = [];
         protected NativeArray<T> States { get; } = new();
 
         /// <summary>The sums of a group.</summary>
         protected int Stride => _columns.Count;
 
         /// <summary>The number of the sum of an input, a new one when it is not summed yet.</summary>
-        public int Of(int input, Loader<T> loader)
+        public int Of(int input, Loader<TValue> loader)
         {
             int known = _columns.FindIndex(c => c.Input == input);
             if (known >= 0) return known;
@@ -62,7 +62,7 @@ internal sealed unsafe partial class AggregateTable
         public void Add(ReadOnlySpan<ColumnBlock> blocks, int* groups, int only, int rows, BlockScratch scratch)
         {
             if (Stride == 0) return;
-            T** values = (T**)scratch.RentPointer<nint>(Stride);
+            TValue** values = (TValue**)scratch.RentPointer<nint>(Stride);
             int* bounds = scratch.RentPointer<int>(Stride);
             for (int c = 0; c < Stride; c++)
             {
@@ -77,21 +77,10 @@ internal sealed unsafe partial class AggregateTable
         protected virtual bool TryAdd(int column, in ColumnBlock block, int only) => false;
 
         /// <summary>Adds the values loaded; of a column that was added already (<see cref="TryAdd"/>) there are none.</summary>
-        protected virtual void Add(T** values, int* bounds, int* groups, int only, int rows)
-        {
-            T* states = Pointer(States);
-            if (groups != null) AggregateKernels.Add(values, Stride, groups, rows, states);
-            else
-            {
-                for (int c = 0; c < Stride; c++)
-                {
-                    if (values[c] != null) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], rows, bounds[c]);
-                }
-            }
-        }
+        protected abstract void Add(TValue** values, int* bounds, int* groups, int only, int rows);
 
         /// <summary>Adds the sums of <paramref name="other"/>: those of its group <c>g</c> to those of <c>groups[g]</c>.</summary>
-        public void Merge(Sums<T> other, ReadOnlySpan<int> groups, int first)
+        public void Merge(Sums<TValue, T> other, ReadOnlySpan<int> groups, int first)
         {
             if (Stride == 0) return;
             T* states = Pointer(States), others = Pointer(other.States) + (long)first * Stride;
@@ -116,9 +105,61 @@ internal sealed unsafe partial class AggregateTable
         public void Reserve(int count) => States.Reserve(count * Stride);
 
         /// <summary>The sums of the first <paramref name="count"/> groups of <paramref name="part"/> as those of the groups from <paramref name="at"/> on.</summary>
-        public virtual void Put(Sums<T> part, int count, int at) => part.States.AsSpan(0, count * Stride).CopyTo(States.AsSpan(at * Stride));
+        public virtual void Put(Sums<TValue, T> part, int count, int at) => part.States.AsSpan(0, count * Stride).CopyTo(States.AsSpan(at * Stride));
 
         public virtual void Dispose() => States.Dispose();
+    }
+
+    /// <summary>Sums of numbers of one type as that type has them.</summary>
+    private class Sums<T> : Sums<T, T> where T : unmanaged, INumber<T>
+    {
+        protected override void Add(T** values, int* bounds, int* groups, int only, int rows)
+        {
+            T* states = Pointer(States);
+            if (groups != null) AggregateKernels.Add(values, Stride, groups, rows, states);
+            else
+            {
+                for (int c = 0; c < Stride; c++)
+                {
+                    if (values[c] != null) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], rows, bounds[c]);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sums of decimals of at most 18 digits held in 64 bits, added up in 128: exact whatever the order, and of no more than the 38 digits of a sum, however many rows there are.
+    /// </summary>
+    private sealed class NarrowSums : Sums<long, Int128>
+    {
+        private readonly List<int> _digits = [];
+
+        public int Of(int input, int digits)
+        {
+            int state = Of(input, new NumberLoader<long, long>());
+            if (state == _digits.Count) _digits.Add(digits);
+            return state;
+        }
+
+        protected override bool TryAdd(int column, in ColumnBlock block, int only)
+        {
+            if (block is not { Storage: StorageType.Int64, Encoding: BlockEncoding.Flat }) return false;
+            Pointer(States)[(long)only * Stride + column] += AggregateKernels.Sum((long*)block.Values, block.Valid, block.Length, _digits[column]);
+            return true;
+        }
+
+        protected override void Add(long** values, int* bounds, int* groups, int only, int rows)
+        {
+            Int128* states = Pointer(States);
+            if (groups != null) AggregateKernels.Add(values, Stride, groups, rows, states);
+            else
+            {
+                for (int c = 0; c < Stride; c++)
+                {
+                    if (values[c] != null) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], null, rows, _digits[c]);
+                }
+            }
+        }
     }
 
     /// <summary>What an input's numbers are told by, those of a group side by side: one for each input, whatever is asked of it.</summary>
@@ -337,7 +378,7 @@ internal sealed unsafe partial class AggregateTable
             if (_carrying) _carries.Reserve(count * Stride);
         }
 
-        public override void Put(Sums<Int128> part, int count, int at)
+        public override void Put(Sums<Int128, Int128> part, int count, int at)
         {
             base.Put(part, count, at);
             if (!_carrying) return;

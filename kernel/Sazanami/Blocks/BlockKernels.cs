@@ -276,6 +276,27 @@ internal static unsafe partial class BlockKernels
     /// <summary>For two bits the masks of two values of 16 bytes.</summary>
     internal static readonly ulong[] PairMasks = [0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue];
 
+    /// <summary>For four bits the masks of four values of 8 bytes.</summary>
+    internal static readonly ulong[] QuadMasks = [.. Enumerable.Range(0, 64).Select(static i => (i >> 2 >> (i & 3) & 1) != 0 ? ulong.MaxValue : 0)];
+
+    /// <summary>The same as <see cref="Pick(ReadOnlySpan{ulong}, Int128*, Int128*, int, Int128*, int)"/> of values of 8 bytes, four at a time.</summary>
+    internal static void Pick(ReadOnlySpan<ulong> take, ulong* x, ulong* y, int step, ulong* target, int length)
+    {
+        if (length == 0) return;
+        int row = 0;
+        Vector256<ulong> one = Vector256.Create(*y);
+        fixed (ulong* masks = QuadMasks)
+        fixed (ulong* bits = take)
+        {
+            for (; row + 4 <= length; row += 4)
+            {
+                Vector256<ulong> mask = Vector256.Load(masks + 4 * (bits[row >> 6] >> (row & 63) & 15));
+                Vector256.ConditionalSelect(mask, Vector256.Load(x + row), step == 0 ? one : Vector256.Load(y + row)).Store(target + row);
+            }
+        }
+        for (; row < length; row++) target[row] = (take[row >> 6] >> (row & 63) & 1) != 0 ? x[row] : y[row * step];
+    }
+
     /// <summary>
     /// For each row the value of 16 bytes of <paramref name="x"/> where <paramref name="take"/> has its bit, else that of <paramref name="y"/>, one for every row where
     /// <paramref name="step"/> is 0. Two at a time, by a mask looked up: a choice by <c>?:</c> is a branch here, which rows in no pattern mislead.
@@ -304,6 +325,11 @@ internal static unsafe partial class BlockKernels
         if (sizeof(T) == 16)
         {
             Pick(take, (Int128*)x, (Int128*)y, 1, (Int128*)target, a.Length);
+            return target;
+        }
+        if (sizeof(T) == 8)
+        {
+            Pick(take, (ulong*)x, (ulong*)y, 1, (ulong*)target, a.Length);
             return target;
         }
         for (int row = 0; row < a.Length; row++) target[row] = (take[row >> 6] >> (row & 63) & 1) != 0 ? x[row] : y[row];
