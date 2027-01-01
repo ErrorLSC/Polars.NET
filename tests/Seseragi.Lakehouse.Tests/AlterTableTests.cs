@@ -174,6 +174,7 @@ public class AlterTableTests
         static Dictionary<string, string> One(string key, string value) => new() { [key] = value };
 
         Assert.Throws<DeltaException>(() => AlterTable.SetProperties(fs, table, One("delta.noSuchThing", "x")));
+        Assert.Equal("delta.universalFormat.config.iceberg.any", DeltaProperties.Checked("delta.universalFormat.config.iceberg.any", "x", refuseUnknown: true));
         Assert.Throws<DeltaException>(() => AlterTable.SetProperties(fs, table, One("delta.constraints.pos", "id > 0")));
         Assert.Throws<DeltaException>(() => AlterTable.SetProperties(fs, table, One("delta.columnMapping.mode", "id")));
         Assert.Throws<DeltaException>(() => AlterTable.SetProperties(fs, table, One("delta.enableDeletionVectors", "yes")));

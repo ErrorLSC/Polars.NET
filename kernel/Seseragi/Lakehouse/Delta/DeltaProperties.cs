@@ -13,6 +13,9 @@ internal static class DeltaProperties
     /// <summary>The prefix of a property that asks for a table feature by its name. Like the three below it goes into the protocol and is none of the table's own.</summary>
     public const string FeaturePrefix = "delta.feature.";
 
+    /// <summary>The prefix of what a table with UniForm says of its Iceberg metadata; any setting of Iceberg's may follow.</summary>
+    private const string IcebergSettingPrefix = "delta.universalFormat.config.iceberg.";
+
     /// <summary>The property that raises the reader version.</summary>
     public const string MinReaderVersionKey = "delta.minReaderVersion";
 
@@ -94,8 +97,8 @@ internal static class DeltaProperties
         if (key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase)) throw new DeltaException(AlterTable.ConstraintPropertyRefused(key));
         if (Known.GetValueOrDefault(key) is not { } known)
         {
-            return refuseUnknown && key.StartsWith("delta.", StringComparison.OrdinalIgnoreCase)
-                ? throw new DeltaException($"The table property '{key}' is not one Delta defines: check its spelling, or pass refuseUnknown: false to store it as given.")
+            return refuseUnknown && key.StartsWith("delta.", StringComparison.OrdinalIgnoreCase) && !key.StartsWith(IcebergSettingPrefix, StringComparison.OrdinalIgnoreCase)
+                ? throw new DeltaException($"The table property '{key}' is not one Delta defines: check its spelling. (A property of your own has another prefix than 'delta.'.)")
                 : key;
         }
         if (known == TableFeatures.ColumnMappingModeKey)
