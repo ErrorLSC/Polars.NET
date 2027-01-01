@@ -873,7 +873,8 @@ internal sealed partial class PlanBinder
             }
         }
         input = Without(rows, input.Scope.Columns.Count);
-        if (firstOf is not null && firstOf.Select(input.Scope.Find).ToArray() is var equal && !equal.Contains(ExpressionBinder.None) && equal.All(k => input.Expressions.CanBeKey(k, "Distinct")))
+        if (firstOf is not null && firstOf.Select(input.Scope.Find).ToArray() is var equal && !equal.Contains(ExpressionBinder.None) && equal.All(k => input.Expressions.CanBeKey(k, "Distinct"))
+            && (leading is not var (lead, _) || LeadingStep.Takes(input.Expressions.TypeOf(lead))))
             input.Expressions.Steps.Add(new LeadingStep([.. equal.Select(k => ColumnOf(input, k))], leading, 1));
         return Behind(input, new SortSink(Columns(input), [.. keys]));
     }

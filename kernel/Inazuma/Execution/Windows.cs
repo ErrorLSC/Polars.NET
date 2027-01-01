@@ -110,6 +110,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
         int by = functions[column - columns.Length].Order;
         if (!functions.All(f => f.Order == by && CountsRows(f, alsoDense: true))) return null;
         WindowOrder order = orders[by];
+        if (order.OrderBy is [var (lead, _), ..] && !LeadingStep.Takes(lead.Type)) return null;
         // Without an order all rows are tied: only what goes by their places tells one from another.
         if (order.OrderBy.Length == 0 && !functions.All(static f => f.Kind == WindowKind.Rank ? f.Tied == TiedRanks.Ordinal : f.Span == WindowSpan.ToRow)) return null;
         return new(order.PartitionBy, order.OrderBy is [var (first, key), ..] ? (first.Register, key) : null, (int)most);

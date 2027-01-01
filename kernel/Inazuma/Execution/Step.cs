@@ -2,6 +2,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Grouping;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Ordering;
 using Kaminari.Sazanami.Windowing;
@@ -258,6 +259,9 @@ internal sealed class LeadingStep(KeptColumn[] partitionBy, (int Register, SortK
     private readonly IArrowType[] _types = [.. partitionBy.Select(static k => k.Type)];
 
     public override IEnumerable<int> Reads => key is var (register, _) ? [.. _keys, register] : _keys;
+
+    /// <summary>Whether rows are told apart by a first key of a type: lists, maps and structs are no values of a block that are compared as they lie.</summary>
+    public static bool Takes(IArrowType type) => !NestedKeys.Are(type);
 
     private LeadingRows Start(Worker worker) => new(_types, most, worker.Shared(this, () => new LeadingBounds(most)));
 

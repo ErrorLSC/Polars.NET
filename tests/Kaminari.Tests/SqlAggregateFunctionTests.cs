@@ -68,6 +68,13 @@ public sealed class SqlAggregateFunctionTests
     [InlineData("approx_top_k(x % 2, 1) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)", "[1]/[1]/[0]/[1]")]
     public void Over_a_frame(string window, string expected) => Assert.Equal(expected, SqlAnswers.Of($"SELECT {window} FROM range(1, 5) t(x) ORDER BY x"));
 
+    /// <summary>The first rows by a struct or a list, which are found without leaving out rows before they are sorted.</summary>
+    [Theory]
+    [InlineData("SELECT x FROM range(7) t(x) QUALIFY row_number() OVER (ORDER BY {'a': x % 2, 'b': -x}) <= 2 ORDER BY x", "4/6")]
+    [InlineData("SELECT x FROM range(7) t(x) QUALIFY rank() OVER (PARTITION BY x % 2 ORDER BY [x % 3] DESC) = 1 ORDER BY x", "2/5")]
+    [InlineData("SELECT DISTINCT ON (x % 2) x FROM range(7) t(x) ORDER BY x % 2, {'a': -x}", "6/5")]
+    public void The_first_rows_by_a_nested_key(string sql, string expected) => Assert.Equal(expected, SqlAnswers.Of(sql));
+
     // d: numbers with both zeros, NaN and nulls; b: few values, and nulls.
     private const string Mixed = """
         (SELECT i, h, CASE WHEN h % 11 = 0 THEN NULL ELSE h % 9 END b, CASE h % 13 WHEN 0 THEN NULL WHEN 1 THEN 'nan'::DOUBLE WHEN 2 THEN '-0.0'::DOUBLE WHEN 3 THEN 0 ELSE h % 97 / 4.0 END d
