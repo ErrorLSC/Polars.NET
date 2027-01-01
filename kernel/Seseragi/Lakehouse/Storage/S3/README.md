@@ -9,7 +9,8 @@ Iceberg REST catalogs on AWS (`RestSigV4Auth`).
 | You need | Use |
 |---|---|
 | A table on S3 | `CloudStorage.TryOpen` (in the folder above), which uses all of this |
-| The settings of a bucket from keys, environment and `~/.aws` | `S3Settings.ResolveAsync` (looks the region up when nothing names it), `S3Settings.Resolve` |
+| The settings of a bucket from keys, environment and `~/.aws` | `S3Settings.ResolveAsync` (looks the region up when nothing names it), blocking `S3Settings.Resolve` |
+| The environment's AWS credentials alone, for another service | `S3Settings.EnvironmentCredentials` |
 | Requests to one bucket | `S3Client` |
 | A request to an AWS service signed | `SigV4.Authorization` |
 | The region of a bucket | `BucketRegions.FindAsync` |

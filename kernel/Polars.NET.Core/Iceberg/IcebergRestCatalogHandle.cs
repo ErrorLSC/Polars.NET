@@ -62,7 +62,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
                 clientSecret ?? throw new ArgumentException("OAuth2 client credentials need the client secret.", nameof(clientSecret)), scope, null),
             (null, null, { } region) => awsEnvironment is null
                 ? RestSigV4Auth.FromEnvironment(region, sigV4Service ?? RestSigV4Auth.DefaultService)
-                : RestSigV4Auth.From(region, sigV4Service ?? RestSigV4Auth.DefaultService, awsEnvironment, null, null),
+                : RestSigV4Auth.From(region, sigV4Service ?? RestSigV4Auth.DefaultService, awsEnvironment, awsCredentials: null),
             _ => null,
         };
     }

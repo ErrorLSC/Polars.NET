@@ -104,14 +104,14 @@ public class RestSigV4Tests
     public void The_environments_keys_sign_and_unusable_ones_are_refused()
     {
         RestSigV4Auth auth = RestSigV4Auth.From("eu-west-1", "glue",
-            new Dictionary<string, string> { ["AWS_ACCESS_KEY_ID"] = "AKENV", ["AWS_SECRET_ACCESS_KEY"] = "SK", ["AWS_SESSION_TOKEN"] = "TOK" }, null, null);
+            new Dictionary<string, string> { ["AWS_ACCESS_KEY_ID"] = "AKENV", ["AWS_SECRET_ACCESS_KEY"] = "SK", ["AWS_SESSION_TOKEN"] = "TOK" }, awsCredentials: null);
         using var request = new HttpRequestMessage(HttpMethod.Get, PercentEncoding.AsWritten("https://rest.example.com/v1/config"));
         auth.Authorize(request, []);
         Assert.StartsWith("AWS4-HMAC-SHA256 Credential=AKENV/", Assert.Single(request.Headers.GetValues("Authorization")));
         Assert.Equal("TOK", Assert.Single(request.Headers.GetValues("X-Amz-Security-Token")));
 
         var e = Assert.Throws<ArgumentException>(() => RestSigV4Auth.From("eu-west-1", "glue",
-            new Dictionary<string, string> { ["AWS_ACCESS_KEY_ID"] = "AK" }, null, null));
+            new Dictionary<string, string> { ["AWS_ACCESS_KEY_ID"] = "AK" }, awsCredentials: null));
         Assert.Contains("an access key is given without its secret", e.Message);
     }
 

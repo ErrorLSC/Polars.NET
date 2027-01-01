@@ -35,18 +35,16 @@ internal sealed class RestSigV4Auth(string region, string service, CredentialSou
     /// </summary>
     /// <exception cref="ArgumentException">The environment's AWS settings are not usable (as for an S3 store).</exception>
     public static RestSigV4Auth FromEnvironment(string region, string service) =>
-        From(region, service, CloudStorage.ProcessEnvironment(), CloudStorage.AwsFile("config"), CloudStorage.AwsFile("credentials"));
+        From(region, service, CloudStorage.ProcessEnvironment(), CloudStorage.AwsFile("credentials"));
 
-    /// <summary>As <see cref="FromEnvironment"/>, from the given environment variables and <c>~/.aws</c> files (tests).</summary>
-    internal static RestSigV4Auth From(string region, string service, IReadOnlyDictionary<string, string> environment, string? awsConfig, string? awsCredentials)
+    /// <summary>As <see cref="FromEnvironment"/>, from the given environment variables and the text of <c>~/.aws/credentials</c> (tests).</summary>
+    internal static RestSigV4Auth From(string region, string service, IReadOnlyDictionary<string, string> environment, string? awsCredentials)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(region);
         ArgumentException.ThrowIfNullOrWhiteSpace(service);
-        // A bucket and an endpoint the settings need and the signer does not use: no region lookup is made.
-        var options = new Dictionary<string, string>(StringComparer.Ordinal) { [StorageOptionKeys.AwsRegion] = region, [StorageOptionKeys.AwsEndpoint] = "https://signing.invalid" };
-        S3Settings settings = S3Settings.Resolve("iceberg-rest", options, environment, awsConfig, out string? reason, awsCredentialsFile: awsCredentials)
-                              ?? throw new ArgumentException($"The AWS settings of this environment cannot sign catalog requests: {reason}.");
-        return new RestSigV4Auth(region, service, settings.Credential
+        CredentialSource<AwsCredential>? credentials = S3Settings.EnvironmentCredentials(region, environment, awsCredentials, out string? reason);
+        if (reason is not null) throw new ArgumentException($"The AWS settings of this environment cannot sign catalog requests: {reason}.");
+        return new RestSigV4Auth(region, service, credentials
             ?? throw new ArgumentException("The AWS settings of this environment skip signing (AWS_SKIP_SIGNATURE), so they cannot sign catalog requests."));
     }
 

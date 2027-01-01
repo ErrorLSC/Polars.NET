@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Text.RegularExpressions;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -9,7 +10,7 @@ namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
 /// The S3 settings of a set of configuration keys, read as the widely used Rust <c>object_store</c> reads them (same
 /// key names and aliases, case-insensitive, <c>AWS_*</c> environment variables below explicit keys), so one set of
 /// keys means the same here as in an engine built on that library. Settings this client does not implement leave
-/// the location to another implementation (see <see cref="Resolve"/>).
+/// the location to another implementation (see <see cref="ResolveAsync"/>).
 /// </summary>
 internal sealed partial record S3Settings(
     string BucketEndpoint, string Region, CredentialSource<AwsCredential>? Credential, S3Headers? Headers = null, HttpOptions? Http = null,
@@ -65,27 +66,6 @@ internal sealed partial record S3Settings(
     internal delegate ValueTask<string?> RegionLookup(string bucket, HttpOptions http, bool async, CancellationToken cancellationToken);
 
     /// <summary>
-    /// <see cref="Resolve"/> with the bucket's region looked up in the caller's mode when nothing names one. Resolving
-    /// is pure but for that lookup: a first pass tells whether one is needed (and with which connection options), a
-    /// second takes the region found.
-    /// </summary>
-    internal static async ValueTask<(S3Settings? Settings, string? Reason)> ResolveAsync(
-        string bucket, IReadOnlyDictionary<string, string> options, IReadOnlyDictionary<string, string> environment, string? awsConfigFile,
-        RegionLookup? lookupRegion, string? awsCredentialsFile, RetrySettings? retry, bool async, CancellationToken cancellationToken)
-    {
-        HttpOptions? lookupWith = null;
-        S3Settings? settings = Resolve(bucket, options, environment, awsConfigFile, out string? reason, (_, http) =>
-        {
-            lookupWith = http;
-            return null;
-        }, awsCredentialsFile, retry);
-        if (settings is null && lookupWith is not null && lookupRegion is not null
-            && await lookupRegion(bucket, lookupWith, async, cancellationToken).ConfigureAwait(false) is { } region)
-            settings = Resolve(bucket, options, environment, awsConfigFile, out reason, (_, _) => region, awsCredentialsFile, retry);
-        return (settings, reason);
-    }
-
-    /// <summary>
     /// The settings for bucket <paramref name="bucket"/>, or null with the reason when they need something this
     /// client does not implement (S3 Express, https:// proxies, checksums, conditional puts other than ETags, ...).
     /// </summary>
@@ -93,19 +73,79 @@ internal sealed partial record S3Settings(
     /// <param name="options">Explicit configuration keys.</param>
     /// <param name="environment">Environment variables (the process environment in production).</param>
     /// <param name="awsConfigFile">The text of <c>~/.aws/config</c>, if there is one.</param>
-    /// <param name="reason">Why the settings cannot be served, when null is returned.</param>
     /// <param name="lookupRegion">
     /// Finds a bucket's region when nothing names one and no endpoint is given (null: the location is not served).
     /// </param>
     /// <param name="awsCredentialsFile">The text of <c>~/.aws/credentials</c>, if there is one.</param>
     /// <param name="retry">Retry settings for fetching temporary credentials.</param>
+    /// <param name="async">Whether the region is looked up asynchronously (false: on the calling thread).</param>
+    /// <param name="cancellationToken">Cancels the lookup.</param>
+    internal static async ValueTask<(S3Settings? Settings, string? Reason)> ResolveAsync(
+        string bucket, IReadOnlyDictionary<string, string> options, IReadOnlyDictionary<string, string> environment, string? awsConfigFile,
+        RegionLookup? lookupRegion, string? awsCredentialsFile, RetrySettings? retry, bool async, CancellationToken cancellationToken)
+    {
+        if (Merge(options, environment, awsCredentialsFile, out string? reason) is not { } config) return (null, reason);
+        string? region = config.Region(awsConfigFile);
+        if (region is null && lookupRegion is not null) region = await lookupRegion(bucket, config.Http, async, cancellationToken).ConfigureAwait(false);
+        if (region is null) return (null, "no region is given (aws_region or AWS_REGION) and the bucket's region could not be looked up");
+        return (Of(bucket, region, config, retry ?? RetrySettings.Default, out reason), reason);
+    }
+
+    /// <summary><see cref="ResolveAsync"/>, blocking.</summary>
     internal static S3Settings? Resolve(
         string bucket, IReadOnlyDictionary<string, string> options, IReadOnlyDictionary<string, string> environment,
-        string? awsConfigFile, out string? reason, Func<string, HttpOptions, string?>? lookupRegion = null,
-        string? awsCredentialsFile = null, RetrySettings? retry = null)
+        string? awsConfigFile, out string? reason, RegionLookup? lookupRegion = null, string? awsCredentialsFile = null, RetrySettings? retry = null)
     {
-        // The environment first, then the engine's reading of ~/.aws/credentials (keys the environment lacks),
-        // explicit keys over both.
+        (S3Settings? settings, reason) = DualMode.Sync(
+            ResolveAsync(bucket, options, environment, awsConfigFile, lookupRegion, awsCredentialsFile, retry, async: false, default));
+        return settings;
+    }
+
+    /// <summary>
+    /// The credentials the environment and <c>~/.aws/credentials</c> give a client without settings of its own, for
+    /// requests in <paramref name="region"/> (to any service). Null: requests go unsigned, or with a reason, the
+    /// environment's settings are not usable.
+    /// </summary>
+    internal static CredentialSource<AwsCredential>? EnvironmentCredentials(
+        string region, IReadOnlyDictionary<string, string> environment, string? awsCredentialsFile, out string? reason) =>
+        Merge(FrozenDictionary<string, string>.Empty, environment, awsCredentialsFile, out reason) is { } config
+            ? Credentials(config, region, RetrySettings.Default, out reason)
+            : null;
+
+    /// <summary>
+    /// A configuration by canonical keys: the environment first, then the engine's reading of <c>~/.aws/credentials</c>
+    /// (keys the environment lacks), explicit keys over both.
+    /// </summary>
+    /// <param name="Explicit">The explicit keys alone.</param>
+    /// <param name="Environment">The environment's keys alone.</param>
+    /// <param name="All">The keys of all sources.</param>
+    /// <param name="Http">The connection options among them.</param>
+    private sealed record Configuration(
+        Dictionary<string, string> Explicit, Dictionary<string, string> Environment, Dictionary<string, string> All, HttpOptions Http)
+    {
+        public string? Value(string key) => All.GetValueOrDefault(key);
+
+        public bool IsTrue(string key) => ConfigValues.IsTrue(Value(key));
+
+        public string? Endpoint => Value("s3_endpoint") ?? Value("endpoint");
+
+        /// <summary>
+        /// The region the configuration names, null for none: a default region never replaces a region set before it, the
+        /// config file (its text) fills in after the environment, and an endpoint without a region means <c>us-east-1</c>.
+        /// </summary>
+        public string? Region(string? awsConfigFile) =>
+            Explicit.GetValueOrDefault("region")
+            ?? Environment.GetValueOrDefault("region")
+            ?? Environment.GetValueOrDefault("default_region")
+            ?? (awsConfigFile is not null && RegionEntry().Match(awsConfigFile) is { Success: true } match ? match.Groups[1].Value : null)
+            ?? Explicit.GetValueOrDefault("default_region")
+            ?? (Endpoint is null ? null : "us-east-1");
+    }
+
+    /// <summary>The configuration of all sources, or null with the reason when a setting is not served or not readable.</summary>
+    private static Configuration? Merge(
+        IReadOnlyDictionary<string, string> options, IReadOnlyDictionary<string, string> environment, string? awsCredentialsFile, out string? reason)
+    {
         var fromEnvironment = new Dictionary<string, string>(StringComparer.Ordinal);
         ConfigValues.Add(fromEnvironment, environment, Aliases, "AWS_");
         var explicitKeys = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -128,43 +168,26 @@ internal sealed partial record S3Settings(
                 return null;
             }
         }
+        return HttpOptions.From(config, out reason) is { } http ? new Configuration(explicitKeys, fromEnvironment, config, http) : null;
 
-        if (HttpOptions.From(config, out reason) is not { } http) return null;
-
-        string? endpoint = config.GetValueOrDefault("s3_endpoint") ?? config.GetValueOrDefault("endpoint");
-        // A default region never replaces a region set before it; the config file fills in after the environment.
-        string? region = explicitKeys.GetValueOrDefault("region")
-            ?? fromEnvironment.GetValueOrDefault("region")
-            ?? fromEnvironment.GetValueOrDefault("default_region");
-        if (region is null && awsConfigFile is not null)
+        static bool Served(string key, string value) => key switch
         {
-            Match match = RegionEntry().Match(awsConfigFile);
-            if (match.Success) region = match.Groups[1].Value;
-        }
-        region ??= explicitKeys.GetValueOrDefault("default_region");
-        if (region is null)
-        {
-            if (endpoint is null)
-            {
-                region = lookupRegion?.Invoke(bucket, http);
-                if (region is null)
-                {
-                    reason = "no region is given (aws_region or AWS_REGION) and the bucket's region could not be looked up";
-                    return null;
-                }
-            }
-            else
-            {
-                region = "us-east-1";
-            }
-        }
+            "region" or "default_region" or "endpoint" or "s3_endpoint" or "virtual_hosted_style_request" or "request_payer"
+                or "sse" or "sse_kms_key_id" or "sse_bucket_key_enabled" or "sse_customer_key" => true,
+            "s3_express" => ConfigValues.IsFalse(value),
+            "conditional_put" => value.Equals("etag", StringComparison.OrdinalIgnoreCase),
+            _ => Ignored.Contains(key) || CredentialKeys.Contains(key) || HttpOptions.Keys.Contains(key),
+        };
+    }
 
-        CredentialSource<AwsCredential>? credential = Credentials(config, region, retry ?? RetrySettings.Default, http, out reason);
+    /// <summary>The settings of a bucket in <paramref name="region"/>, or null with the reason.</summary>
+    private static S3Settings? Of(string bucket, string region, Configuration config, RetrySettings retry, out string? reason)
+    {
+        CredentialSource<AwsCredential>? credential = Credentials(config, region, retry, out reason);
         if (reason is not null) return null;
-        if (S3Headers.From(config, out reason) is not { } headers) return null;
+        if (S3Headers.From(config.All, out reason) is not { } headers) return null;
 
-        bool virtualHosted = config.TryGetValue("virtual_hosted_style_request", out string? hosted) && IsTrue(hosted);
-        string bucketEndpoint = (endpoint, virtualHosted) switch
+        string bucketEndpoint = (config.Endpoint, config.IsTrue("virtual_hosted_style_request")) switch
         {
             ({ } e, true) => e,
             ({ } e, false) => e.TrimEnd('/') + "/" + bucket,
@@ -173,17 +196,8 @@ internal sealed partial record S3Settings(
         };
         // Uploaded data unsigned: as the key says, else over HTTPS only (object_store's default is never; the AWS SDKs'
         // is over HTTPS).
-        bool? unsigned = config.TryGetValue("unsigned_payload", out string? unsignedText) ? ConfigValues.Bool(unsignedText) : null;
-        return new S3Settings(bucketEndpoint, region, credential, headers, http, unsigned);
-
-        static bool Served(string key, string value) => key switch
-        {
-            "region" or "default_region" or "endpoint" or "s3_endpoint" or "virtual_hosted_style_request" or "request_payer"
-                or "sse" or "sse_kms_key_id" or "sse_bucket_key_enabled" or "sse_customer_key" => true,
-            "s3_express" => IsFalse(value),
-            "conditional_put" => value.Equals("etag", StringComparison.OrdinalIgnoreCase),
-            _ => Ignored.Contains(key) || CredentialKeys.Contains(key) || HttpOptions.Keys.Contains(key),
-        };
+        bool? unsigned = config.Value("unsigned_payload") is { } text ? ConfigValues.Bool(text) : null;
+        return new S3Settings(bucketEndpoint, region, credential, headers, config.Http, unsigned);
     }
 
     /// <summary>
@@ -224,44 +238,40 @@ internal sealed partial record S3Settings(
     /// metadata service. Null with no reason: unsigned requests.
     /// </summary>
     private static CredentialSource<AwsCredential>? Credentials(
-        Dictionary<string, string> config, string region, RetrySettings retry, HttpOptions http, out string? reason)
+        Configuration config, string region, RetrySettings retry, out string? reason)
     {
         reason = null;
-        string? Value(string key) => config.GetValueOrDefault(key);
-        bool hasKey = config.ContainsKey("access_key_id"), hasSecret = config.ContainsKey("secret_access_key");
+        HttpOptions http = config.Http;
+        bool hasKey = config.All.ContainsKey("access_key_id"), hasSecret = config.All.ContainsKey("secret_access_key");
         if (hasKey != hasSecret)
         {
             reason = hasKey ? "an access key is given without its secret (aws_secret_access_key)" : "a secret is given without its access key (aws_access_key_id)";
             return null;
         }
-        if (IsTrue(Value("skip_signature") ?? "false")) return null;
+        if (config.IsTrue("skip_signature")) return null;
 
         if (hasKey)
         {
-            string? token = Value("token") is { Length: > 0 } t ? t : null;
-            return new StaticCredential<AwsCredential>(new AwsCredential(Value("access_key_id")!, Value("secret_access_key")!, token));
+            string? token = config.Value("token") is { Length: > 0 } t ? t : null;
+            return new StaticCredential<AwsCredential>(new AwsCredential(config.Value("access_key_id")!, config.Value("secret_access_key")!, token));
         }
-        if (Value("web_identity_token_file") is { } tokenFile && Value("role_arn") is { } roleArn)
+        if (config.Value("web_identity_token_file") is { } tokenFile && config.Value("role_arn") is { } roleArn)
         {
-            string session = Value("role_session_name") ?? "WebIdentitySession";
-            string sts = Value("sts_endpoint") ?? $"https://sts.{region}.amazonaws.com";
+            string session = config.Value("role_session_name") ?? "WebIdentitySession";
+            string sts = config.Value("sts_endpoint") ?? $"https://sts.{region}.amazonaws.com";
             return SharedCredentials<AwsCredential>.Get(["web", tokenFile, roleArn, session, sts, http.Key],
                 () => AwsCredentialSources.WebIdentity(tokenFile, roleArn, session, sts, retry, http: http));
         }
-        if (Value("container_credentials_relative_uri") is { } relative)
+        if (config.Value("container_credentials_relative_uri") is { } relative)
         {
             string url = AwsCredentialSources.TaskEndpoint + relative;
             return SharedCredentials<AwsCredential>.Get(["task", url, http.Key], () => AwsCredentialSources.Task(url, retry, http: http));
         }
-        if (Value("container_credentials_full_uri") is { } full && Value("container_authorization_token_file") is { } podToken)
+        if (config.Value("container_credentials_full_uri") is { } full && config.Value("container_authorization_token_file") is { } podToken)
             return SharedCredentials<AwsCredential>.Get(["pod", full, podToken, http.Key], () => AwsCredentialSources.Pod(full, podToken, retry, http: http));
-        string metadata = Value("metadata_endpoint") ?? AwsCredentialSources.DefaultMetadataEndpoint;
-        bool v1 = IsTrue(Value("imdsv1_fallback") ?? "false");
+        string metadata = config.Value("metadata_endpoint") ?? AwsCredentialSources.DefaultMetadataEndpoint;
+        bool v1 = config.IsTrue("imdsv1_fallback");
         return SharedCredentials<AwsCredential>.Get(["instance", metadata, v1 ? "v1" : "v2", http.Key],
             () => AwsCredentialSources.Instance(metadata, v1, retry, http: http));
     }
-
-    private static bool IsTrue(string value) => ConfigValues.IsTrue(value);
-
-    private static bool IsFalse(string value) => ConfigValues.IsFalse(value);
 }

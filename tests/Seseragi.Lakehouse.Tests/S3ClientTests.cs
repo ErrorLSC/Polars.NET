@@ -307,17 +307,17 @@ public class S3ClientTests
         // Vended credentials name no region: the bucket's region is asked for, as the engine's own store does.
         var keys = new Dictionary<string, string> { ["aws_access_key_id"] = "id", ["aws_secret_access_key"] = "secret" };
         var asked = new List<string>();
-        S3Settings found = S3Settings.Resolve("bucket", keys, NoEnvironment, null, out _, (b, _) => { asked.Add(b); return "eu-central-1"; })!;
+        S3Settings found = S3Settings.Resolve("bucket", keys, NoEnvironment, null, out _, (b, _, _, _) => { asked.Add(b); return new("eu-central-1"); })!;
         Assert.Equal("eu-central-1", found.Region);
         Assert.Equal("https://s3.eu-central-1.amazonaws.com/bucket", found.BucketEndpoint);
         Assert.Equal(["bucket"], asked);
 
-        Assert.Null(S3Settings.Resolve("bucket", keys, NoEnvironment, null, out string? reason, (_, _) => null));
+        Assert.Null(S3Settings.Resolve("bucket", keys, NoEnvironment, null, out string? reason, (_, _, _, _) => new((string?)null)));
         Assert.Contains("region", reason);
         Assert.Equal("us-east-1", S3Settings.Resolve("bucket", new Dictionary<string, string>(keys) { ["aws_endpoint"] = "http://h:1" }, NoEnvironment, null, out _,
-            (_, _) => throw new InvalidOperationException("no lookup with an endpoint"))!.Region);
+            (_, _, _, _) => throw new InvalidOperationException("no lookup with an endpoint"))!.Region);
         // Without credentials the instance's are used, in the bucket's region.
-        S3Settings instance = S3Settings.Resolve("bucket", new Dictionary<string, string>(), NoEnvironment, null, out _, (_, _) => "eu-north-1")!;
+        S3Settings instance = S3Settings.Resolve("bucket", new Dictionary<string, string>(), NoEnvironment, null, out _, (_, _, _, _) => new("eu-north-1"))!;
         Assert.Equal("eu-north-1", instance.Region);
         Assert.StartsWith("instance metadata", Assert.IsType<CachedCredential<AwsCredential>>(instance.Credential).Origin);
     }
