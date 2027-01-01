@@ -1,0 +1,48 @@
+# Delta/Write
+
+What every engine that writes a Delta table shares, whoever reads and writes the rows: the files' schema, names and
+add actions, the definition of a new table, the expressions a table keeps, the plan and the commit of an operation.
+Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as the entry points they commit through
+(`Transaction`, `Checkpoints`). The engines are `Polars.NET.Core` (its `Delta/` folder) and `Inazuma.Lakehouse`.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| The protocol, metadata and mapped schema of a table made or replaced | `TableDefinitions.MetadataOf`; for a replaced one `Carried` first (the properties it keeps), then `RefuseUnboundConstraints` and `RefuseDroppedChangeFeedColumns` |
+| CHECK constraints, generated columns and defaults bound over the table's columns | `TableExpressions` (`Bind`, `Generated`, `Defaults`, `BindNewCheck`) |
+| A column change refused because an expression reads the column | `TableExpressions.RefuseDependents` |
+| The path, size and Arrow schema of a data file | `DataFiles` (`PathOf`, `TargetFileSize`, `WriterSchema`, `InFile`) |
+| The add actions of files just written | `DataFiles.Added`, from each one's `WrittenFile` |
+| The rows an operation touches, by file | `RowsByFile`, collected with `RowsByFile.Builder` |
+| The actions of a DELETE, UPDATE or MERGE | `DmlPlan` (`Remove`, `MarkDeletedAsync`, `Adds`, `ChangeFiles`), then `AddTo` |
+| The files an OPTIMIZE puts together, and its commit | `Compaction`; of a clustered table `Cubes` |
+| A commit, with the checkpoint and log cleanup that are due after it | `TableCommits.CommitAsync` |
+| An operation run again after a commit conflict | `ConflictRetry.RunAsync` |
+
+## Files
+
+| File | What it holds |
+|---|---|
+| `DataFiles.cs` | `DataFiles`, `WrittenFile`: the files' schema (field ids, physical names, map columns), names, target size, add actions with statistics, NOT NULL inside structs, a partition value as the log writes it. |
+| `TableDefinitions.cs` | `TableDefinitions`: protocol and metadata from columns and properties, partition columns checked, what a replaced table keeps and what it refuses. |
+| `TableExpressions.cs` | `TableExpressions`: the table's Spark SQL expressions bound to the query compiler's IR, the columns they read, values as a violation shows them. |
+| `DmlPlan.cs` | `DmlPlan`, `RowsByFile`: an operation's actions, collected file by file; deletion vectors merged and written. |
+| `Compaction.cs` | `Compaction`: files grouped by partition and packed into bins, Z-order columns checked, the commit of an OPTIMIZE and its metrics. |
+| `Cubes.cs` | `Cubes`, `CubeSizes`: the files of a clustered table an OPTIMIZE takes, put into cubes; their tags and commit. |
+| `TableCommits.cs` | `TableCommits`: commit, then the checkpoint when one is due; a table loaded if there is one. |
+| `ConflictRetry.cs` | `ConflictRetry`: an operation tried again, with a growing wait, when another writer's commit conflicts. |
+
+## Rules
+
+* **Nothing here reads or writes data files** (`DmlPlan` reads and writes deletion vectors). The engine writes them
+  through a `TrackingFileSystem` and hands over paths, sizes and footers.
+* **An attempt reads the table anew.** `ConflictRetry` runs the whole operation again: a plan made from one snapshot is
+  never committed onto another.
+* **A failed checkpoint is not a failed write.** `TableCommits` runs after the commit, is not cancelled and only traces
+  what goes wrong.
+* **`DataFiles.Added` disposes the footers it is given**, also when it throws.
+* **Rows moved are not rows changed.** Files an OPTIMIZE writes go through `Compaction.Rearranged`, and the files they
+  replace are removed with `dataChange: false`.
+* **Names in the log are physical, names here logical.** Partition values are keyed by logical names until
+  `DataFiles.Logged` keys them for an action.

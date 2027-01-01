@@ -2,8 +2,9 @@
 
 A managed Delta Lake kernel: it reads a table's transaction log into a snapshot, commits new versions, and runs the
 table operations (DDL, table features, checkpoints, log cleanup, vacuum, restore, change data feed, conversion), with
-delta-spark's semantics. It reads and writes the log only: data files are read and written by its caller
-(`Polars.NET.Core`'s `Delta/` folder, on the Seseragi Parquet reader and writer), which hands it the actions to commit.
+delta-spark's semantics. It reads and writes the log only: data files are read and written by its callers
+(`Polars.NET.Core`'s `Delta/` folder and `Inazuma.Lakehouse`, on the Seseragi Parquet reader and writer), which hand it the
+actions to commit.
 Storage is any `IFileSystem` / `IWritableFileSystem` of the Lakehouse engine (local disk, object stores, a catalog's
 storage).
 
@@ -80,6 +81,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `FileTypes.cs` | Footer checks for REORG: a file holding a column in an older type, or data of a dropped column. |
 | `Intervals.cs` | Spark interval properties (retentions): parsed, read, checked. |
 | `DeltaException.cs` | The exception hierarchy. |
+| `DeltaSession.cs` | `DeltaSession.TimeZone`: the zone in which times without an offset in the log and in partition text are read. |
 
 ## Folders
 
@@ -88,8 +90,8 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `Actions/` | The log's action model, its JSON reader and writer, checkpoint rows as actions, file statistics text, deletion vectors. See [Actions/README.md](Actions/README.md). |
 | `Log/` | The log's files: naming, the segment that rebuilds a version, checkpoint reading, replay, commit times. See [Log/README.md](Log/README.md). |
 | `Schema/` | The schema model and schema evolution. See [Schema/README.md](Schema/README.md). |
-| `Scan/` | A table at one version as one dataset of Parquet files, for the managed query engine (`kernel/Inazuma.Lakehouse`): `DeltaScan` (columns under the table's names and types, partition values, deletion vectors, the files a filter leaves, each row's place, some rows of some files), `LogStatistics` (rows and bounds as the log tells them), `DeltaVersions` (the newest version, or a named one, looked for again and again). |
-| `Write/` | What every engine that writes a table shares: `DataFiles` (names, sizes, schema of the files, the actions that add them), `TableDefinitions` (protocol and metadata of a table made or replaced), `TableExpressions` (constraints, generated columns and defaults bound over its columns), `TableCommits` (commit and checkpoint), `RowsByFile` and `DmlPlan` (the rows an operation touches, by file as roaring bitmaps, and the actions it commits for them: files removed and added, rows marked in deletion vectors, change files), `Compaction` (which files an OPTIMIZE puts together, and its commit), `Cubes` (the same of a clustered table), `ConflictRetry`. |
+| `Scan/` | A table at one version as one dataset of Parquet files, for the managed query engine (`kernel/Inazuma.Lakehouse`). See [Scan/README.md](Scan/README.md). |
+| `Write/` | What every engine that writes a table shares: files, definitions, expressions, the plan and the commit of an operation. See [Write/README.md](Write/README.md). |
 | `Skipping/` | File skipping by statistics and partition values. See [Skipping/README.md](Skipping/README.md). |
 | `Uniform/` | Delta commits converted to Iceberg metadata (UniForm). See [Uniform/README.md](Uniform/README.md). |
 

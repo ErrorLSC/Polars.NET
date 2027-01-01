@@ -1,0 +1,63 @@
+# Kaminari.Seseragi.Lakehouse.Iceberg.Writing
+
+Everything written of a table but its rows: metadata JSON, manifests and manifest lists, delete files, the manifest
+entries of data files; and the commit that makes them the table's.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| A new table's schema ids and partition spec | `NewTables.AssignIds`, `NewTables.Spec`; its sort order by `SortOrders.Fields` |
+| A table at a path made, staged or loaded to commit to | `PathTables.Create`, `StageAsync`, `Load`; then a `PathTarget` |
+| Where a new file goes | `TableLocations.DataFile`, `TableLocations.MetadataFile` |
+| The schema a data file is written by | `IcebergAvroSchema`, `IcebergOrcSchema` (Parquet: `Scan/IcebergArrow`) |
+| The entry of a data file, with its metrics | `DataFileMetrics.Of`, `OrcDataFiles.Of`, `AvroDataFiles.Of`, by the table's `MetricsConfig` |
+| Rows deleted by position | `PositionDeleteFiles.Write` (format version 2), `DeletionVectorFiles.WriteAsync` (3) |
+| A snapshot of an operation Java's library has | a `SnapshotOperation`, then its `CommitAsync` |
+| A snapshot with rules of its own | a `SnapshotChange`, then `SnapshotProducer.CommitAsync` |
+| A snapshot applied to `main` | `CherryPick.RunAsync` |
+| A change of metadata without a snapshot | a `TableChange` given to `ICommitTarget.TryCommitAsync` (edits by users: `Evolution/`) |
+
+## Files
+
+| File | What it holds |
+|---|---|
+| `SnapshotProducer.cs` | `SnapshotProducer`: a snapshot made and committed, again when another writer was first; `SnapshotChange`: what it adds and removes, and what conflicts with it. |
+| `SnapshotOperations.cs` | `SnapshotOperation` and its kinds: `AppendFiles`, `OverwriteFiles`, `DeleteFiles`, `ReplacePartitions`, `RowDelta`; `IsolationLevel`. |
+| `CommitValidation.cs` | `CommitValidation`: whether what other writers committed meanwhile conflicts with a change. |
+| `CherryPick.cs` | `CherryPick`; `Wap`: the summary members of write-audit-publish. |
+| `TableChange.cs` | `TableChange`: a commit as `TableUpdate`s and the `TableRequirement`s it was made for, in the REST catalog's terms. |
+| `CommitTarget.cs` | `ICommitTarget`: the table a change is committed to. |
+| `PathTarget.cs`, `PathTables.cs` | `PathTarget`, `PathTable`, `PathTables`: tables at a path, a commit the creation of the next metadata file. |
+| `RetryPolicy.cs` | `RetryPolicy`: `commit.retry.*`, the wait after a lost commit. |
+| `CommitExceptions.cs` | `IcebergCommitConflictException`, `IcebergCommitStateUnknownException`. |
+| `MetadataJson.cs` | `MetadataJson`: the first metadata file of a table, a change made to one, and the parts of both. |
+| `ManifestWriter.cs` | `ManifestWriter`: manifests and manifest lists; the types of partition fields. |
+| `PartitionSummaries.cs` | `PartitionSummaries`: a manifest's bounds per partition field; values in the single-value serialization. |
+| `SnapshotSummary.cs` | `SnapshotSummary`: a snapshot's summary and the table's totals. |
+| `RowIds.cs` | `RowIds`: the first row ids of a snapshot and its manifests. |
+| `DataFileMetrics.cs` | `DataFileMetrics`: an entry from a Parquet footer; `MetricsConfig`, `MetricsMode`: which columns get metrics; `AvroDataFiles`. |
+| `OrcDataFiles.cs` | `OrcDataFiles`: an entry from an ORC file's statistics. |
+| `PositionDeleteFiles.cs` | `PositionDeleteFiles`, `DeletedRows`: position delete files, and which data file one is of. |
+| `DeletionVectorFiles.cs` | `DeletionVectorFiles`: deletion vectors in Puffin files. |
+| `NewTables.cs` | `NewTables`, `NewPartitionField`: ids and partition spec of a new table; which transforms apply to which types. |
+| `SortOrders.cs` | `SortOrders`, `NewSortField`: sort orders checked, compared, numbered; whether this kernel sorts by one. |
+| `FormatVersionTypes.cs` | `FormatVersionTypes`: types and defaults a format version lacks, refused. |
+| `TableLocations.cs` | `TableLocations`: where new files go, the root of the storage that holds them. |
+| `RowFilter.cs` | `RowFilter`: whether a predicate takes the whole partition of a file. |
+| `IcebergAvroSchema.cs`, `IcebergOrcSchema.cs` | The schemas of Avro and ORC data files, with Iceberg's attributes. |
+
+## Rules
+
+* **Files are never replaced.** Manifests, lists and delete files are created only where no file is; each attempt names
+  its own.
+* **What is chosen is chosen again.** `SnapshotChange.Removes` is a question asked of the table as each attempt finds it, not
+  a list; `Required` and `RequiredDeletes` make a file that is gone a conflict.
+* **Lost is not a conflict.** A lost commit is made again here, up to the table's retries. A conflict
+  (`IcebergCommitConflictException`) is thrown to the caller, whose files were made from rows that changed.
+* **Entries carry no sequence number when added**: readers take the manifest's. A rewrite that must keep an older one sets
+  `SnapshotChange.AddedDataSequenceNumber`.
+* **A file keeps its own partition spec**: one manifest per spec, also for the files of one commit.
+* **Metadata this kernel does not model is copied.** `MetadataJson.Commit` rewrites the members a change touches and leaves
+  the others as the file has them. A member a change may have to add goes into its `needed` list too.
+* **After the commit nothing may fail it**: the hint, and old metadata files deleted, come after the file that decides.

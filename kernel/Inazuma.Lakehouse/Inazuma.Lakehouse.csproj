@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Tables of a lakehouse (Delta) as tables of the managed query engine. In development: not packed, used by tests alone. -->
+  <!-- Tables of a lakehouse (Delta) as tables of the managed query engine. Not packed; api/Kaminari reaches it. -->
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>net11.0</TargetFramework>
