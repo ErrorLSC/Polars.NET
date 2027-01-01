@@ -34,7 +34,8 @@ module internal BclAliases =
         |> List.tryPick (fun t ->
             match t.GetMethod(m.Name, BindingFlags.Public ||| BindingFlags.Static, null, parameters, null) with
             | null -> None
-            | twin when twin.ReturnType = m.ReturnType -> Some twin
+            // (The search takes a method of wider parameters too: Math.ILogB(double) for a float.)
+            | twin when twin.ReturnType = m.ReturnType && (twin.GetParameters() |> Array.map (fun p -> p.ParameterType)) = parameters -> Some twin
             | _ -> None)
 
     /// `T.PopCount(x)`, `T.LeadingZeroCount(x)`, `T.TrailingZeroCount(x)` of a 32- or 64-bit integer: BitOperations' count of

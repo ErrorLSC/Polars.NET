@@ -143,6 +143,11 @@ internal sealed partial class ExpressionBinder
                 return Mapped(e, text, Int32Type.Default, node, TextBlocks.CodePoints, asksEntries: false);
             case ScalarExpr.Function { func.IsTextOfCodePoint: true, args: [var code] } when TypeOf(code) is Int64Type:
                 return Mapped(e, code, StringViewType.Default, node, TextBlocks.OfCodePoints, asksEntries: false);
+            // A char of .NET and its number.
+            case ScalarExpr.Function { func.IsCharCode: true, args: [var text] } when IsText(text):
+                return Mapped(e, text, Int32Type.Default, node, TextBlocks.CodeUnits, asksEntries: false);
+            case ScalarExpr.Function { func.IsCharOfCode: true, args: [var code] } when TypeOf(code) is UInt16Type:
+                return Mapped(e, code, StringViewType.Default, node, TextBlocks.OfCodeUnits, asksEntries: false);
             case ScalarExpr.Function { func: ScalarFunction.Normalize or ScalarFunction.IsNormalized } unnormalized when !TextNormalizer.IsAvailable:
                 // (Without ICU .NET gives every text back as it is, and says it is normalized: wrong rows without a word.)
                 Note($"{node}: {ExactExpressions.Text(Shown(unnormalized))}: .NET cannot normalize text here, for it runs without ICU. Turn InvariantGlobalization off (in the project file, or DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=0) and install ICU (libicu; icu-libs on Alpine)");

@@ -364,24 +364,28 @@ internal sealed class SignStep(int target, int input, IArrowType type) : Mapping
     }
 }
 
-/// <summary>Doubles times 2 to the powers another register holds.</summary>
-internal sealed class ScaleStep(int target, int numbers, int powers) : Step
+/// <summary>Floating numbers times 2 to the powers another register holds.</summary>
+internal sealed class ScaleStep(int target, int numbers, int powers, IArrowType type) : Step
 {
     public override IEnumerable<int> Reads => [numbers, powers];
 
     public override int Writes => target;
 
-    public override void Run(Worker worker) => worker.Registers[target] = MathBlocks.Scaled<double>(worker.Registers[numbers], worker.Registers[powers], worker.Scratch);
+    public override void Run(Worker worker) => worker.Registers[target] = type is FloatType
+        ? MathBlocks.Scaled<float>(worker.Registers[numbers], worker.Registers[powers], worker.Scratch)
+        : MathBlocks.Scaled<double>(worker.Registers[numbers], worker.Registers[powers], worker.Scratch);
 }
 
-/// <summary>The products of doubles of two registers with those of a third added, rounded once.</summary>
-internal sealed class MultiplyAddStep(int target, int first, int second, int added) : Step
+/// <summary>The products of floating numbers of two registers with those of a third added, rounded once.</summary>
+internal sealed class MultiplyAddStep(int target, int first, int second, int added, IArrowType type) : Step
 {
     public override IEnumerable<int> Reads => [first, second, added];
 
     public override int Writes => target;
 
-    public override void Run(Worker worker) => worker.Registers[target] = MathBlocks.MultipliedAndAdded<double>(worker.Registers[first], worker.Registers[second], worker.Registers[added], worker.Scratch);
+    public override void Run(Worker worker) => worker.Registers[target] = type is FloatType
+        ? MathBlocks.MultipliedAndAdded<float>(worker.Registers[first], worker.Registers[second], worker.Registers[added], worker.Scratch)
+        : MathBlocks.MultipliedAndAdded<double>(worker.Registers[first], worker.Registers[second], worker.Registers[added], worker.Scratch);
 }
 
 /// <summary>Integers of <paramref name="storage"/> with their bits moved by the counts of another register.</summary>

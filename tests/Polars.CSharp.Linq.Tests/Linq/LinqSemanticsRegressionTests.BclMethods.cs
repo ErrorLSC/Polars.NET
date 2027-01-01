@@ -570,6 +570,9 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => int.CopySign(x.I, -1));
         AssertNative(x => x.I << 33);
         AssertNative(x => x.L >> 65);
+        // .NET's own method on the rows: these have no twin in Math.
+        using var frame = DataFrame.From(BclRows);
+        Assert.Equal(BclRows.Select(x => (float.ILogB((float)x.D), ulong.Sign((ulong)(x.I & 1)))), frame.AsQueryable<BclRow>().Select(x => new { E = float.ILogB((float)x.D), S = ulong.Sign((ulong)(x.I & 1)) }).ToArray().Select(x => (x.E, x.S)));
         // Of two equal zeros Max is the positive one and Min the negative one (1 / -0.0 is -Infinity).
         AssertNative(x => 1 / Math.Max(x.D * 0, -0.0));
         AssertNative(x => 1 / Math.Max(-0.0, x.D * 0));

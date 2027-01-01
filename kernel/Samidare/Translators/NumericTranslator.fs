@@ -302,6 +302,12 @@ module internal NumericTranslator =
             | Some l, Some r -> Some(l, r)
             | _ -> None
 
+        // MathF's are computed in 32 bits, and give a float. (Another engine is told Float64, as it always was, and calls .NET for some of them.)
+        let isSingle = m.DeclaringType = typeof<MathF> && managedEngine ()
+        let real = if isSingle then LogicalTypes.Float32 else LogicalTypes.Float64
+        let isMath = m.DeclaringType = typeof<Math> || isSingle
+        let isReal (x: Expression) = x.Type = typeof<float> || isSingle
+
         match m.Name, args with
         | "Abs", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Unary(UnaryOp.Abs, a))
         | "Ceiling", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Ceil, [ a ], LogicalType.Unknown))
@@ -341,37 +347,37 @@ module internal NumericTranslator =
             match t1 valExpr, t1 minExpr, t1 maxExpr with
             | Some v, Some mn, Some mx -> Some(ScalarExpr.Function(ScalarFunction.Clamp, [ v; mn; mx ], LogicalType.Unknown))
             | _ -> None
-        | "Sqrt", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sqrt, [ a ], LogicalTypes.Float64))
-        | "Cbrt", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cbrt, [ a ], LogicalTypes.Float64))
-        | "Exp", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Exp, [ a ], LogicalTypes.Float64))
-        | "Log", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a ], LogicalTypes.Float64))
-        // Math's, as the C runtime computes them (ln x / ln 10 is a unit in the last place off); MathF's as the engine's log.
-        | "Log10", [ x ] when m.DeclaringType = typeof<Math> -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log10, [ a ], LogicalTypes.Float64))
-        | "Log2", [ x ] when m.DeclaringType = typeof<Math> -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log2, [ a ], LogicalTypes.Float64))
-        | ("Asinh" | "Acosh" | "Atanh"), [ x ] when m.DeclaringType = typeof<Math> ->
+        | "Sqrt", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sqrt, [ a ], real))
+        | "Cbrt", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cbrt, [ a ], real))
+        | "Exp", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Exp, [ a ], real))
+        | "Log", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a ], real))
+        // Math's, as the C runtime computes them (ln x / ln 10 is a unit in the last place off).
+        | "Log10", [ x ] when isMath -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log10, [ a ], real))
+        | "Log2", [ x ] when isMath -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log2, [ a ], real))
+        | ("Asinh" | "Acosh" | "Atanh"), [ x ] when isMath ->
             let fn =
                 match m.Name with
                 | "Asinh" -> ScalarFunction.Asinh
                 | "Acosh" -> ScalarFunction.Acosh
                 | _ -> ScalarFunction.Atanh
-            t1 x |> Option.map (fun a -> ScalarExpr.Function(fn, [ a ], LogicalTypes.Float64))
-        // Math.CopySign(a, b) of doubles: |a| with the sign bit of b.
-        | "CopySign", [ x; y ] when m.DeclaringType = typeof<Math> && x.Type = typeof<float> ->
+            t1 x |> Option.map (fun a -> ScalarExpr.Function(fn, [ a ], real))
+        // Math.CopySign(a, b) of floating numbers: |a| with the sign bit of b.
+        | "CopySign", [ x; y ] when isMath && isReal x ->
             t2 x y
             |> Option.map (fun (a, b) ->
                 let size = ScalarExpr.Unary(UnaryOp.Abs, a)
                 ScalarExpr.Conditional(ScalarExpr.Function(ScalarFunction.SignBit, [ b ], LogicalTypes.Boolean), ScalarExpr.Unary(UnaryOp.Negate, size), size))
-        | ("MaxMagnitude" | "MinMagnitude"), [ x; y ] when m.DeclaringType = typeof<Math> && x.Type = typeof<float> ->
+        | ("MaxMagnitude" | "MinMagnitude"), [ x; y ] when isMath && isReal x ->
             t2 x y
-            |> Option.map (fun (a, b) -> ScalarExpr.Function(ScalarFunction.Extremum((m.Name = "MaxMagnitude"), ExtremumRule.DotNetMagnitude), [ a; b ], LogicalTypes.Float64))
-        | ("IEEERemainder" | "ScaleB"), [ x; y ] when m.DeclaringType = typeof<Math> ->
+            |> Option.map (fun (a, b) -> ScalarExpr.Function(ScalarFunction.Extremum((m.Name = "MaxMagnitude"), ExtremumRule.DotNetMagnitude), [ a; b ], real))
+        | ("IEEERemainder" | "ScaleB"), [ x; y ] when isMath ->
             let fn = if m.Name = "ScaleB" then ScalarFunction.ScaleB else ScalarFunction.IEEERemainder
-            t2 x y |> Option.map (fun (a, b) -> ScalarExpr.Function(fn, [ a; b ], LogicalTypes.Float64))
-        | "FusedMultiplyAdd", [ x; y; z ] when m.DeclaringType = typeof<Math> ->
+            t2 x y |> Option.map (fun (a, b) -> ScalarExpr.Function(fn, [ a; b ], real))
+        | "FusedMultiplyAdd", [ x; y; z ] when isMath ->
             match t1 x, t1 y, t1 z with
-            | Some a, Some b, Some c -> Some(ScalarExpr.Function(ScalarFunction.FusedMultiplyAdd, [ a; b; c ], LogicalTypes.Float64))
+            | Some a, Some b, Some c -> Some(ScalarExpr.Function(ScalarFunction.FusedMultiplyAdd, [ a; b; c ], real))
             | _ -> None
-        | "ILogB", [ x ] when m.DeclaringType = typeof<Math> -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.ILogB, [ a ], LogicalTypes.Int32))
+        | "ILogB", [ x ] when isMath -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.ILogB, [ a ], LogicalTypes.Int32))
         // BitOperations.Log2 of an unsigned integer: the place of its highest set bit, 0 for 0, an int.
         | "Log2", [ x ] when m.DeclaringType = typeof<System.Numerics.BitOperations> && (x.Type = typeof<uint32> || x.Type = typeof<uint64>) ->
             let width = if x.Type = typeof<uint32> then 32 else 64
@@ -396,8 +402,11 @@ module internal NumericTranslator =
                     let shift (fn: ScalarFunction) (count: int) = ScalarExpr.Function(fn, [ a; ScalarExpr.Literal(LiteralValue.Int32 count) ], t)
                     Some(ScalarExpr.Binary(BinaryOp.BitOr, shift ScalarFunction.BitLeftShift left, shift ScalarFunction.BitRightShift (width - left)))
             | _ -> None
+        // MathF's for an engine with a log of its own.
         | "Log10", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 10.0) ], LogicalTypes.Float64))
         | "Log2", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 2.0) ], LogicalTypes.Float64))
+        // (The function of two arguments of 32 bits is .NET's own, whatever the base.)
+        | "Log", [ x; newBase ] when isSingle -> t2 x newBase |> Option.map (fun (a, b) -> ScalarExpr.Function(ScalarFunction.Log, [ a; b ], real))
         // Math.Log(a, newBase): NaN for a base of 1, and for a base of 0 or +Infinity unless a is 1 (where ln a / ln newBase
         // is a number).
         | "Log", [ x; newBase ] ->
@@ -418,16 +427,16 @@ module internal NumericTranslator =
                     else
                         ScalarExpr.Function(ScalarFunction.Log, [ a; b ], LogicalTypes.Float64)
                 ScalarExpr.Conditional(noBase, number Double.NaN, logarithm))
-        | "Sin", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sin, [ a ], LogicalTypes.Float64))
-        | "Cos", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cos, [ a ], LogicalTypes.Float64))
-        | "Tan", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Tan, [ a ], LogicalTypes.Float64))
-        | "Asin", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Asin, [ a ], LogicalTypes.Float64))
-        | "Acos", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Acos, [ a ], LogicalTypes.Float64))
-        | "Atan", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Atan, [ a ], LogicalTypes.Float64))
-        | "Atan2", [ y; x ] -> t2 y x |> Option.map (fun (a, b) -> ScalarExpr.Function(ScalarFunction.Atan2, [ a; b ], LogicalTypes.Float64))
-        | "Sinh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sinh, [ a ], LogicalTypes.Float64))
-        | "Cosh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cosh, [ a ], LogicalTypes.Float64))
-        | "Tanh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Tanh, [ a ], LogicalTypes.Float64))
+        | "Sin", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sin, [ a ], real))
+        | "Cos", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cos, [ a ], real))
+        | "Tan", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Tan, [ a ], real))
+        | "Asin", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Asin, [ a ], real))
+        | "Acos", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Acos, [ a ], real))
+        | "Atan", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Atan, [ a ], real))
+        | "Atan2", [ y; x ] -> t2 y x |> Option.map (fun (a, b) -> ScalarExpr.Function(ScalarFunction.Atan2, [ a; b ], real))
+        | "Sinh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sinh, [ a ], real))
+        | "Cosh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cosh, [ a ], real))
+        | "Tanh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Tanh, [ a ], real))
         | "Pow", [ x; y ] -> t2 x y |> Option.map (fun (a, b) -> ScalarExpr.Binary(BinaryOp.Power, a, b))
         // The engine counts as UInt32; BitOperations gives an int.
         | ("PopCount" | "LeadingZeroCount" | "TrailingZeroCount"), [ x ] ->

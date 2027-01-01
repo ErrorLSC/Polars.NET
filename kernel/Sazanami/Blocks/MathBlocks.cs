@@ -107,12 +107,12 @@ internal static unsafe class MathBlocks
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, flat.Length);
     }
 
-    /// <summary>The exponent of each double to the base 2, as an Int32 (<see cref="Math.ILogB"/>: <see cref="int.MinValue"/> for a zero, <see cref="int.MaxValue"/> for NaN and the infinities); null where the number is.</summary>
-    public static ColumnBlock Exponents(in ColumnBlock block, BlockScratch scratch)
+    /// <summary>The exponent of each floating number to the base 2, as an Int32 (<see cref="Math.ILogB"/>: <see cref="int.MinValue"/> for a zero, <see cref="int.MaxValue"/> for NaN and the infinities); null where the number is.</summary>
+    public static ColumnBlock Exponents<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
     {
-        ColumnBlock flat = BlockKernels.Flatten(block, StorageType.Float64, scratch);
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<T>(), scratch);
         int* target = scratch.RentPointer<int>(flat.Length); // every value is written
-        TensorPrimitives.ILogB(flat.As<double>(), new Span<int>(target, flat.Length));
+        TensorPrimitives.ILogB(flat.As<T>(), new Span<int>(target, flat.Length));
         return ColumnBlock.Flat(StorageType.Int32, target, flat.Valid, flat.Length);
     }
 

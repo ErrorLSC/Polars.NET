@@ -44,8 +44,8 @@ internal sealed partial class ExpressionBinder
             // A floating sort key as an integer in .NET's order (NaN first, -0.0 as 0.0).
             case ScalarExpr.Function { func.IsFloatOrderKey: true, args: [var number] } when TypeOf(number) is (FloatType or DoubleType) and var ordered && TypeOf(e) is Int64Type:
                 return Mapped(e, number, Int64Type.Default, node, (in block, scratch) => ordered is FloatType ? MathBlocks.OrderKeys<float>(block, scratch) : MathBlocks.OrderKeys<double>(block, scratch));
-            case ScalarExpr.Function { func.IsILogB: true, args: [var number] } when TypeOf(number) is DoubleType:
-                return Mapped(e, number, Int32Type.Default, node, static (in block, scratch) => MathBlocks.Exponents(block, scratch));
+            case ScalarExpr.Function { func.IsILogB: true, args: [var number] } when TypeOf(number) is (FloatType or DoubleType) and var scaled:
+                return Mapped(e, number, Int32Type.Default, node, (in block, scratch) => scaled is FloatType ? MathBlocks.Exponents<float>(block, scratch) : MathBlocks.Exponents<double>(block, scratch));
             case ScalarExpr.Function { func: var f, args: [var number] } when OfOne(f) is { } function && TypeOf(number) is (FloatType or DoubleType) and var floating && ValueTypes.Same(TypeOf(e) ?? NullType.Default, floating):
                 return Mapped(e, number, floating, node, (in block, scratch, memo) => floating is FloatType ? MathBlocks.Map<float>(block, function, scratch, memo) : MathBlocks.Map<double>(block, function, scratch, memo));
             case ScalarExpr.Function { func: var f, args: [var first, var second] } when OfTwo(f) is { } function && TypeOf(first) is (FloatType or DoubleType) and var floating
@@ -78,25 +78,26 @@ internal sealed partial class ExpressionBinder
             }
             case ScalarExpr.Function { func.IsSignBit: true, args: [var number] } when TypeOf(number) is (FloatType or DoubleType) and var signed:
                 return Mapped(e, number, BooleanType.Default, node, (in block, scratch) => signed is FloatType ? MathBlocks.AreNegative<float>(block, scratch) : MathBlocks.AreNegative<double>(block, scratch));
-            case ScalarExpr.Function { func.IsScaleB: true, args: [var number, var power] } when TypeOf(number) is DoubleType && TypeOf(power) is Int32Type:
+            case ScalarExpr.Function { func.IsScaleB: true, args: [var number, var power] } when TypeOf(number) is (FloatType or DoubleType) and var scaled && TypeOf(power) is Int32Type:
             {
                 int x = Bind(number, node), by = Bind(power, node);
                 if (x == None || by == None) return None;
-                return Made(e, DoubleType.Default, [x, by], target => new ScaleStep(target, x, by));
+                return Made(e, scaled, [x, by], target => new ScaleStep(target, x, by, scaled));
             }
-            case ScalarExpr.Function { func.IsFusedMultiplyAdd: true, args: [var first, var second, var added] } when TypeOf(first) is DoubleType && TypeOf(second) is DoubleType && TypeOf(added) is DoubleType:
+            case ScalarExpr.Function { func.IsFusedMultiplyAdd: true, args: [var first, var second, var added] } when TypeOf(first) is (FloatType or DoubleType) and var multiplied
+                && ValueTypes.Same(TypeOf(second) ?? NullType.Default, multiplied) && ValueTypes.Same(TypeOf(added) ?? NullType.Default, multiplied):
             {
                 int x = Bind(first, node), y = Bind(second, node), z = Bind(added, node);
                 if (x == None || y == None || z == None) return None;
-                return Made(e, DoubleType.Default, [x, y, z], target => new MultiplyAddStep(target, x, y, z));
+                return Made(e, multiplied, [x, y, z], target => new MultiplyAddStep(target, x, y, z, multiplied));
             }
             case ScalarExpr.Function { func: { IsFloor: true } or { IsCeil: true } or { IsTruncate: true }, args: [var number] } f when TypeOf(e) is Decimal128Type whole:
                 return Rounded(e, number, 0, f.func.IsFloor ? MidpointRounding.ToNegativeInfinity : f.func.IsCeil ? MidpointRounding.ToPositiveInfinity : MidpointRounding.ToZero, whole, node);
-            case ScalarExpr.Binary { op.IsPower: true } power when TypeOf(power.left) is DoubleType && TypeOf(power.right) is DoubleType:
+            case ScalarExpr.Binary { op.IsPower: true } power when TypeOf(power.left) is (FloatType or DoubleType) and var raised && ValueTypes.Same(TypeOf(power.right) ?? NullType.Default, raised):
             {
                 int x = Bind(power.left, node), y = Bind(power.right, node);
                 if (x == None || y == None) return None;
-                return Made(e, DoubleType.Default, [x, y], target => new MathStep2(target, x, y, DoubleType.Default, MathFunction2.Pow));
+                return Made(e, raised, [x, y], target => new MathStep2(target, x, y, raised, MathFunction2.Pow));
             }
             case ScalarExpr.Function { func: { IsBitLeftShift: true } or { IsBitRightShift: true }, args: [var bits, var count] } f when TypeOf(bits) is IntegerType moved && TypeOf(count) is Int32Type:
             {

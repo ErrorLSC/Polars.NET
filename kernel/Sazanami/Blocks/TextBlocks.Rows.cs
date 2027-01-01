@@ -234,6 +234,38 @@ internal static unsafe partial class TextBlocks
         }
     }
 
+    /// <summary>The first UTF-16 unit of each string, an Int32 (the high surrogate of a character of two): null for an empty string.</summary>
+    public static ColumnBlock CodeUnits(in ColumnBlock texts, BlockScratch scratch, MapMemo? memo = null) => MapKernel.OrNull(texts, StorageType.Views, new EachRead<int, FirstUnit>(), scratch, memo);
+
+    private readonly struct FirstUnit : IRead<int>
+    {
+        public bool TryRead(ReadOnlySpan<byte> text, out int value)
+        {
+            Rune.DecodeFromUtf8(text, out Rune first, out _);
+            value = text.IsEmpty ? 0 : Units(first).High;
+            return !text.IsEmpty;
+        }
+    }
+
+    /// <summary>The character of each UTF-16 unit (UInt16) as a string; a surrogate alone is no character, and U+FFFD, as .NET writes it in UTF-8.</summary>
+    public static ColumnBlock OfCodeUnits(in ColumnBlock units, BlockScratch scratch, MapMemo? memo = null) => MapKernel.Run(units, StorageType.UInt16, new EachUnit(), scratch, out _, memo);
+
+    private readonly struct EachUnit : IBlockMap
+    {
+        public ColumnBlock Of(in ColumnBlock flat, ulong* rows, BlockScratch scratch, TextRoom? room, ref ulong* failed)
+        {
+            UInt128* views = scratch.RentPointer<UInt128>(flat.Length); // every view is written
+            for (int row = 0; row < flat.Length; row++)
+            {
+                views[row] = default;
+                if (!IsSet(rows, row)) continue;
+                Rune character = Rune.TryCreate(((char*)flat.Values)[row], out Rune whole) ? whole : Rune.ReplacementChar;
+                *(int*)(views + row) = character.EncodeToUtf8(new((byte*)(views + row) + 4, BytesTests.MaxInline));
+            }
+            return ColumnBlock.Flat(StorageType.Views, views, flat.Valid, flat.Length);
+        }
+    }
+
     /// <summary>The character of each number (Int64) as a string: null where Unicode has none of it (below 0, a surrogate, above 10FFFF).</summary>
     public static ColumnBlock OfCodePoints(in ColumnBlock codes, BlockScratch scratch, MapMemo? memo = null) => MapKernel.OrNull(codes, StorageType.Int64, new EachCharacter(), scratch, memo);
 
@@ -312,9 +344,10 @@ internal static unsafe partial class TextBlocks
             Rune.DecodeFromUtf8(text, out Rune first, out _);
             return Units(first).High;
         }
-
-        static (int High, int Low) Units(Rune character) => character.IsBmp ? (character.Value, 0) : ((character.Value - 0x10000 >> 10) + 0xD800, (character.Value & 0x3FF) + 0xDC00);
     }
+
+    /// <summary>The UTF-16 units of a character: one, and 0, or a pair of surrogates.</summary>
+    private static (int High, int Low) Units(Rune character) => character.IsBmp ? (character.Value, 0) : ((character.Value - 0x10000 >> 10) + 0xD800, (character.Value & 0x3FF) + 0xDC00);
 
     /// <summary>A character as <see cref="StringComparison.OrdinalIgnoreCase"/> compares it: in upper case, but the long s, which is no S.</summary>
     private static Rune Folded(Rune character) => character.Value == 0x17F ? character : Rune.ToUpperInvariant(character);
