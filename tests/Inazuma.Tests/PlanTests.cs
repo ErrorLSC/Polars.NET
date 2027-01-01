@@ -625,4 +625,39 @@ public sealed partial class PlanTests
         Assert.False(ScalarExprOps.containsAggregation(OfItems(Col("l"))));
         Assert.True(ScalarExprOps.containsAggregation(OfItems(Agg(AggKind.List, Col("x")))));
     }
+
+    /// <summary>A function of whole columns is given the rows that are asked for alone, those of a branch and behind a filter, and its values come out in their rows.</summary>
+    [Fact]
+    public void AFunctionOfWholeColumns_IsCalledForTheRowsAskedFor()
+    {
+        Random random = new(7);
+        Row[] rows = [.. Enumerable.Range(0, 3000).Select(_ => Tables.Random(random, 0.2))];
+        ScalarExpr call = Call(static columns => Joined((StringViewArray)columns[0], (Int32Array)columns[1]));
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(0))), ("T", Col("T")), ("I", Col("I")),
+            ("all", call), ("some", ScalarExpr.NewConditional(Bin(BinaryOp.Gt, Col("I"), Int(2)), call, Lit(LiteralValue.NewNull(LogicalTypes.String)))));
+        List<object?[]> found = WithRows(random, rows, source => Tables.Run(plan, source));
+        Row[] kept = [.. rows.Where(static r => r.I >= 0)];
+        Assert.Equal(kept.Length, found.Count);
+        foreach (var (row, values) in kept.Zip(found))
+        {
+            string? joined = row.T is null ? null : row.T + row.I;
+            Assert.Equal(joined, values[2]);
+            Assert.Equal(row.I > 2 ? joined : null, values[3]);
+        }
+        LogicalPlan wrong = Project(Scan(), ("x", Call(static columns => columns[1].Length > 1 ? new StringViewArray.Builder().AppendNull().Build(PooledArrowAllocator.Instance) : Joined((StringViewArray)columns[0], (Int32Array)columns[1]))));
+        Assert.Contains("The function f gave 1 values", Assert.Throws<InvalidOperationException>(() => WithRows(random, rows, source => Tables.Run(wrong, source))).Message);
+
+        ScalarExpr Call(Func<IReadOnlyList<IArrowArray>, IArrowArray> function) => ScalarExpr.NewUdf("f", ListModule.OfSeq([Col("T"), Col("I")]), LogicalTypes.String, UdfInvoker.NewMultiBatch(function, typeof(string)));
+
+        static StringViewArray Joined(StringViewArray texts, Int32Array numbers)
+        {
+            StringViewArray.Builder builder = new();
+            for (int i = 0; i < texts.Length; i++)
+            {
+                if (texts.IsNull(i)) builder.AppendNull();
+                else builder.Append(texts.GetString(i) + numbers.GetValue(i));
+            }
+            return builder.Build(PooledArrowAllocator.Instance);
+        }
+    }
 }

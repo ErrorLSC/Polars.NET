@@ -239,6 +239,8 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
   `FilterProgram`s and `ValueProgram`s, the largest parts first. What that does not know is computed into a register of
   its own, which the part around it reads as a column. A new expression belongs in that lowering when a reader could use
   it, and in a step here when only an engine can.
+* **A function of whole columns** (the IR's `UdfInvoker.SingleBatch` and `MultiBatch`) is a step (`BatchCallStep`): it is called once a block, on the threads of the query, with arrays of the
+  rows that are asked for alone (kept by the filters before it, and of the branch it stands in), and gives one array. OPTIMIZE ... ZORDER BY makes the keys it sorts by so.
 * **Decimals and casts that may fail** are steps of their own (`CheckedSteps`), never programs: whether a row fails the
   query depends on the rows an expression is computed for. The kernels name the rows without a value; the step looks at
   them only then: a row filtered out before, or of a branch its conditional does not take, does not count. What is
