@@ -76,7 +76,7 @@ internal sealed record DeletedRowFiles(IReadOnlyList<ContentFile> Files, IReadOn
         async ValueTask WriteFileAsync(ContentFile dataFile, IReadOnlyList<DeletedRows> deleted)
         {
             string? partitionPath = dataFile.Partition.Length == 0 ? null : PartitionKeys.PathOf(m.Spec(dataFile.SpecId), m, dataFile.Partition);
-            string at = locations.DataFile(partitionPath, $"00000-0-{writeId}-{written.Count + 1:D5}-deletes{format.Extension}");
+            string at = locations.DataFile(partitionPath, $"00000-0-{writeId}-{written.Count + 1:D5}-deletes{format.Format.Extension()}");
             written.Add(await PositionDeleteFiles.WriteAsync(files, locations.Relative(at), at, format, deleted, dataFile.SpecId, dataFile.Partition, async, cancellationToken)
                 .ConfigureAwait(false));
         }

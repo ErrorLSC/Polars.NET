@@ -88,6 +88,18 @@ internal enum TableFileFormat
     Orc,
 }
 
+/// <summary>What the formats of files are called.</summary>
+internal static class TableFileFormats
+{
+    /// <summary>The ending of the files' names (<c>.parquet</c>, <c>.avro</c>, <c>.orc</c>).</summary>
+    public static string Extension(this TableFileFormat format) => format switch
+    {
+        TableFileFormat.Avro => ".avro",
+        TableFileFormat.Orc => ".orc",
+        _ => ".parquet",
+    };
+}
+
 /// <summary>
 /// Reads manifest lists and manifests (Avro) by their writers' schemas, fields found by id, so that every format
 /// version reads alike: fields a version lacks take their defaults (v1: content data, sequence numbers 0). An entry's

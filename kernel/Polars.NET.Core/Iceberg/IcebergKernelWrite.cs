@@ -437,8 +437,6 @@ public static class IcebergKernelWrite
         string location = t.Location;
         TableLocations locations = TableLocations.Of(m);
         IWritableFileSystem store = t.Files(locations);
-        // Each file's location, by its path in the store (paths are named one at a time).
-        Dictionary<string, string> locationOf = new(StringComparer.Ordinal);
         IcebergSchema schema = lineage && IcebergRowLineage.Kept(m) ? Kaminari.Seseragi.Lakehouse.Iceberg.Scan.RowLineage.WithColumns(m.CurrentSchema) : m.CurrentSchema;
         // The columns the files hold (unknown ones are left out of data files); the rows are aligned to them below.
         IcebergSchema written = WriterSchema.Columns(schema);
@@ -475,7 +473,6 @@ public static class IcebergKernelWrite
         }
         Action<RecordBatch>? inspect = trailing == 1 ? chunk => CheckMatched(chunk, location) : null;
         KernelWriteOptions options = IcebergWriteSettings.WriteOptions(m.Properties);
-        string writeId = Guid.NewGuid().ToString();
         // The table's data file format (write.format.default): Parquet, or Avro or ORC as Iceberg's Java library writes them.
         TableFileFormat fileFormat = WriteSettings.DataFormat(m.Properties, $"The table at {location}");
         DatasetFileFormat? format = fileFormat switch
@@ -484,14 +481,7 @@ public static class IcebergKernelWrite
             TableFileFormat.Orc => WriteSettings.OrcFormat(written, m.Properties),
             _ => null,
         };
-        string extension = fileFormat switch
-        {
-            TableFileFormat.Avro => ".avro",
-            TableFileFormat.Orc => ".orc",
-            _ => ".parquet",
-        };
-        // Each file's partition values, by its path (paths are named one at a time).
-        Dictionary<string, object?[]> partitionOf = new(StringComparer.Ordinal);
+        var named = new NewDataFiles(locations, spec, fileFormat);
         Func<RecordBatch, ReshapedBatch>? reshape = ColumnFit.Reshaper(written, reshaped, location);
         ManagedSink.SinkResult sunk;
         try
@@ -499,22 +489,15 @@ public static class IcebergKernelWrite
             if (spec.Fields.Count == 0)
             {
                 sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => (WriterSchema.Of(exported, written), null),
-                    static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing,
+                    static _ => null, (_, index) => named.Name(null, [], index), options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing,
                     format, cancellationToken, reshape);
             }
             else
             {
                 var keys = new PartitionKeys(spec, written);
                 sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                    exported => (WriterSchema.Of(exported, written), null), PathFor, options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
+                    exported => (WriterSchema.Of(exported, written), null), (values, index) => named.Name(keys.PathOf(values), values, index), options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
                     cancellationToken, reshape);
-
-                string PathFor(object?[] values, long index)
-                {
-                    string relative = Named(keys.PathOf(values), $"{index:D5}-0-{writeId}-00001{extension}");
-                    partitionOf[relative] = values;
-                    return relative;
-                }
             }
         }
         catch (Kaminari.Seseragi.Files.Orc.OrcValueException e)
@@ -522,22 +505,10 @@ public static class IcebergKernelWrite
             // A value the table's ORC data files cannot hold as given: the table's error, the column and value named.
             throw new IcebergException($"A row cannot be written to an ORC data file of the table at {location}: {e.Message}", e);
         }
-        List<ContentFile> files = [];
         try
         {
             var config = new MetricsConfig(written, m.Properties);
-            foreach (ManagedSink.Written file in sunk.Files)
-            {
-                object?[] partition = partitionOf.GetValueOrDefault(file.Relative) ?? [];
-                ContentFile made = file switch
-                {
-                    { Footer: { } footer } => DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, config, partition, spec.SpecId, footer.Exact),
-                    { Orc: { } orc } => OrcDataFiles.Of(locationOf[file.Relative], file.Size, orc, config, partition, spec.SpecId),
-                    _ => AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId),
-                };
-                files.Add(made with { SortOrderId = sortOrderId });
-            }
-            return files;
+            return [.. sunk.Files.Select(file => named.Entry(file.Relative, file.Size, file.Rows, (object?)file.Footer ?? file.Orc, config, sortOrderId))];
         }
         catch
         {
@@ -547,14 +518,6 @@ public static class IcebergKernelWrite
         finally
         {
             foreach (ManagedSink.Written file in sunk.Files) file.Footer?.Dispose();
-        }
-
-        // A new data file's path in the store, its location noted.
-        string Named(string? partitionPath, string fileName)
-        {
-            string at = locations.DataFile(partitionPath, fileName), relative = locations.Relative(at);
-            lock (locationOf) locationOf[relative] = at;
-            return relative;
         }
     }
 

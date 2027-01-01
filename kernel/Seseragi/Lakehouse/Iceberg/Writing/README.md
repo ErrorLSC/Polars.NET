@@ -12,7 +12,7 @@ entries of data files; and the commit that makes them the table's.
 | Where a new file goes | `TableLocations.DataFile`, `TableLocations.MetadataFile` |
 | The columns a data file holds and the schema it is written by | `WriterSchema.Columns`, `WriterSchema.Of`; for Avro and ORC `IcebergAvroSchema`, `IcebergOrcSchema` too |
 | Whether rows go into a table's columns; batches converted to them | `ColumnFit.CheckNames`, `CheckFits`, `NeedsReshape`; `ColumnFit.Reshaper` |
-| The entry of a data file, with its metrics | `DataFileMetrics.Of`, `OrcDataFiles.Of`, `AvroDataFiles.Of`, by the table's `MetricsConfig` |
+| The names of a write's data files, and the entry of each with its metrics | `NewDataFiles`, by the table's `MetricsConfig`; one format's by `DataFileMetrics.Of`, `OrcDataFiles.Of`, `AvroDataFiles.Of` |
 | Format, codec and sizes of a table's files | `WriteSettings` |
 | Rows deleted by position, as the table takes them | `DeletedRowFiles.WriteAsync`, from `DeletedRowsByFile`; one file by `PositionDeleteFiles.Write` (format version 2), `DeletionVectorFiles.WriteAsync` (3) |
 | The snapshot of a delete, an update or a merge; whether it is merge-on-read | `RowLevelChange`: `Append`, `Overwrite`, `Remove`, `Delta`; `IsMergeOnRead` |
@@ -42,6 +42,7 @@ entries of data files; and the commit that makes them the table's.
 | `PartitionSummaries.cs` | `PartitionSummaries`: a manifest's bounds per partition field; values in the single-value serialization. |
 | `SnapshotSummary.cs` | `SnapshotSummary`: a snapshot's summary and the table's totals. |
 | `RowIds.cs` | `RowIds`: the first row ids of a snapshot and its manifests. |
+| `NewDataFiles.cs` | `NewDataFiles`: the data files of one write, named and then entered by their format. |
 | `DataFileMetrics.cs` | `DataFileMetrics`: an entry from a Parquet footer; `MetricsConfig`, `MetricsMode`: which columns get metrics; `AvroDataFiles`. |
 | `OrcDataFiles.cs` | `OrcDataFiles`: an entry from an ORC file's statistics. |
 | `DeletedRowFiles.cs` | `DeletedRowFiles`: the delete files of the rows a change deletes, by the table's format version and granularity, and those they replace. |

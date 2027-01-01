@@ -128,16 +128,7 @@ internal sealed class DeletedRowsByFile() : Dictionary<string, DeletedRows>(Stri
 /// properties say, Parquet's row group size and ORC's options (stripe size, codec).
 /// </summary>
 internal sealed record PositionDeleteFormat(TableFileFormat Format, IParquetCompression ParquetCompression, IAvroCompression AvroCompression, long RowGroupBytes,
-    OrcWriteOptions? Orc = null)
-{
-    /// <summary>The files' name extension (<c>.parquet</c>, <c>.avro</c>, <c>.orc</c>).</summary>
-    public string Extension => Format switch
-    {
-        TableFileFormat.Avro => ".avro",
-        TableFileFormat.Orc => ".orc",
-        _ => ".parquet",
-    };
-}
+    OrcWriteOptions? Orc = null);
 
 /// <summary>
 /// Writes position delete files as Iceberg's Java library (1.12) writes them for format version 2: the columns
