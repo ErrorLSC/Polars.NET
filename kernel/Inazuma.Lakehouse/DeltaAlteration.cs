@@ -91,7 +91,7 @@ internal static class DeltaAlteration
 
         void Refuse(IReadOnlyList<string> path) => TableExpressions.RefuseDependents(table, path);
 
-        string Named(string column) => table.ColumnMappingMode != ColumnMappingMode.None || !DeltaDefinition.IsOdd(column) ? column
+        string Named(string column) => table.ColumnMappingMode != ColumnMappingMode.None || !ColumnNames.IsOdd(column) ? column
             : throw Refused($"The name '{column}' has a character that Parquet files of other engines do not take (a space, or one of ,;{{}}()=)", $"Give it another, or let the files name the columns otherwise: {Mapping()}");
 
         // (The files keep the names they have.)

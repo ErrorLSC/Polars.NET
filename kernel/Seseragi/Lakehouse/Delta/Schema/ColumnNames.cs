@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -8,6 +9,11 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Schema;
 /// </summary>
 public static class ColumnNames
 {
+    private static readonly SearchValues<char> OddCharacters = SearchValues.Create(" ,;{}()\n\t=");
+
+    /// <summary>Whether a name has a character that not all engines take in a data file: without column mapping, which names the columns there otherwise, Spark refuses it.</summary>
+    internal static bool IsOdd(string name) => name.AsSpan().ContainsAny(OddCharacters);
+
     /// <summary>The parts of a dotted column name, backticks taken off.</summary>
     public static List<string> Split(string name)
     {

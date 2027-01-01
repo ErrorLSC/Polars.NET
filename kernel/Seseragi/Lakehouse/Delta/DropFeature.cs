@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Collections.Frozen;
 using System.Globalization;
 using Kaminari.Sazanami.Concurrency;
@@ -530,12 +529,9 @@ public static class DropFeature
         };
     }
 
-    /// <summary>The characters Parquet column names cannot hold without column mapping (Spark's check).</summary>
-    private static readonly SearchValues<char> InvalidNameCharacters = SearchValues.Create(" ,;{}()\n\t=");
-
     /// <summary>The field names, at any depth, that cannot name a column in a data file without column mapping.</summary>
     private static IEnumerable<string> InvalidNames(Schema.StructType schema) =>
-        schema.AllFields().Select(static f => f.Field.Name).Where(static name => name.AsSpan().ContainsAny(InvalidNameCharacters));
+        schema.AllFields().Select(static f => f.Field.Name).Where(Schema.ColumnNames.IsOdd);
 
     /// <summary>
     /// The table without column mapping, as Spark's REMOVE COLUMN MAPPING commits it: the schema without column ids

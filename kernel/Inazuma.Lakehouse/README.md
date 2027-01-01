@@ -30,7 +30,7 @@ this project runs the queries whose rows go in and out. Everything is internal: 
 | `DeltaBatchSource.cs` | `DeltaBatchSource`: a version as a `DatasetBatchSource`; the files the log does not rule out, and its row counts and bounds for the optimizer. |
 | `DeltaDirectory.cs`, `LakeTable.cs` | The tables of a directory: found by name in any case, listed, known as missing while there is none. |
 | `DeltaTarget.cs` | `DeltaTarget`: a directory and the version a statement reads, its columns as SQL sees them, its rows with the file and number of each. |
-| `DeltaDefinition.cs` | `DeltaDefinition`: metadata, protocol and clustering of a table that is made, and the transaction that makes it or puts it in the place of another. |
+| `DeltaDefinition.cs` | `DeltaDefinition`: the columns of a `CREATE TABLE` as Seseragi's `TableDefinition`, their names and defaults checked. |
 | `DeltaDefaults.cs` | `DeltaDefaults`: a default that is declared, worked out once to see that its column can hold it. |
 | `DeltaWrite.cs` | `DeltaWrite`: a query's rows planned in the table's types, with generated columns and a column for each check; written and committed. |
 | `DeltaWrite.Changes.cs` | `DeltaChange`, and the files of an update, a delete or a merge: removed, marked in deletion vectors, or written again; change data. |

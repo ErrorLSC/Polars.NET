@@ -9,7 +9,7 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
 
 | You need | Use |
 |---|---|
-| The protocol, metadata and mapped schema of a table made or replaced | `TableDefinitions.MetadataOf`, with the properties as they were given (it checks them) and the metadata of the table that is replaced; for such a one then `RefuseUnboundConstraints` and `RefuseDroppedChangeFeedColumns` |
+| CREATE, REPLACE TABLE, or a write that creates: protocol, metadata, mapped schema and the transaction | `TableDefinition.Of`, with the properties as they were given and the table that is replaced; then `BeginDescribed`, or `Begin` for an operation with parameters of its own |
 | CHECK constraints, generated columns and defaults bound over the table's columns | `TableExpressions` (`Bind`, `Generated`, `Defaults`, `BindNewCheck`) |
 | A column change refused because an expression reads the column | `TableExpressions.RefuseDependents` |
 | The path, size and Arrow schema of a data file | `DataFiles` (`PathOf`, `TargetFileSize`, `WriterSchema`, `InFile`) |
@@ -26,7 +26,7 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
 | File | What it holds |
 |---|---|
 | `DataFiles.cs` | `DataFiles`, `WrittenFile`: the files' schema (field ids, physical names, map columns), names, target size, add actions with statistics, NOT NULL inside structs, a partition value as the log writes it. |
-| `TableDefinitions.cs` | `TableDefinitions`: protocol and metadata from columns and properties, both checked, what a replaced table keeps and what it refuses. |
+| `TableDefinitions.cs` | `TableDefinition`: a table made or replaced, and its transaction. `TableDefinitions`, what it is made of: columns checked, protocol and metadata from columns and properties, both checked, what a replaced table keeps and what it refuses. |
 | `TableExpressions.cs` | `TableExpressions`: the table's Spark SQL expressions bound to the query compiler's IR, the columns they read, values as a violation shows them. |
 | `DmlPlan.cs` | `DmlPlan`, `RowsByFile`: an operation's actions, collected file by file; deletion vectors merged and written. |
 | `Compaction.cs` | `Compaction`: files grouped by partition and packed into bins, partitions chosen by their values, Z-order columns checked, the commit of an OPTIMIZE and its metrics. |

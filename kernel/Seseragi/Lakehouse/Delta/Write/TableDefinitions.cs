@@ -1,9 +1,101 @@
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
-/// <summary>The definition of a table that is created or replaced: the protocol its columns and properties need, its metadata, and what a replaced table keeps.</summary>
+/// <summary>A table that is made, or put in the place of another: what the version says of it, and the transaction that does it.</summary>
+internal sealed class TableDefinition
+{
+    private readonly ProtocolAction _protocol;
+    private readonly List<StructField[]> _clustered;
+    private readonly string _operation;
+    private readonly Snapshot? _replaced;
+    private readonly bool _isManaged;
+
+    private TableDefinition(MetadataAction metadata, StructType schema, ProtocolAction protocol, List<StructField[]> clustered, string operation, Snapshot? replaced, bool isManaged)
+    {
+        Metadata = metadata;
+        Schema = schema;
+        _protocol = protocol;
+        _clustered = clustered;
+        _operation = operation;
+        _replaced = replaced;
+        _isManaged = isManaged;
+    }
+
+    public MetadataAction Metadata { get; }
+
+    /// <summary>The columns, with the ids and names in files that column mapping gives them.</summary>
+    public StructType Schema { get; }
+
+    public string[] Partitions => [.. Metadata.PartitionColumns];
+
+    /// <param name="declared">The columns, what is declared of them (identity, generation, default, comment) in their metadata: it brings its table features.</param>
+    /// <param name="partitions">The names of those the files are split by, as the schema spells them.</param>
+    /// <param name="clusterBy">Those by which its rows are to lie close to one another (<see cref="Clustering.Resolve"/>).</param>
+    /// <param name="properties">The table's properties as they were given.</param>
+    /// <param name="refuseUnknown">Whether a <c>delta.</c> property Delta does not define is refused, or stored as given.</param>
+    /// <param name="operation">What the log calls the operation.</param>
+    /// <param name="replaced">The table there is, whose place this one takes; null for none.</param>
+    /// <param name="catalogFeatures">The features a catalog asks for of a new table it manages; null for a table of none.</param>
+    /// <exception cref="DeltaException">No table can be so.</exception>
+    public static TableDefinition Of(
+        StructType declared, string[] partitions, string[] clusterBy, IReadOnlyDictionary<string, string>? properties, bool refuseUnknown,
+        string operation, Snapshot? replaced = null, IReadOnlyList<string>? catalogFeatures = null)
+    {
+        var (metadata, schema, protocol) = TableDefinitions.MetadataOf(
+            declared, partitions, properties, refuseUnknown, replaced?.Metadata, catalogOwned: replaced is not null && CatalogManaged.IsCatalogManaged(replaced.Protocol));
+        List<StructField[]> clustered = Clustering.Resolve(schema, clusterBy, partitions, metadata.Configuration);
+        string[] features =
+        [
+            .. IdentityColumns.Of(schema).Count > 0 ? (string[])[TableFeatures.IdentityColumns] : [],
+            .. schema.Fields.Any(static f => f.Metadata.ContainsKey(Constraints.GenerationExpressionKey)) ? (string[])[TableFeatures.GeneratedColumns] : [],
+            .. Constraints.ColumnDefaults(schema).Length > 0 ? (string[])[TableFeatures.AllowColumnDefaults] : [],
+            .. clustered.Count > 0 ? (string[])[Clustering.Feature] : [],
+            .. catalogFeatures ?? [],
+        ];
+        if (features.Length > 0) protocol = TableFeatures.WithFeatures(protocol, features);
+        if (replaced is not null)
+        {
+            TableDefinitions.RefuseUnboundConstraints(schema, metadata.Configuration);
+            TableDefinitions.RefuseDroppedChangeFeedColumns(replaced, metadata, schema, operation);
+        }
+        return new(metadata, schema, protocol, clustered, operation, replaced, catalogFeatures is not null);
+    }
+
+    /// <summary>The transaction that makes the table, or puts it in the place of the one there is, whose files it takes away. It says nothing of how the table was asked for (<see cref="BeginDescribed"/>).</summary>
+    public Transaction Begin(IWritableFileSystem fileSystem)
+    {
+        Transaction transaction;
+        if (_replaced is null)
+        {
+            transaction = _isManaged
+                ? Transaction.CreateCatalogManaged(fileSystem, _protocol, Metadata, _operation).WithParameter("isManaged", "true")
+                : Transaction.Create(fileSystem, _protocol, Metadata, _operation);
+        }
+        else
+        {
+            transaction = Transaction.Start(fileSystem, _replaced, _operation).ReadPredicate(null).ReadFiles(_replaced.Files).SetMetadata(Metadata);
+            ProtocolAction kept = TableDefinitions.AtLeast(_replaced.Protocol, _protocol);
+            if (!ReferenceEquals(kept, _replaced.Protocol)) transaction.SetProtocol(kept);
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            foreach (AddAction file in _replaced.Files) transaction.Add(file.ToRemove(now));
+            // (A clustered table keeps an empty domain once it is clustered no more, as Spark writes it.)
+            if (_clustered.Count == 0 && _replaced.DomainMetadata.ContainsKey(Clustering.Domain)) transaction.Add(Clustering.DomainFor([]));
+        }
+        if (_clustered.Count > 0) transaction.Add(Clustering.DomainFor(_clustered.Select(Clustering.PhysicalPath)));
+        return transaction;
+    }
+
+    /// <summary>The same with the parameters Spark records for CREATE and REPLACE TABLE: of the properties those the table keeps, what was worked out for it among them.</summary>
+    public Transaction BeginDescribed(IWritableFileSystem fileSystem) => Begin(fileSystem)
+        .WithParameter("partitionBy", JsonText.StringArray(Partitions))
+        .WithParameter("clusterBy", Cubes.NamesOf(_clustered))
+        .WithParameter("properties", JsonText.Object(Metadata.Configuration));
+}
+
+/// <summary>The parts of the definition of a table that is created or replaced: the protocol its columns and properties need, its metadata, and what a replaced table keeps.</summary>
 internal static class TableDefinitions
 {
     /// <summary>
@@ -32,7 +124,7 @@ internal static class TableDefinitions
 
     /// <summary>
     /// The metadata of a new table, its schema as the table keeps it and its protocol (<see cref="ProtocolFor"/>):
-    /// partition columns checked, row tracking columns named when it is on, ids and physical names given under
+    /// columns checked, row tracking columns named when it is on, ids and physical names given under
     /// column mapping.
     /// </summary>
     /// <param name="schema">The columns.</param>
@@ -52,7 +144,7 @@ internal static class TableDefinitions
         // IcebergCompat brings what it needs and was not given (column mapping by name, row tracking for version 3).
         configuration = IcebergCompat.ForNewTable(configuration, replaced?.Configuration);
         ProtocolAction protocol = ProtocolFor(schema, configuration, out Dictionary<string, string> kept);
-        CheckPartitionColumns(schema, partitions);
+        CheckColumns(schema, partitions);
         var metadata = new MetadataAction
         {
             Id = catalogOwned ? replaced!.Id : Guid.NewGuid().ToString(),
@@ -78,15 +170,23 @@ internal static class TableDefinitions
             ? RowTracking.WithMaterializedColumnNames(configuration)
             : configuration;
 
-    /// <summary>Refuses partition columns the data lacks or whose type cannot partition a table.</summary>
-    public static void CheckPartitionColumns(StructType schema, string[] partitions)
+    /// <summary>
+    /// Refuses columns no table can have: two whose names differ only in case, partition columns the data lacks or whose type
+    /// cannot partition a table, and partition columns alone.
+    /// </summary>
+    /// <exception cref="DeltaException">The columns are so.</exception>
+    public static void CheckColumns(StructType schema, string[] partitions)
     {
+        if (schema.Fields.GroupBy(static f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(static g => g.Count() > 1) is { } twins)
+            throw new DeltaException($"Two columns are named {string.Join(" and ", twins.Select(static f => $"'{f.Name}'"))} (case does not tell names apart): give one of them another name.");
         foreach (string column in partitions)
         {
             StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
             if (!IsPartitionable(field.Type))
                 throw new DeltaException($"The column '{column}' of type {field.Type} cannot be a partition column.");
         }
+        if (partitions.Length > 0 && schema.Fields.All(f => partitions.Contains(f.Name)))
+            throw new DeltaException($"A table needs a column beside those it is partitioned by ({string.Join(", ", partitions)}), which its files do not hold: leave one of them out of the partition columns.");
     }
 
     private static bool IsPartitionable(DeltaType type) =>

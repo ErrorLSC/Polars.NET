@@ -424,6 +424,8 @@ public class DeltaTableOperationTests
         Assert.Equal(old.Metadata.Configuration[RowTracking.MaterializedRowIdKey], table.Metadata.Configuration[RowTracking.MaterializedRowIdKey]);
         Assert.Equal(old.Protocol.WriterFeatures!.Order(), table.Protocol.WriterFeatures!.Order()); // not lowered
         Assert.Equal("REPLACE TABLE", CommitInfo(path, 3).GetProperty("operation").GetString());
+        // The log says the properties the table keeps, those carried over and worked out among them, as Spark does.
+        Assert.Equal(table.Metadata.Configuration, JsonSerializer.Deserialize<Dictionary<string, string>>(CommitInfo(path, 3).GetProperty("operationParameters").GetProperty("properties").GetString()!));
         Assert.Equal(2, Actions(path, 3, "remove").Count);
 
         // Time travel reads the old definition and rows.
@@ -431,6 +433,21 @@ public class DeltaTableOperationTests
         // The row ids go on after the old ones.
         Write(path, [new Replaced(5, "x")]);
         Assert.True(Latest(path).Files.Single().BaseRowId >= 2);
+    });
+
+    private sealed record SameNames(int Id, int ID);
+
+    [Fact]
+    public void Columns_no_table_can_have_are_refused_where_it_is_made() => InDirectory("nocolumns", path =>
+    {
+        const string SameName = "Two columns are named 'Id' and 'ID' (case does not tell names apart): give one of them another name.";
+        const string NoneLeft = "A table needs a column beside those it is partitioned by (Id, S), which its files do not hold: leave one of them out of the partition columns.";
+        Assert.Equal(SameName, Assert.Throws<DeltaException>(() => Delta.CreateTable(path, PolarsSchema.From<SameNames>())).Message);
+        Assert.Equal(NoneLeft, Assert.Throws<DeltaException>(() => Delta.CreateTable(path, PolarsSchema.From<Row>(), partitionBy: ["Id", "S"])).Message);
+        using DataFrame twins = DataFrame.From<SameNames>([new(1, 2)]), rows = DataFrame.From<Row>([new(1, "a")]);
+        Assert.Equal(SameName, Assert.Throws<DeltaException>(() => twins.Lazy().SinkDelta(path)).Message);
+        Assert.Equal(NoneLeft, Assert.Throws<DeltaException>(() => rows.Lazy().SinkDelta(path, partitionBy: Col("*"))).Message);
+        Assert.False(Directory.Exists(path) && Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Any());
     });
 
     [Fact]

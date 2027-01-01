@@ -144,20 +144,11 @@ internal static class DeltaKernelWrite
             if (existing is null)
             {
                 partitions = partitionBy ?? [];
-                MetadataAction metadata;
-                ProtocolAction protocol;
-                (metadata, schema, protocol) = TableDefinitions.MetadataOf(incoming, partitions, configuration, refuseUnknown: false);
-                created = metadata;
-                List<StructField[]> clustered = Clustering.Resolve(schema, clusterBy ?? [], partitions, metadata.Configuration);
-                if (clustered.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [Clustering.Feature]);
-                if (catalogFeatures is not null) protocol = TableFeatures.WithFeatures(protocol, catalogFeatures);
-                transaction = catalogFeatures is null
-                    ? Transaction.Create(fileSystem, protocol, metadata, "WRITE")
-                    // As Spark's saveAsTable through the catalog: an overwrite records itself as a replace.
-                    : Transaction.CreateCatalogManaged(
-                        fileSystem, protocol, metadata, mode == KernelWriteMode.Overwrite ? "CREATE OR REPLACE TABLE AS SELECT" : "CREATE TABLE AS SELECT")
-                        .WithParameter("isManaged", "true");
-                if (clustered.Count > 0) transaction.Add(Clustering.DomainFor(clustered.Select(Clustering.PhysicalPath)));
+                // As Spark's saveAsTable through a catalog: an overwrite records itself as a replace.
+                string operation = catalogFeatures is null ? "WRITE" : mode == KernelWriteMode.Overwrite ? "CREATE OR REPLACE TABLE AS SELECT" : "CREATE TABLE AS SELECT";
+                TableDefinition definition = TableDefinition.Of(incoming, partitions, clusterBy ?? [], configuration, refuseUnknown: false, operation, catalogFeatures: catalogFeatures);
+                (created, schema) = (definition.Metadata, definition.Schema);
+                transaction = definition.Begin(fileSystem);
             }
             else
             {
@@ -167,7 +158,7 @@ internal static class DeltaKernelWrite
                     // overwriteSchema, as Spark: the data's schema replaces the table's, and so does the partitioning:
                     // partitionBy, or none when it is not given (checked against delta-spark 4.4).
                     partitions = partitionBy ?? [];
-                    TableDefinitions.CheckPartitionColumns(incoming, partitions);
+                    TableDefinitions.CheckColumns(incoming, partitions);
                     changed = SchemaEvolution.Replace(existing.Metadata, incoming, partitions);
                     schema = StructType.Parse(changed.SchemaString);
                     SchemaEvolution.EnsureSupported(existing.Protocol, schema);

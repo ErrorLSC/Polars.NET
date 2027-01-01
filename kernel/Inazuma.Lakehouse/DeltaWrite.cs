@@ -27,9 +27,9 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
 {
     private const string Check = "\u0002check";
 
-    private readonly StructType _schema = definition?.Schema ?? read!.Schema;
-    private readonly string[] _partitions = definition?.Partitions ?? [.. read!.PartitionColumns];
-    private readonly IReadOnlyDictionary<string, string> _properties = (definition?.Metadata ?? read!.Metadata).Configuration;
+    private readonly StructType _schema = definition?.Table.Schema ?? read!.Schema;
+    private readonly string[] _partitions = definition?.Table.Partitions ?? [.. read!.PartitionColumns];
+    private readonly IReadOnlyDictionary<string, string> _properties = (definition?.Table.Metadata ?? read!.Metadata).Configuration;
 
     private DeltaConstraint[] _checks = [];
     private string[][][] _checked = []; // what each of them reads
@@ -108,7 +108,7 @@ internal sealed partial class DeltaWrite(string directory, Snapshot? read, Delta
         {
             var (added, rows) = query is null ? ([], 0) : await WriteAsync(files, query, inspect, async, cancellationToken).ConfigureAwait(false);
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            Transaction transaction = definition is null ? Transaction.Start(files, read!, "WRITE") : definition.Begin(files, read, query is not null);
+            Transaction transaction = definition is null ? Transaction.Start(files, read!, "WRITE") : definition.Table.BeginDescribed(files);
             if (definition is null)
             {
                 transaction.WithParameter("mode", "Append").WithParameter("partitionBy", JsonText.StringArray(_partitions));

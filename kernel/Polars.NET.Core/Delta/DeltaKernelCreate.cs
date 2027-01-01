@@ -1,4 +1,3 @@
-using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
@@ -146,7 +145,6 @@ internal static class DeltaKernelCreate
             // A catalog stages an empty location for a new table.
             if (existing is not null && features is not null)
                 throw new DeltaException($"A table already exists at {tablePath}, the location the catalog staged for a new table.");
-            bool catalogOwned = existing is not null && CatalogManaged.IsCatalogManaged(existing.Protocol);
 
             // The identity columns are declared on the schema first; column mapping (if on) then maps it whole.
             var declared = new Dictionary<string, KernelIdentityColumn>(StringComparer.Ordinal);
@@ -161,49 +159,14 @@ internal static class DeltaKernelCreate
                 : f).ToList();
             StructType declaredSchema = DeclareExpressions(new StructType(fields), declared.Keys, generated ?? [], defaults ?? []);
 
-            var (metadata, tableSchema, protocol) = TableDefinitions.MetadataOf(
-                declaredSchema, partitions, configuration, refuseUnknown: false, existing?.Metadata, catalogOwned);
-            if (declared.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.IdentityColumns]);
-            if (generated is { Count: > 0 }) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.GeneratedColumns]);
-            if (defaults is { Count: > 0 }) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.AllowColumnDefaults]);
-            List<StructField[]> clustered = Clustering.Resolve(tableSchema, clusterBy ?? [], partitions, metadata.Configuration);
-            if (clustered.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [Clustering.Feature]);
-            if (features is not null) protocol = TableFeatures.WithFeatures(protocol, features);
-
             string operation = replacing switch
             {
                 Replacing.No => "CREATE TABLE",
                 Replacing.Replace => "REPLACE TABLE",
                 _ => "CREATE OR REPLACE TABLE",
             };
-            if (existing is not null)
-            {
-                TableDefinitions.RefuseUnboundConstraints(tableSchema, metadata.Configuration);
-                TableDefinitions.RefuseDroppedChangeFeedColumns(existing, metadata, tableSchema, operation);
-            }
-            Transaction transaction;
-            if (existing is null)
-            {
-                transaction = features is null
-                    ? Transaction.Create(store, protocol, metadata, operation)
-                    : Transaction.CreateCatalogManaged(store, protocol, metadata, operation).WithParameter("isManaged", "true");
-            }
-            else
-            {
-                // Every file goes; a concurrent commit makes this one fail (it changes the metadata).
-                transaction = Transaction.Start(store, existing, operation).ReadPredicate(null).SetMetadata(metadata);
-                ProtocolAction kept = TableDefinitions.AtLeast(existing.Protocol, protocol);
-                if (!ReferenceEquals(kept, existing.Protocol)) transaction.SetProtocol(kept);
-                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                foreach (AddAction file in existing.Files) transaction.Add(file.ToRemove(now));
-                // A clustered table no longer clustered keeps an empty clustering domain, as Spark writes it.
-                if (clustered.Count == 0 && existing.DomainMetadata.ContainsKey(Clustering.Domain)) transaction.Add(Clustering.DomainFor([]));
-            }
-            transaction
-                .WithParameter("partitionBy", JsonText.StringArray(partitions))
-                .WithParameter("clusterBy", JsonText.StringArray([.. clustered.Select(Clustering.LogicalName)]))
-                .WithParameter("properties", JsonText.Object(configuration ?? FrozenDictionary<string, string>.Empty));
-            if (clustered.Count > 0) transaction.Add(Clustering.DomainFor(clustered.Select(Clustering.PhysicalPath)));
+            TableDefinition definition = TableDefinition.Of(declaredSchema, partitions, clusterBy ?? [], configuration, refuseUnknown: false, operation, existing, features);
+            Transaction transaction = definition.BeginDescribed(store);
             return await TableCommits.CommitAsync(transaction, store, tablePath, async, cancellationToken).ConfigureAwait(false);
         }
         finally
