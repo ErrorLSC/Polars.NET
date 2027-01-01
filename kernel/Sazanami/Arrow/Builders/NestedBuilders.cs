@@ -214,6 +214,16 @@ internal sealed unsafe class NativeStructBuilder(StructType type, NativeColumnBu
 
     public NativeColumnBuilder[] Children { get; } = children;
 
+    /// <summary>The position of the child named <paramref name="name"/>; -1 when the struct has none. Looked up once, not per row.</summary>
+    public int IndexOf(string name) => ((StructType)Type).GetFieldIndex(name, StringComparer.Ordinal);
+
+    /// <summary>The builder of the child named <paramref name="name"/>, null when the struct has none. Looked up once, not per row.</summary>
+    public T? Find<T>(string name) where T : NativeColumnBuilder => IndexOf(name) is >= 0 and var at ? (T)Children[at] : null;
+
+    /// <summary>The builder of the child named <paramref name="name"/>, which the struct has. Looked up once, not per row.</summary>
+    public T Child<T>(string name) where T : NativeColumnBuilder =>
+        Find<T>(name) ?? throw new ArgumentException($"The struct has no child '{name}', only {string.Join(", ", ((StructType)Type).Fields.Select(static f => f.Name))}.", nameof(name));
+
     /// <summary>Marks a struct slot valid once its children have each received one value.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void EndStruct() => MarkValid();

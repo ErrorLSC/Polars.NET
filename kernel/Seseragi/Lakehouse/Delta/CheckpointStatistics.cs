@@ -26,6 +26,14 @@ internal sealed partial class CheckpointStatistics
     /// <summary>The table property that writes <c>stats_parsed</c> and <c>partitionValues_parsed</c> (on by default).</summary>
     public const string WriteStructKey = "delta.checkpoint.writeStatsAsStruct";
 
+    /// <summary>The column of <c>add</c> with the typed partition values.</summary>
+    public const string PartitionsName = "partitionValues_parsed";
+
+    /// <summary>The column of <c>add</c> with the typed statistics.</summary>
+    public const string StatsName = "stats_parsed";
+
+    private const string NumRecords = "numRecords", MinValues = "minValues", MaxValues = "maxValues", NullCount = "nullCount", TightBounds = "tightBounds";
+
     private readonly Leaf[] _bounds;
     private readonly string[][] _nullCounts;
     private readonly bool _tightBounds;
@@ -76,20 +84,20 @@ internal sealed partial class CheckpointStatistics
 
     /// <summary>The <c>partitionValues_parsed</c> node; null for a table without partition columns.</summary>
     public ParquetStruct? PartitionNode() =>
-        _partitions.Length == 0 ? null : new ParquetStruct("partitionValues_parsed", Repetition.Optional, [.. _partitions.Select(l => l.Node)]);
+        _partitions.Length == 0 ? null : new ParquetStruct(PartitionsName, Repetition.Optional, [.. _partitions.Select(l => l.Node)]);
 
     /// <summary>The <c>stats_parsed</c> node.</summary>
     public ParquetStruct StatsNode()
     {
-        List<ParquetNode> children = [Int64Leaf("numRecords")];
+        List<ParquetNode> children = [Int64Leaf(NumRecords)];
         if (_bounds.Length > 0)
         {
-            children.Add(Nest("minValues", [.. _bounds.Select(l => (l.Path, (ParquetNode)l.Node))]));
-            children.Add(Nest("maxValues", [.. _bounds.Select(l => (l.Path, (ParquetNode)l.Node))]));
+            children.Add(Nest(MinValues, _bounds.Select(static l => (l.Path, (ParquetNode)l.Node))));
+            children.Add(Nest(MaxValues, _bounds.Select(static l => (l.Path, (ParquetNode)l.Node))));
         }
-        if (_nullCounts.Length > 0) children.Add(Nest("nullCount", [.. _nullCounts.Select(p => (p, (ParquetNode)Int64Leaf(p[^1])))]));
-        if (_tightBounds) children.Add(new ParquetLeaf("tightBounds", Repetition.Optional, PhysicalType.Boolean));
-        return new ParquetStruct("stats_parsed", Repetition.Optional, children);
+        if (_nullCounts.Length > 0) children.Add(Nest(NullCount, _nullCounts.Select(static p => (p, (ParquetNode)Int64Leaf(p[^1])))));
+        if (_tightBounds) children.Add(new ParquetLeaf(TightBounds, Repetition.Optional, PhysicalType.Boolean));
+        return new ParquetStruct(StatsName, Repetition.Optional, children);
     }
 
     // ------------------------------------------------------------------ schema
@@ -131,21 +139,31 @@ internal sealed partial class CheckpointStatistics
     private static ParquetLeaf Decimal(string name, PhysicalType physical, DecimalType d) =>
         new(name, Repetition.Optional, physical, Annotation: Annotation.Decimal, Precision: d.Precision, Scale: d.Scale);
 
+    /// <summary>A struct named <paramref name="name"/> holding the leaves at their paths (<see cref="Nested"/>).</summary>
+    private static ParquetStruct Nest(string name, IEnumerable<(string[] Path, ParquetNode Leaf)> leaves) => new(name, Repetition.Optional,
+        Nested(leaves, static (_, leaf) => leaf, static (name, children) => new ParquetStruct(name, Repetition.Optional, children)));
 
-    /// <summary>A struct named <paramref name="name"/> holding the leaves at their paths, nested structs in first-seen order.</summary>
-    private static ParquetStruct Nest(string name, (string[] Path, ParquetNode Leaf)[] leaves)
+    /// <summary>
+    /// What a section's struct holds: the leaves at their paths, nested structs in first-seen order. Its schema and what
+    /// its values are read by are both made here, so that a child is at one place in the two.
+    /// </summary>
+    /// <param name="leaves">The leaves, each with its path of names.</param>
+    /// <param name="leaf">Makes the node of a leaf from its name.</param>
+    /// <param name="parent">Makes the node of a struct from its name and children.</param>
+    /// <param name="depth">How many names of the paths are behind.</param>
+    private static List<TNode> Nested<TLeaf, TNode>(
+        IEnumerable<(string[] Path, TLeaf Leaf)> leaves, Func<string, TLeaf, TNode> leaf, Func<string, List<TNode>, TNode> parent, int depth = 0)
     {
-        List<ParquetNode> children = [];
-        foreach (var group in leaves.GroupBy(l => l.Path[0]))
+        List<TNode> nodes = [];
+        foreach (var group in leaves.GroupBy(l => l.Path[depth]))
         {
-            (string[] Path, ParquetNode Leaf)[] items = [.. group];
-            children.Add(items is [{ Path.Length: 1 } single]
-                ? single.Leaf
-                : Nest(group.Key, [.. items.Select(i => (i.Path[1..], i.Leaf))]));
+            (string[] Path, TLeaf Leaf)[] items = [.. group];
+            nodes.Add(items is [var single] && single.Path.Length == depth + 1
+                ? leaf(group.Key, single.Leaf)
+                : parent(group.Key, Nested(items, leaf, parent, depth + 1)));
         }
-        return new ParquetStruct(name, Repetition.Optional, children);
+        return nodes;
     }
-
 
     private static bool IsOn(MetadataAction metadata, string key) =>
         !metadata.Configuration.TryGetValue(key, out string? value) || !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);

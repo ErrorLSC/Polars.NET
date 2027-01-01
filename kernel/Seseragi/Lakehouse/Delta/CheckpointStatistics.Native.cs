@@ -43,23 +43,22 @@ internal sealed partial class CheckpointStatistics
         }
 
         // The root's members read, at these indices.
-        private static readonly byte[][] RootNames = JsonFields.Names("numRecords", "minValues", "maxValues", "nullCount", "tightBounds");
+        private static readonly byte[][] RootNames = JsonFields.Names(NumRecords, MinValues, MaxValues, NullCount, TightBounds);
 
         /// <summary>The deepest nesting of statistics text read (a JSON document reader's, as every reader of statistics takes it).</summary>
         private const int MaxDepth = FileStats.MaxDepth;
 
-        // The positions of the sections among stats_parsed's children (-1: absent), as StatsNode orders them.
-        private readonly int _min = statistics._bounds.Length > 0 ? 1 : -1;
-        private readonly int _max = statistics._bounds.Length > 0 ? 2 : -1;
-        private readonly int _nullCount = statistics._nullCounts.Length > 0 ? (statistics._bounds.Length > 0 ? 3 : 1) : -1;
-        private readonly int _tight = statistics._tightBounds
-            ? 1 + (statistics._bounds.Length > 0 ? 2 : 0) + (statistics._nullCounts.Length > 0 ? 1 : 0) : -1;
+        // The positions of the members among stats_parsed's children (-1: absent).
+        private readonly int _rows = stats.IndexOf(NumRecords), _min = stats.IndexOf(MinValues), _max = stats.IndexOf(MaxValues),
+            _nullCount = stats.IndexOf(NullCount), _tight = stats.IndexOf(TightBounds);
 
         // minValues and maxValues share one tree: they are read one after the other.
-        private readonly Node? _bounds = statistics._bounds.Length > 0
-            ? Tree([.. statistics._bounds.Select(l => (l.Path, l.Kind, false, l.Type as DecimalType))]) : null;
-        private readonly Node? _nullCounts = statistics._nullCounts.Length > 0
-            ? Tree([.. statistics._nullCounts.Select(p => (p, ValueKind.Int64, true, (DecimalType?)null))]) : null;
+        private readonly Node _bounds = Tree(statistics._bounds.Select(static l => (l.Path, (l.Kind, false, l.Type as DecimalType))));
+        private readonly Node _nullCounts = Tree(statistics._nullCounts.Select(static p => (p, (ValueKind.Int64, true, (DecimalType?)null))));
+
+        // The builder of each partition column.
+        private readonly NativeColumnBuilder[] _partitions =
+            partitions is { } row ? [.. statistics._partitions.Select(l => row.Child<NativeColumnBuilder>(l.Path[0]))] : [];
         private readonly bool[] _rootSeen = new bool[stats.Children.Length];
 
         private NativeByteBuffer? _utf8;      // the statistics text as UTF-8
@@ -72,19 +71,12 @@ internal sealed partial class CheckpointStatistics
             _unescaped?.Release();
         }
 
-        /// <summary>The struct nodes of leaves at their paths, nested in first-seen order (as <see cref="StatsNode"/> nests them).</summary>
-        private static Node Tree((string[] Path, ValueKind Kind, bool NullCount, DecimalType? Decimal)[] leaves)
+        /// <summary>The struct of leaves at their paths, its children where the schema's struct of them has them (<see cref="Nested"/>).</summary>
+        private static Node Tree(IEnumerable<(string[] Path, (ValueKind Kind, bool NullCount, DecimalType? Decimal) Leaf)> leaves)
         {
-            List<Node> children = [];
-            foreach (var group in leaves.GroupBy(l => l.Path[0]))
-            {
-                (string[] Path, ValueKind Kind, bool NullCount, DecimalType? Decimal)[] items = [.. group];
-                byte[] name = Encoding.UTF8.GetBytes(group.Key);
-                children.Add(items is [{ Path.Length: 1 } single]
-                    ? new Node(name, [], single.Kind, single.NullCount, single.Decimal)
-                    : new Node(name, Tree([.. items.Select(i => (i.Path[1..], i.Kind, i.NullCount, i.Decimal))]).Children, default, false, null));
-            }
-            return new Node([], [.. children], default, false, null);
+            return Parent("", Nested(leaves, static (name, leaf) => new Node(Encoding.UTF8.GetBytes(name), [], leaf.Kind, leaf.NullCount, leaf.Decimal), Parent));
+
+            static Node Parent(string name, List<Node> children) => new(Encoding.UTF8.GetBytes(name), [.. children], default, false, null);
         }
 
         /// <summary>Appends the file's <c>partitionValues_parsed</c> (one struct slot).</summary>
@@ -96,7 +88,7 @@ internal sealed partial class CheckpointStatistics
             {
                 Leaf leaf = leaves[i];
                 string? text = add.PartitionValues is { } values && values.TryGetValue(leaf.Path[0], out string? v) ? v : null;
-                NativeColumnBuilder builder = partitions.Children[i];
+                NativeColumnBuilder builder = _partitions[i];
                 if (string.IsNullOrEmpty(text) || !AppendPartitionText(builder, text, leaf, statistics._zone)) builder.AppendNull();
             }
             partitions.EndStruct();
@@ -272,8 +264,8 @@ internal sealed partial class CheckpointStatistics
                 reader.Read();
                 if (child >= 0 && _rootSeen[child]) repeats = true;
                 if (child >= 0) _rootSeen[child] = true;
-                if (child >= 0 && child != 0 && child != _tight && reader.TokenType == JsonTokenType.StartObject)
-                    repeats |= SectionRepeats(ref reader, child == _nullCount ? _nullCounts! : _bounds!);
+                if (child >= 0 && child != _rows && child != _tight && reader.TokenType == JsonTokenType.StartObject)
+                    repeats |= SectionRepeats(ref reader, child == _nullCount ? _nullCounts : _bounds);
                 else JsonFields.Skip(ref reader, MaxDepth);
             }
             return repeats;
@@ -301,7 +293,7 @@ internal sealed partial class CheckpointStatistics
         /// <summary>The stats_parsed child a root property names (-1: none read).</summary>
         private int RootChild(ref JsonTokenReader reader) => JsonFields.IndexOfName(in reader, RootNames) switch
         {
-            0 => 0,
+            0 => _rows,
             1 => _min,
             2 => _max,
             3 => _nullCount,
@@ -329,7 +321,7 @@ internal sealed partial class CheckpointStatistics
                 }
                 _rootSeen[child] = true;
                 NativeColumnBuilder builder = stats.Children[child];
-                if (child == 0)
+                if (child == _rows)
                 {
                     if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out long rows)) ((NativeFixedWidthBuilder<long>)builder).Append(rows);
                     else
@@ -349,7 +341,7 @@ internal sealed partial class CheckpointStatistics
                 }
                 else
                 {
-                    Node section = child == _nullCount ? _nullCounts! : _bounds!;
+                    Node section = child == _nullCount ? _nullCounts : _bounds;
                     AppendSection(ref reader, (NativeStructBuilder)builder, section);
                 }
             }

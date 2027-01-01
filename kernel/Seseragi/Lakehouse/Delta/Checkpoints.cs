@@ -155,7 +155,7 @@ public static class Checkpoints
         bool json = CheckpointStatistics.WritesJson(snapshot.Metadata);
         CheckpointStatistics? typed = CheckpointStatistics.For(snapshot.Metadata, snapshot.Protocol, zone);
         Apache.Arrow.Schema schema = ParquetNodeArrow.ArrowSchema(Schema(json, typed));
-        using var batches = new CheckpointBatches(schema, json, typed);
+        using var batches = new CheckpointBatches(schema, typed);
         using ParquetWriter writer = ParquetWriter.Create(stream, schema, FileOptions, leaveOpen: true);
         int actions = 0;
 
@@ -245,7 +245,10 @@ public static class Checkpoints
     /// </summary>
     private static readonly ParquetWriteOptions FileOptions = new() { RowGroupRows = int.MaxValue, StoreArrowSchema = false };
 
-    /// <summary>The checkpoint schema; the <c>add</c> columns in Spark's order, statistics as the table asks.</summary>
+    /// <summary>
+    /// The checkpoint schema; the <c>add</c> columns in Spark's order, statistics as the table asks.
+    /// <see cref="CheckpointBatches"/> finds the columns by these names: one that is added here gets its values there.
+    /// </summary>
     private static IReadOnlyList<ParquetNode> Schema(bool json, CheckpointStatistics? typed) =>
     [
         Struct("txn", Str("appId"), I64("version"), I64("lastUpdated")),

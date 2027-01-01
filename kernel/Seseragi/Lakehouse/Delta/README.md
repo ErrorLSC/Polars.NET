@@ -53,7 +53,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `TrackingFileSystem.cs` | `TrackingFileSystem`: the storage of one write, remembering the files it creates so that a failed or refused commit deletes them again; a commit file (`LogFile.IsCommitPath`) marks the write committed, or its fate unknown. |
 | `Snapshot.cs` | `Snapshot`: a table at one version (protocol, metadata, files, app transactions, domains, tombstones), by version or time; file skipping by predicate or IR filter; logical partition values. `TableHead` (internal): protocol and metadata only. |
 | `Checkpoints.cs` | Writes checkpoints (classic Parquet, or V2 under the v2 policy) and `_last_checkpoint`; when one is due; tombstone retention; the classic checkpoint schema. |
-| `CheckpointBatches.cs` | A classic checkpoint's rows appended action by action into native Arrow builders. |
+| `CheckpointBatches.cs` | A classic checkpoint's rows appended action by action into native Arrow builders, found once in the checkpoint's schema by name. |
 | `PartitionText.cs` | `PartitionText`: a file's partition value read from the log's text as its column's type, the one reading every reader shares (scans, file skipping, checkpoints, UniForm, CONVERT); text with one meaning reads, text that would need a guess is refused; `PartitionValue`, and the value as Spark writes it. |
 | `CheckpointStatistics.cs`, `CheckpointStatistics.Native.cs` | The typed `stats_parsed` and `partitionValues_parsed` columns: their schema, and the writer that reads each file's statistics and partition text into native builders. |
 | `LogCleanup.cs` | Expired log files deleted (metadata cleanup), TRUNCATE HISTORY's cleanup; checkpoint protection; unreferenced V2 sidecars. |
