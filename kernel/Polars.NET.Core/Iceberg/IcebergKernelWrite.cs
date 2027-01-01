@@ -500,11 +500,11 @@ public static class IcebergKernelWrite
         KernelWriteOptions options = IcebergWriteSettings.WriteOptions(m.Properties);
         string writeId = Guid.NewGuid().ToString();
         // The table's data file format (write.format.default): Parquet, or Avro or ORC as Iceberg's Java library writes them.
-        TableFileFormat fileFormat = IcebergWriteSettings.DataFormat(m.Properties, $"The table at {location}");
+        TableFileFormat fileFormat = WriteSettings.DataFormat(m.Properties, $"The table at {location}");
         DatasetFileFormat? format = fileFormat switch
         {
-            TableFileFormat.Avro => IcebergWriteSettings.AvroFormat(written, m.Properties),
-            TableFileFormat.Orc => IcebergWriteSettings.OrcFormat(written, m.Properties),
+            TableFileFormat.Avro => WriteSettings.AvroFormat(written, m.Properties),
+            TableFileFormat.Orc => WriteSettings.OrcFormat(written, m.Properties),
             _ => null,
         };
         string extension = fileFormat switch
@@ -522,14 +522,14 @@ public static class IcebergKernelWrite
             if (spec.Fields.Count == 0)
             {
                 sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => (WriterSchema.Of(exported, written), null),
-                    static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
+                    static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing,
                     format, cancellationToken, reshape);
             }
             else
             {
                 var keys = new PartitionKeys(spec, written);
                 sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                    exported => (WriterSchema.Of(exported, written), null), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
+                    exported => (WriterSchema.Of(exported, written), null), PathFor, options, fileSize ?? WriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
                     cancellationToken, reshape);
 
                 string PathFor(object?[] values, long index)
@@ -702,19 +702,19 @@ public static class IcebergKernelWrite
         }
         properties.TryAdd("write.parquet.compression-codec", "zstd");
         // A table this writer could not write into is not made: its data and delete file formats and their settings checked now.
-        switch (IcebergWriteSettings.DataFormat(properties, "A new table"))
+        switch (WriteSettings.DataFormat(properties, "A new table"))
         {
             case TableFileFormat.Avro:
-                IcebergWriteSettings.AvroCompression(properties);
+                WriteSettings.AvroCompression(properties);
                 break;
             case TableFileFormat.Orc:
-                IcebergWriteSettings.OrcOptions(properties);
+                WriteSettings.OrcOptions(properties);
                 break;
             default:
                 IcebergWriteSettings.WriteOptions(properties);
                 break;
         }
-        IcebergWriteSettings.DeleteFormat(properties, "A new table");
+        WriteSettings.DeleteFormat(properties, "A new table");
         return properties;
     }
 

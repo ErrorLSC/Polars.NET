@@ -192,7 +192,7 @@ internal static class IcebergMergeOnRead
         Dictionary<string, ScanTask> candidates, Dictionary<string, DeletedRows> positions, HashSet<string> merged)
     {
         if (m.FormatVersion >= 3) return WriteVectors(t, locations, store, candidates, positions, merged);
-        PositionDeleteFormat format = IcebergWriteSettings.DeleteFormat(m.Properties, $"The table at {t.Location}");
+        PositionDeleteFormat format = WriteSettings.DeleteFormat(m.Properties, $"The table at {t.Location}");
         string writeId = Guid.NewGuid().ToString(), extension = format.Extension;
         List<ContentFile> written = [];
         try

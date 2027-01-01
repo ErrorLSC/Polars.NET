@@ -208,7 +208,7 @@ internal static class IcebergMaintenance
                 }
                 IReadOnlyList<ZOrderColumn>? zOrder = zOrderBy is null ? null : ZOrdering.Columns(m, zOrderBy, $"The table {target.Name} was not compacted: ");
                 List<RewriteGroup> groups = Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Plan(m, chosen,
-                    (long)Math.Min(IcebergWriteSettings.TargetFileSize(m.Properties), long.MaxValue), everyFile: zOrder is not null);
+                    (long)Math.Min(WriteSettings.TargetFileSize(m.Properties), long.MaxValue), everyFile: zOrder is not null);
                 if (groups.Count == 0) return null;
                 // Row lineage (v3): every row keeps its id and sequence number, written out (Spark's rewrite_data_files).
                 bool lineage = IcebergRowLineage.Kept(m);

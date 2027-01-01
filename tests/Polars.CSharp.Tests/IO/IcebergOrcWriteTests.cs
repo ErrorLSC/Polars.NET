@@ -398,9 +398,9 @@ public sealed class IcebergOrcWriteTests
         if (orcColumns is not null) p["orc.bloom.filter.columns"] = orcColumns;
         if (fpp is not null) p["write.orc.bloom.filter.fpp"] = fpp;
         if (orcFpp is not null) p["orc.bloom.filter.fpp"] = orcFpp;
-        OrcWriteOptions options = IcebergWriteSettings.OrcOptions(p);
+        OrcWriteOptions options = WriteSettings.OrcOptions(p);
         Assert.Equal((expected, expectedFpp), (options.BloomFilterColumns, options.BloomFilterFpp));
-        Assert.Equal((expected, expectedFpp), (IcebergWriteSettings.OrcOptions(p, deletes: true).BloomFilterColumns, expectedFpp));
+        Assert.Equal((expected, expectedFpp), (WriteSettings.OrcOptions(p, deletes: true).BloomFilterColumns, expectedFpp));
     }
 
     private sealed class KeyValueComparer : IEqualityComparer<KeyValuePair<string, byte[]>>
