@@ -209,7 +209,7 @@ public static class Checkpoints
     private static RemoveAction WithoutDataChange(RemoveAction r) => new()
     {
         Path = r.Path, DeletionTimestamp = r.DeletionTimestamp, DataChange = false, ExtendedFileMetadata = r.ExtendedFileMetadata,
-        PartitionValues = r.PartitionValues, Size = r.Size, DeletionVector = r.DeletionVector, BaseRowId = r.BaseRowId,
+        PartitionValues = r.PartitionValues, Size = r.Size, Tags = r.Tags, DeletionVector = r.DeletionVector, BaseRowId = r.BaseRowId,
         DefaultRowCommitVersion = r.DefaultRowCommitVersion,
     };
 
