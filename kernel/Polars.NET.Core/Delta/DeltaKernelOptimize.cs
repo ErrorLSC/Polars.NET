@@ -28,15 +28,6 @@ namespace Polars.NET.Core.Delta;
 internal sealed record DeltaOptimizeResult(
     long? Version, int RemovedFiles, int AddedFiles, long RemovedBytes, long AddedBytes, int DeletionVectorsRemoved);
 
-/// <summary>The cube sizes of clustering, Spark's <c>optimize.clustering.mergeStrategy.minCubeSize.*</c>.</summary>
-/// <param name="Min">A cube this large no longer takes new data in (<c>threshold</c>, 100 GiB).</param>
-/// <param name="Target">Files go into one cube until the next would take it past this size (<c>targetCubeSize</c>,
-/// 150 GiB; at least <paramref name="Min"/>); the rest start a new cube.</param>
-internal sealed record CubeSizes(long Min, long Target)
-{
-    public static readonly CubeSizes Default = new(100L << 30, 150L << 30);
-}
-
 /// <summary>
 /// Rewrites the data files of a Delta table through the managed kernel without changing its rows: compaction of
 /// small files and of files with deletion vectors (whose deleted rows are dropped), or Z-ordering. Every change is
@@ -185,8 +176,8 @@ internal static class DeltaKernelOptimize
             // On a clustered table Spark rewrites through clustering: the files become new cubes of the
             // current clustering columns.
             List<StructField[]> columns = Clustering.Fields(snapshot.Schema, clustering);
-            string cubeColumns = JsonText.StringArray([.. columns.Select(Clustering.LogicalName)]);
-            foreach (List<AddAction> cube in CubeBins([.. files], CubeSizes.Default))
+            string cubeColumns = Cubes.NamesOf(columns);
+            foreach (List<AddAction> cube in Cubes.Bins(files, CubeSizes.Default))
                 ClusterCube(table, cube, columns, targetFileSize, cubeColumns, plan, cancellationToken);
             foreach (AddAction file in files) plan.Remove(file, dataChange: false);
         }
@@ -316,68 +307,20 @@ internal static class DeltaKernelOptimize
     /// new (unclustered) files, merged with the cubes clustered by the same columns that are still small, or with
     /// <paramref name="full"/> also the data clustered by other columns. Nothing new and at most one small cube:
     /// no commit. In Spark's order (new files, then by cube id) the files are packed into cubes of about
-    /// <see cref="CubeSizes.Target"/>, each clustered on its own; one commit for all.
+    /// <see cref="CubeSizes.Target"/>, each clustered on its own; one commit for all (<see cref="Cubes"/>).
     /// </summary>
     private static Pending? Cluster(
         DmlTable table, List<StructField[]> columns, long target, bool full, CubeSizes cubeSizes, CancellationToken cancellationToken)
     {
-        Snapshot snapshot = table.Snapshot;
-        string[] names = [.. columns.Select(Clustering.LogicalName)];
-        string cubeColumns = JsonText.StringArray(names);
-
-        static string? CubeId(AddAction f) => f.Tags?.GetValueOrDefault(Clustering.CubeIdTag);
-        bool Current(AddAction f) =>
-            f.ClusteringProvider == Clustering.Provider && f.Tags is { } t && t.GetValueOrDefault(Clustering.CubeColumnsTag) == cubeColumns;
-        List<AddAction> fresh = [.. snapshot.Files.Where(f => f.ClusteringProvider != Clustering.Provider)];
-        // Cubes of the current columns that are still small take the new data in (Spark's merge strategy).
-        List<AddAction> smallCubes = [.. snapshot.Files.Where(Current)
-            .GroupBy(CubeId)
-            .Where(cube => cube.Sum(f => f.Size) < cubeSizes.Min)
-            .OrderBy(cube => cube.Key, StringComparer.Ordinal)
-            .SelectMany(cube => cube)];
-        List<AddAction> stale = full
-            ? [.. snapshot.Files.Where(f => f.ClusteringProvider == Clustering.Provider && !Current(f)).OrderBy(CubeId, StringComparer.Ordinal)]
-            : [];
-        // A single cube alone is left as it is (Spark's filterOutSingleZCubes); two small ones are merged.
-        if (fresh.Count == 0 && stale.Count == 0 && smallCubes.Select(CubeId).Distinct().Count() <= 1)
-            return null;
-        List<AddAction> files = [.. fresh, .. smallCubes, .. stale];
+        string names = Cubes.NamesOf(columns);
+        if (Cubes.Chosen(table.Snapshot, names, full, cubeSizes) is not { } files) return null;
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        foreach (List<AddAction> cube in CubeBins(files, cubeSizes)) ClusterCube(table, cube, columns, target, cubeColumns, plan, cancellationToken);
+        foreach (List<AddAction> cube in Cubes.Bins(files, cubeSizes)) ClusterCube(table, cube, columns, target, names, plan, cancellationToken);
         foreach (AddAction file in files) plan.Remove(file, dataChange: false);
 
-        var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
-        transaction.ReadFiles(files);
-        // As Spark records an OPTIMIZE of a clustered table.
-        transaction.WithParameter("clusterBy", cubeColumns)
-                   .WithParameter("predicate", "[]")
-                   .WithParameter("auto", false)
-                   .WithParameter("isFull", full)
-                   .WithParameter("zOrderBy", "[]");
+        Transaction transaction = Cubes.Begin(table.FileSystem, table.Snapshot, files, names, full);
         return new Pending(transaction, plan, files.Count);
-    }
-
-    /// <summary>
-    /// Spark's cube bins: in order, a file that would take the cube past its target starts the next one. The target is
-    /// at least the small-cube size (Spark takes the larger of the two).
-    /// </summary>
-    private static List<List<AddAction>> CubeBins(List<AddAction> files, CubeSizes cubeSizes)
-    {
-        long cubeTarget = Math.Max(cubeSizes.Target, cubeSizes.Min);
-        List<List<AddAction>> cubes = [];
-        long cubeBytes = 0;
-        foreach (AddAction file in files)
-        {
-            if (cubes.Count == 0 || cubeBytes + file.Size > cubeTarget)
-            {
-                cubes.Add([]);
-                cubeBytes = 0;
-            }
-            cubes[^1].Add(file);
-            cubeBytes += file.Size;
-        }
-        return cubes;
     }
 
     /// <summary>
@@ -390,8 +333,7 @@ internal static class DeltaKernelOptimize
         DmlTable table, List<AddAction> files, List<StructField[]> columns, long target, string cubeColumns, DmlPlan plan, CancellationToken cancellationToken)
     {
         long totalRows = files.Sum(table.LiveRows);
-        long totalBytes = files.Sum(f => f.Size);
-        int buckets = (int)Math.Clamp(totalBytes / target, 1, 1 << 20); // Spark's max(1, ⌊bytes / target⌋)
+        int buckets = Cubes.Buckets(files, target);
 
         // The sample: every n-th row's clustering columns.
         ExprHandle[] Keys() => [.. columns.Select((path, i) => PolarsWrapper.Alias(PathExpr(path), $"c{i}"))];
@@ -411,16 +353,9 @@ internal static class DeltaKernelOptimize
         ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], Buckets, uint32), BucketColumn);
         LazyFrameHandle bucketed = PolarsWrapper.LazyWithColumns(Rows(), [bucket]);
 
-        // Files of about the target size: a bucket holds about that much, give or take what the sample missed, and is one
-        // file (as Spark's); only a bucket past twice its share (equal keys) is cut by rows, so that none leaves a sliver.
-        ulong maxRows = 2 * (ulong)Math.Max(1, (totalRows + buckets - 1) / buckets);
-        var tags = new Dictionary<string, string?>(StringComparer.Ordinal)
-        {
-            [Clustering.CubeIdTag] = Guid.NewGuid().ToString(),
-            [Clustering.CubeColumnsTag] = cubeColumns,
-        };
+        Dictionary<string, string?> tags = Cubes.NewTags(cubeColumns);
         foreach (AddAction add in DeltaKernelWrite.WriteFiles(
-                     table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0, bucketColumn: BucketColumn,
+                     table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, (ulong)Cubes.MostRows(totalRows, buckets), approxBytesPerFile: 0, bucketColumn: BucketColumn,
                      cancellationToken: cancellationToken))
             plan.Adds.Add(Compaction.Rearranged(add, tags, Clustering.Provider));
 
