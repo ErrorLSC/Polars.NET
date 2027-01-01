@@ -79,10 +79,11 @@ internal static class IcebergSortKeys
     /// <summary>The value a sort field sorts by: its transform of its source column.</summary>
     internal static ExprHandle Key(SortField field, IcebergSchema schema, IReadOnlyDictionary<string, IcebergType> given)
     {
-        List<string> path = Path(schema.Struct, field.SourceIds[0]) ?? throw new InvalidOperationException("A sort source is not a column reached through structs.");
-        var source = (IcebergPrimitive)schema.FindField(field.SourceIds[0])!.Type;
+        (int, IcebergField Field)[] fields = schema.PathTo(field.SourceIds[0]) ?? throw new InvalidOperationException("A sort source is not a column reached through structs.");
+        string[] path = [.. fields.Select(static f => f.Field.Name)];
+        var source = (IcebergPrimitive)fields[^1].Field.Type;
         // A struct's field the rows' struct lacks is written null (as the sink reshapes the rows): so is its key.
-        if (path.Count > 1 && GivenAt(given, path) is null) return PolarsWrapper.LitNull();
+        if (path.Length > 1 && GivenAt(given, path) is null) return PolarsWrapper.LitNull();
         ExprHandle value = PolarsWrapper.Col(path[0]);
         foreach (string name in path.Skip(1)) value = PolarsWrapper.StructFieldByName(value, [name]);
         Transform t = field.Transform;
@@ -144,19 +145,8 @@ internal static class IcebergSortKeys
         }
     }
 
-    /// <summary>The names from the top level down to the field of id <paramref name="id"/> through structs; null when none.</summary>
-    private static List<string>? Path(IcebergStruct s, int id)
-    {
-        foreach (IcebergField f in s.Fields)
-        {
-            if (f.Id == id) return [f.Name];
-            if (f.Type is IcebergStruct inner && Path(inner, id) is { } rest) return [f.Name, .. rest];
-        }
-        return null;
-    }
-
     /// <summary>The type of the rows' value at a path (the engine's, as an Iceberg type); null when the rows lack it.</summary>
-    private static IcebergType? GivenAt(IReadOnlyDictionary<string, IcebergType> given, List<string> path)
+    private static IcebergType? GivenAt(IReadOnlyDictionary<string, IcebergType> given, string[] path)
     {
         if (!given.TryGetValue(path[0], out IcebergType? type)) return null;
         foreach (string name in path.Skip(1))

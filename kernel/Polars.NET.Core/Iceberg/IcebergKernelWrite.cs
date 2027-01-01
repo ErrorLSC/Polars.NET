@@ -554,8 +554,8 @@ public static class IcebergKernelWrite
                 object?[] partition = partitionOf.GetValueOrDefault(file.Relative) ?? [];
                 ContentFile made = file switch
                 {
-                    { Footer: { } footer } => DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, written, config, partition, spec.SpecId, footer.Exact),
-                    { Orc: { } orc } => OrcDataFiles.Of(locationOf[file.Relative], file.Size, orc, written, config, partition, spec.SpecId),
+                    { Footer: { } footer } => DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, config, partition, spec.SpecId, footer.Exact),
+                    { Orc: { } orc } => OrcDataFiles.Of(locationOf[file.Relative], file.Size, orc, config, partition, spec.SpecId),
                     _ => AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId),
                 };
                 files.Add(made with { SortOrderId = sortOrderId });

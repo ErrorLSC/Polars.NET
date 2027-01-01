@@ -68,21 +68,10 @@ internal static class IcebergDefaults
         {
             PartitionField field = spec.Fields[i];
             if (field.Transform.Kind != TransformKind.Identity || file.Partition[i] is not { } value) continue;
-            if (PathOf(schema.Struct, field.SourceId) is not var (path, source)) continue; // the source column was dropped
-            defaults.Add(new ColumnDefault(path, Partition(value, source)));
+            if (schema.PathTo(field.SourceId) is not { } path) continue; // the source column was dropped
+            defaults.Add(new ColumnDefault([.. path.Select(static p => p.Field.Name)], Partition(value, path[^1].Field.Type)));
         }
         return defaults;
-    }
-
-    /// <summary>The names from the top down to field <paramref name="id"/> through structs, and its type; null when not reached so.</summary>
-    private static (string[] Path, IcebergType Type)? PathOf(IcebergStruct s, int id)
-    {
-        foreach (IcebergField f in s.Fields)
-        {
-            if (f.Id == id) return ([f.Name], f.Type);
-            if (f.Type is IcebergStruct nested && PathOf(nested, id) is var (path, type)) return ([f.Name, .. path], type);
-        }
-        return null;
     }
 
     /// <summary>A partition value of a source column's type, as a dataset default takes it (exact: see <see cref="ColumnDefault"/>).</summary>

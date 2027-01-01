@@ -108,16 +108,26 @@ internal sealed record IcebergSchema(int SchemaId, IcebergStruct Struct, IReadOn
     /// The dotted path of the field of id <paramref name="id"/> through structs (<c>a.b.c</c>, as Spark names a nested
     /// column); null when no field of a struct has it (inside a list or map, or none).
     /// </summary>
-    public string? PathOf(int id) => PathIn(Struct, id);
+    public string? PathOf(int id) => PathTo(id) is { } path ? string.Join('.', path.Select(static p => p.Field.Name)) : null;
 
-    private static string? PathIn(IcebergStruct s, int id)
+    /// <summary>
+    /// The fields from the top level down to that of id <paramref name="id"/> through structs, each with its place in the
+    /// one above; null when no field of a struct has it (inside a list or map, or none).
+    /// </summary>
+    public (int Index, IcebergField Field)[]? PathTo(int id)
     {
-        foreach (IcebergField f in s.Fields)
+        return Under(Struct, id);
+
+        static (int, IcebergField)[]? Under(IcebergStruct s, int id)
         {
-            if (f.Id == id) return f.Name;
-            if (f.Type is IcebergStruct inner && PathIn(inner, id) is { } rest) return $"{f.Name}.{rest}";
+            for (int i = 0; i < s.Fields.Count; i++)
+            {
+                IcebergField f = s.Fields[i];
+                if (f.Id == id) return [(i, f)];
+                if (f.Type is IcebergStruct inner && Under(inner, id) is { } rest) return [(i, f), .. rest];
+            }
+            return null;
         }
-        return null;
     }
 
     private static IcebergField? Find(IcebergType type, int id)

@@ -75,5 +75,5 @@ internal static class SortOrders
         order.Fields.Count > 0 && order.Fields.All(f => f.SourceIds.Count == 1
             && f.Transform.Kind is TransformKind.Identity or TransformKind.Bucket or TransformKind.Truncate or TransformKind.Year or TransformKind.Month
                 or TransformKind.Day or TransformKind.Hour
-            && schema.PathOf(f.SourceIds[0]) is not null && schema.FindField(f.SourceIds[0])?.Type is IcebergPrimitive p && NewTables.Applies(f.Transform.Kind, p.Kind));
+            && schema.PathTo(f.SourceIds[0]) is [.., (_, { Type: IcebergPrimitive p })] && NewTables.Applies(f.Transform.Kind, p.Kind));
 }

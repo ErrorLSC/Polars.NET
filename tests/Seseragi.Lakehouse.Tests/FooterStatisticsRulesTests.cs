@@ -73,7 +73,7 @@ public class FooterStatisticsRulesTests
     private static (Dictionary<string, string> Lower, Dictionary<string, string> Upper) Iceberg(FileMetaData footer, Column[] columns)
     {
         var schema = new IcebergSchema(0, new IcebergStruct([.. columns.Select((c, i) => new IcebergField(i + 1, c.Name, false, c.Iceberg))]), []);
-        ContentFile file = DataFileMetrics.Of("f.parquet", 1, footer, schema, new MetricsConfig(schema, new Dictionary<string, string> { ["write.metadata.metrics.default"] = "full" }), [], 0);
+        ContentFile file = DataFileMetrics.Of("f.parquet", 1, footer, new MetricsConfig(schema, new Dictionary<string, string> { ["write.metadata.metrics.default"] = "full" }), [], 0);
         Dictionary<string, string> Named((int, byte[])[] bounds) => bounds.ToDictionary(b => columns[b.Item1 - 1].Name, b => Convert.ToHexString(b.Item2));
         return (Named(file.LowerBounds!), Named(file.UpperBounds!));
     }

@@ -45,6 +45,7 @@ internal readonly record struct MetricsMode(bool Counts, bool Bounds, int? Trunc
 internal sealed class MetricsConfig
 {
     private readonly Dictionary<int, MetricsMode> _modes = [];
+    private readonly Dictionary<int, IcebergField> _fields = [];
 
     public MetricsConfig(IcebergSchema schema, IReadOnlyDictionary<string, string> properties)
     {
@@ -55,6 +56,7 @@ internal sealed class MetricsConfig
         // Explicitly configured defaults apply to every column; inferred ones to the first columns only.
         bool explicitDefault = d is not null;
         ILookup<bool, (IcebergField Field, string Path)> fields = schema.Struct.Descend().ToLookup(static f => f.Field.Type is IcebergPrimitive);
+        foreach (var (field, _) in schema.Struct.Descend()) _fields.TryAdd(field.Id, field);
         int given = 0;
         foreach (var (field, path) in fields[true])
         {
@@ -71,6 +73,9 @@ internal sealed class MetricsConfig
             ? MetricsMode.Parse(own, "write.metadata.metrics.column." + path)
             : null;
     }
+
+    /// <summary>The field of id <paramref name="fieldId"/> at any depth of the schema the modes were made for; null when none.</summary>
+    public IcebergField? Field(int fieldId) => _fields.GetValueOrDefault(fieldId);
 
     public MetricsMode this[int fieldId] => _modes.GetValueOrDefault(fieldId, MetricsMode.None);
 }
@@ -89,7 +94,7 @@ internal static class DataFileMetrics
     /// bounds of its floats and doubles from <paramref name="exact"/> (<see cref="ParquetFooter.Exact"/>, by column)
     /// when given, else from the footer.
     /// </summary>
-    public static ContentFile Of(string path, long size, FileMetaData footer, IcebergSchema schema, MetricsConfig config, object?[] partition, int specId,
+    public static ContentFile Of(string path, long size, FileMetaData footer, MetricsConfig config, object?[] partition, int specId,
         FloatingBounds?[]? exact = null)
     {
         Dictionary<int, long> sizes = [], values = [], nulls = [], nans = [];
@@ -110,7 +115,7 @@ internal static class DataFileMetrics
                 if (leaf.FieldId is not int id || meta is null) continue;
                 // A variant's leaves carry no field ids (Java counts no size for them); its metadata leaf counts its values.
                 if (!leaf.Variant) sizes[id] = sizes.GetValueOrDefault(id) + meta.TotalCompressedSize;
-                if (leaf.Repeated || schema.FindField(id)?.Type is not IcebergPrimitive type) continue;
+                if (leaf.Repeated || config.Field(id)?.Type is not IcebergPrimitive type) continue;
                 MetricsMode mode = config[id];
                 if (!mode.Counts) continue;
                 values[id] = values.GetValueOrDefault(id) + meta.NumValues;
@@ -136,7 +141,7 @@ internal static class DataFileMetrics
 
         for (int c = 0; c < leaves.Length; c++)
         {
-            if (!folded[c] || leaves[c].FieldId is not int id || schema.FindField(id)?.Type is not IcebergPrimitive type) continue;
+            if (!folded[c] || leaves[c].FieldId is not int id || config.Field(id)?.Type is not IcebergPrimitive type) continue;
             if (folds[c].HasMin) lower[id] = Decode(folds[c].Min.Array, leaves[c], type)!;
             if (folds[c].HasMax) upper[id] = Decode(folds[c].Max.Array, leaves[c], type)!;
         }
@@ -145,7 +150,7 @@ internal static class DataFileMetrics
         for (int c = 0; exact is not null && c < leaves.Length && c < exact.Length; c++)
         {
             if (exact[c] is not { } e || leaves[c] is not { FieldId: int id, Repeated: false } || !config[id].Bounds
-                || schema.FindField(id)?.Type is not IcebergPrimitive { Kind: PrimitiveKind.Float or PrimitiveKind.Double } type)
+                || config.Field(id)?.Type is not IcebergPrimitive { Kind: PrimitiveKind.Float or PrimitiveKind.Double } type)
                 continue;
             bool single = type.Kind == PrimitiveKind.Float;
             (lower[id], upper[id]) = (Bound(e.Min, single), Bound(e.Max, single));
@@ -157,9 +162,9 @@ internal static class DataFileMetrics
             (lower[id], upper[id]) = (Point(xMin, yMin), Point(xMax, yMax));
         }
 
-        (int, byte[])[] lowerBounds = [.. lower.Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: false)))
+        (int, byte[])[] lowerBounds = [.. lower.Select(p => (p.Key, Cut(p.Value, Kind(config, p.Key), config[p.Key].Truncate, upper: false)))
             .Where(p => p.Item2 is not null).Select(p => (p.Key, p.Item2!))];
-        (int, byte[])[] upperBounds = [.. upper.Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: true)))
+        (int, byte[])[] upperBounds = [.. upper.Select(p => (p.Key, Cut(p.Value, Kind(config, p.Key), config[p.Key].Truncate, upper: true)))
             .Where(p => p.Item2 is not null).Select(p => (p.Key, p.Item2!))];
         return new ContentFile
         {
@@ -211,7 +216,7 @@ internal static class DataFileMetrics
         static byte[] Bound(double value, bool single) => single ? LittleEndianBytes.Single((float)value) : LittleEndianBytes.Double(value);
     }
 
-    private static PrimitiveKind Kind(IcebergSchema schema, int id) => ((IcebergPrimitive)schema.FindField(id)!.Type).Kind;
+    private static PrimitiveKind Kind(MetricsConfig config, int id) => ((IcebergPrimitive)config.Field(id)!.Type).Kind;
 
     /// <summary>Where a row group starts: its first column's first page.</summary>
     internal static long Start(RowGroup group)

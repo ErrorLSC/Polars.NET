@@ -82,23 +82,10 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
     }
 
     /// <summary>The names from the top down to field <paramref name="id"/> in the scan's schema (through structs).</summary>
-    private string[] PathOf(int id, ContentFile file)
-    {
-        if (Path(scan.Schema.Struct, id) is { } path) return path;
-        throw new IcebergException($"The equality delete file '{file.FilePath}' deletes by field {id}, which the table's schema read no longer has (a column "
-                                   + "dropped after the deletes were written): this kernel cannot apply such deletes. Rewrite the table's data files (compaction) "
-                                   + "so that no equality delete applies, or read a snapshot whose schema has the column.");
-
-        static string[]? Path(IcebergStruct s, int id)
-        {
-            foreach (IcebergField f in s.Fields)
-            {
-                if (f.Id == id) return [f.Name];
-                if (f.Type is IcebergStruct nested && Path(nested, id) is { } below) return [f.Name, .. below];
-            }
-            return null;
-        }
-    }
+    private string[] PathOf(int id, ContentFile file) => scan.Schema.PathTo(id) is { } path ? [.. path.Select(static p => p.Field.Name)]
+        : throw new IcebergException($"The equality delete file '{file.FilePath}' deletes by field {id}, which the table's schema read no longer has (a column "
+                                     + "dropped after the deletes were written): this kernel cannot apply such deletes. Rewrite the table's data files (compaction) "
+                                     + "so that no equality delete applies, or read a snapshot whose schema has the column.");
 
     /// <summary>The key values of a delete file's rows, added to <paramref name="keys"/>.</summary>
     private void Collect(ContentFile file, string[][] keyPaths, KeyGroups keys)

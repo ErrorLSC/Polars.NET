@@ -70,10 +70,10 @@ internal sealed class PartitionKeys
     {
         _keys = [.. spec.Fields.Select(f =>
         {
-            int[] path = PathOf(schema.Struct, f.SourceIds[0])
+            (int Index, IcebergField Field)[] path = schema.PathTo(f.SourceIds[0])
                          ?? throw new IcebergException($"The source of partition field '{f.Name}' is not a column of the table (nor a field of one of its structs).");
-            var source = schema.FindField(f.SourceIds[0])!.Type as IcebergPrimitive
-                         ?? throw new IcebergException($"The source of partition field '{f.Name}' ({f.Transform.Text}) is a {schema.FindField(f.SourceIds[0])!.Type.TypeName}: "
+            var source = path[^1].Field.Type as IcebergPrimitive
+                         ?? throw new IcebergException($"The source of partition field '{f.Name}' ({f.Transform.Text}) is a {path[^1].Field.Type.TypeName}: "
                                                        + "a partition source is a primitive column.");
             IcebergPrimitive result = Writing.ManifestWriter.ResultType(f, schema);
             Held held = f.Transform.Kind == TransformKind.Void ? Held.Null : result.Kind switch
@@ -89,7 +89,7 @@ internal sealed class PartitionKeys
                 PrimitiveKind.Decimal => Held.Decimal,
                 _ => throw new IcebergException($"The partition field '{f.Name}' has values of type {result}, which this writer does not partition by."),
             };
-            return new Key(f, path, source, result, held);
+            return new Key(f, [.. path.Select(static p => p.Index)], source, result, held);
         })];
     }
 
@@ -346,16 +346,6 @@ internal sealed class PartitionKeys
             array = parent.Fields[path[d]];
         }
         return array;
-    }
-
-    private static int[]? PathOf(IcebergStruct s, int id)
-    {
-        for (int i = 0; i < s.Fields.Count; i++)
-        {
-            if (s.Fields[i].Id == id) return [i];
-            if (s.Fields[i].Type is IcebergStruct inner && PathOf(inner, id) is { } rest) return [i, .. rest];
-        }
-        return null;
     }
 
     // ------------------------------------------------------------------ paths

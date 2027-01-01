@@ -19,14 +19,14 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 /// </summary>
 internal static class OrcDataFiles
 {
-    public static ContentFile Of(string path, long size, OrcWriteResult file, IcebergSchema schema, MetricsConfig config, object?[] partition, int specId)
+    public static ContentFile Of(string path, long size, OrcWriteResult file, MetricsConfig config, object?[] partition, int specId)
     {
         Dictionary<int, long> sizes = [], values = [], nulls = [], nans = [];
         List<(int, byte[])> lower = [], upper = [];
         IReadOnlyList<OrcWriteNode> types = file.Types;
         foreach (int column in StatsColumns(types))
         {
-            if (FieldId(types[column]) is not int id || schema.FindField(id) is not { } field) continue;
+            if (FieldId(types[column]) is not int id || config.Field(id) is not { } field) continue;
             OrcColumnStatistics stats = file.Statistics[column];
             MetricsMode mode = config[id];
             if (!mode.Counts) continue;
