@@ -187,37 +187,20 @@ internal static class DmlRows
     }
 
     /// <summary>
-    /// Takes the touched rows out of each file (in candidate order): the file is removed when they are all its live
-    /// rows, else they are marked in a deletion vector when the table has them on, else the file is rewritten: removed,
-    /// and the rows it keeps returned (scanned, for the caller to write; owned by the caller).
+    /// Takes the touched rows out of each file, in candidate order (<see cref="DmlPlan.Touch"/>), and returns the rows that
+    /// files written again keep: scanned, for the caller to write, and owned by the caller.
     /// </summary>
     public static List<LazyFrameHandle> DropRows(this DmlPlan plan, DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile touched)
     {
-        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
         List<LazyFrameHandle> kept = [];
         try
         {
             foreach (var (index, rows) in touched.OrderBy(h => h.Key))
             {
                 AddAction file = candidates[index];
-                long live = table.LiveRows(file);
-                if (rows.Cardinality >= live)
-                {
-                    plan.Remove(file);
-                }
-                else if (table.DeletionVectorsEnabled)
-                {
-                    marked.Add((file, rows));
-                }
-                else
-                {
-                    kept.Add(table.ScanFile(file, dropRows: rows));
-                    plan.CopiedRows += live - rows.Cardinality;
-                    plan.Remove(file);
-                    plan.Rewritten++;
-                }
+                if (plan.Touch(file, rows, table.LiveRows(file), table.DeletionVectorsEnabled)) kept.Add(table.ScanFile(file, dropRows: rows));
             }
-            plan.MarkDeleted(table.FileSystem, table.Snapshot, marked);
+            plan.Mark(table.FileSystem, table.Snapshot);
             return kept;
         }
         catch

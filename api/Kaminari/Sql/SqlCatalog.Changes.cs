@@ -117,7 +117,7 @@ public sealed partial class SqlCatalog
 
         string columns = string.Join(", ", change.Columns.Select(static c => Quoted(c.Name)));
         // (A row of the source that no clause inserts has neither a number nor a mark.)
-        string stays = $"""WHERE "{Mark}" IS DISTINCT FROM {SqlChanges.Deleted}""";
+        string stays = $"""WHERE coalesce("{Mark}", 0) NOT IN ({SqlChanges.Deleted}, {SqlChanges.AloneDeleted})""";
         string left = several is null
             ? $"""SELECT {columns} FROM merged {stays} AND ("{Number}" IS NOT NULL OR "{Mark}" IS NOT NULL)"""
             : $"""

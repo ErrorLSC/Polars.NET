@@ -13,11 +13,11 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
 | CHECK constraints, generated columns and defaults bound over the table's columns | `TableExpressions` (`Bind`, `Generated`, `Defaults`, `BindNewCheck`) |
 | A column change refused because an expression reads the column | `TableExpressions.RefuseDependents` |
 | The path, size and Arrow schema of a data file | `DataFiles` (`PathOf`, `TargetFileSize`, `WriterSchema`, `InFile`) |
-| The add actions of files just written | `DataFiles.Added`, from each one's `WrittenFile` |
+| The actions of files just written | `DataFiles.Added`, and `Changes` for change data, from each one's `WrittenFile` |
 | The rows an operation touches, by file | `RowsByFile`, collected with `RowsByFile.Builder` |
-| The actions of a DELETE, UPDATE or MERGE | `DmlPlan` (`Remove`, `MarkDeletedAsync`, `Adds`, `ChangeFiles`), then `AddTo` |
 | The files an OPTIMIZE puts together, the partitions it is asked for, and its commit | `Compaction`; of a clustered table `Cubes` |
 | The files a REORG writes again, and its commit | `Reorg`, its partitions chosen by `Compaction` |
+| The actions of a DELETE, UPDATE or MERGE | `DmlPlan`: `Touch` for each file with rows of it, `MarkAsync`, the new files into `Adds` and `ChangeFiles`, then `AddTo` or `AddMergeTo` |
 | A commit, with the checkpoint and log cleanup that are due after it | `TableCommits.CommitAsync` |
 | An operation run again after a commit conflict | `ConflictRetry.RunAsync` |
 
@@ -43,7 +43,7 @@ Internal; the types are in the namespace `Kaminari.Seseragi.Lakehouse.Delta`, as
   never committed onto another.
 * **A failed checkpoint is not a failed write.** `TableCommits` runs after the commit, is not cancelled and only traces
   what goes wrong.
-* **`DataFiles.Added` disposes the footers it is given**, also when it throws.
+* **`DataFiles.Added` and `Changes` dispose the footers they are given**, also when they throw.
 * **Rows moved are not rows changed.** Files an OPTIMIZE writes go through `Compaction.Rearranged`, and the files they
   replace are removed with `dataChange: false`.
 * **Names in the log are physical, names here logical.** Partition values are keyed by logical names until

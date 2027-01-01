@@ -74,16 +74,27 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
     }
 }
 
+/// <summary>The rows a MERGE changed, each row of the table counted once; <c>Alone</c> are those that meet no row of its source.</summary>
+internal readonly record struct MergedRows(long Inserted, long MatchedUpdated, long MatchedDeleted, long AloneUpdated, long AloneDeleted)
+{
+    public long Updated => MatchedUpdated + AloneUpdated;
+    public long Deleted => MatchedDeleted + AloneDeleted;
+}
+
 /// <summary>The actions a row-level operation commits, collected file by file.</summary>
 internal sealed class DmlPlan(long now)
 {
+    private readonly List<(AddAction File, RoaringBitmap64 Rows)> _marked = [];
+
     public long Now => now;
     public List<RemoveAction> Removes { get; } = [];
     public List<AddAction> Adds { get; } = [];
     public List<CdcAction> ChangeFiles { get; } = [];
-    public long CopiedRows { get; set; }
+    /// <summary>The rows that files written again keep (<see cref="Touch"/>).</summary>
+    public long CopiedRows { get; private set; }
     public int VectorsAdded { get; private set; }
-    public int Rewritten { get; set; }
+    /// <summary>The files written again for the rows they keep (<see cref="Touch"/>).</summary>
+    public int Rewritten { get; private set; }
 
     public bool IsEmpty => Removes.Count == 0 && Adds.Count == 0;
 
@@ -102,21 +113,45 @@ internal sealed class DmlPlan(long now)
     public void Remove(AddAction file, bool dataChange = true) => Removes.Add(file.ToRemove(now, dataChange));
 
     /// <summary>
-    /// Marks rows of files deleted with deletion vectors, merged with the vectors they have: writes one vector file,
-    /// then removes each file and adds it back with its new vector.
+    /// Takes rows out of a data file: the file goes when they are all it has; else they are marked where the table marks
+    /// rows (<see cref="MarkAsync"/> then writes the vectors of all such files); else the file goes too, and its other rows
+    /// are to be written again.
     /// </summary>
-    public void MarkDeleted(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<(AddAction File, RoaringBitmap64 Rows)> files) =>
-        DualMode.Sync(MarkDeletedAsync(fileSystem, table, files, async: false, default));
-
-    /// <inheritdoc cref="MarkDeleted"/>
-    public async ValueTask MarkDeletedAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<(AddAction File, RoaringBitmap64 Rows)> files, bool async, CancellationToken cancellationToken)
+    /// <param name="file">The file.</param>
+    /// <param name="rows">The rows updated or deleted, none of them deleted before; the caller's, who keeps them until <see cref="MarkAsync"/> is done.</param>
+    /// <param name="live">How many rows the file has that were not deleted before.</param>
+    /// <param name="marks">Whether the table marks rows (<see cref="MarksRows"/>).</param>
+    /// <returns>Whether the caller writes the file's other rows again.</returns>
+    public bool Touch(AddAction file, RoaringBitmap64 rows, long live, bool marks)
     {
-        if (files.Count == 0) return;
+        long others = live - rows.Cardinality;
+        if (others > 0 && marks)
+        {
+            _marked.Add((file, rows));
+            return false;
+        }
+        Remove(file);
+        if (others <= 0) return false;
+        CopiedRows += others;
+        Rewritten++;
+        return true;
+    }
+
+    /// <summary>
+    /// Marks the rows gathered by <see cref="Touch"/> deleted with deletion vectors, merged with the vectors their files
+    /// have: writes one vector file, then removes each file and adds it back with its new vector.
+    /// </summary>
+    public void Mark(IWritableFileSystem fileSystem, Snapshot table) => DualMode.Sync(MarkAsync(fileSystem, table, async: false, default));
+
+    /// <inheritdoc cref="Mark"/>
+    public async ValueTask MarkAsync(IWritableFileSystem fileSystem, Snapshot table, bool async, CancellationToken cancellationToken)
+    {
+        if (_marked.Count == 0) return;
         List<DeletionVector> vectors = [];
         IReadOnlyList<DeletionVectorDescriptor> descriptors;
         try
         {
-            foreach (var (file, rows) in files)
+            foreach (var (file, rows) in _marked)
             {
                 if (file.DeletionVector is null)
                 {
@@ -133,9 +168,9 @@ internal sealed class DmlPlan(long now)
         {
             foreach (DeletionVector vector in vectors) vector.Dispose();
         }
-        for (int i = 0; i < files.Count; i++)
+        for (int i = 0; i < _marked.Count; i++)
         {
-            AddAction file = files[i].File;
+            AddAction file = _marked[i].File;
             Remove(file);
             Adds.Add(new AddAction
             {
@@ -153,6 +188,7 @@ internal sealed class DmlPlan(long now)
             });
             VectorsAdded++;
         }
+        _marked.Clear();
     }
 
     /// <summary>Adds the plan's actions to the transaction, with the metrics every row-level operation records.</summary>
@@ -167,5 +203,28 @@ internal sealed class DmlPlan(long now)
                    .WithMetric("numDeletionVectorsRemoved", Removes.Count(static r => r.DeletionVector is not null))
                    .WithMetric("numAddedChangeFiles", ChangeFiles.Count)
                    .WithMetric("numCopiedRows", CopiedRows);
+    }
+
+    /// <summary>Adds the actions of a MERGE, with the metrics Spark records for one behind those of every operation.</summary>
+    /// <param name="transaction">The commit.</param>
+    /// <param name="sourceRows">How many rows its source had.</param>
+    /// <param name="rows">What it changed.</param>
+    public void AddMergeTo(Transaction transaction, long sourceRows, MergedRows rows)
+    {
+        AddTo(transaction);
+        transaction.WithMetric("numSourceRows", sourceRows)
+                   .WithMetric("numTargetRowsInserted", rows.Inserted)
+                   .WithMetric("numTargetRowsUpdated", rows.Updated)
+                   .WithMetric("numTargetRowsDeleted", rows.Deleted)
+                   .WithMetric("numTargetRowsMatchedUpdated", rows.MatchedUpdated)
+                   .WithMetric("numTargetRowsMatchedDeleted", rows.MatchedDeleted)
+                   .WithMetric("numTargetRowsNotMatchedBySourceUpdated", rows.AloneUpdated)
+                   .WithMetric("numTargetRowsNotMatchedBySourceDeleted", rows.AloneDeleted)
+                   .WithMetric("numTargetRowsCopied", CopiedRows)
+                   .WithMetric("numOutputRows", rows.Inserted + rows.Updated + CopiedRows)
+                   .WithMetric("numTargetFilesAdded", Adds.Count)
+                   .WithMetric("numTargetFilesRemoved", Removes.Count)
+                   .WithMetric("numTargetChangeFilesAdded", ChangeFiles.Count)
+                   .WithMetric("numTargetDeletionVectorsAdded", VectorsAdded);
     }
 }

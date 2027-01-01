@@ -157,6 +157,19 @@ internal static class DataFiles
         }
     }
 
+    /// <summary>The actions of change data files, whose footers are disposed: no statistics are kept of them.</summary>
+    public static List<CdcAction> Changes(IReadOnlyList<WrittenFile> files, StructType schema, string[] partitions)
+    {
+        try
+        {
+            return [.. files.Select(file => new CdcAction { Path = StorageLocations.Encode(file.Relative), PartitionValues = Logged(file.Values, schema, partitions), Size = file.Size })];
+        }
+        finally
+        {
+            foreach (WrittenFile file in files) file.Footer.Dispose();
+        }
+    }
+
     /// <summary>A column as the files have it: under its physical name, its structs' fields under theirs, and with nulls where the table lets it have some.</summary>
     public static Field InFile(Field field, StructField column) => new(column.PhysicalName, Physical(field.DataType, column.Type), column.Nullable);
 

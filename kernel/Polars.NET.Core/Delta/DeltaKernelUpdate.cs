@@ -19,7 +19,7 @@ namespace Polars.NET.Core.Delta;
 /// <param name="RemovedFiles">Data files removed, including those given a new deletion vector.</param>
 /// <param name="AddedFiles">Data files added: updated rows, rewrites, and files re-added with a deletion vector.</param>
 /// <param name="DeletionVectorsAdded">Files whose old rows were marked in a deletion vector.</param>
-/// <param name="RewrittenFiles">Files rewritten whole with the updated rows in place.</param>
+/// <param name="RewrittenFiles">Files replaced whole by new ones: those with an updated row that got no deletion vector.</param>
 /// <param name="ChangeFiles">Change data files written for the change data feed.</param>
 internal sealed record DeltaUpdateResult(
     long? Version, long UpdatedRows, long CopiedRows, int RemovedFiles, int AddedFiles, int DeletionVectorsAdded, int RewrittenFiles,
@@ -97,7 +97,7 @@ internal static class DeltaKernelUpdate
             // Every live row matches without a predicate.
             ExprHandle matchAll = predicate ?? PolarsWrapper.Lit(true);
             predicate = null;
-            (DmlPlan plan, long updated)? planned;
+            (DmlPlan plan, long updated, int files)? planned;
             try
             {
                 planned = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
@@ -106,14 +106,15 @@ internal static class DeltaKernelUpdate
             {
                 matchAll.Dispose(); // consumed by the work; released here when it was cancelled before it began
             }
-            if (planned is not var (plan, updated)) return new DeltaUpdateResult(null, 0, 0, 0, 0, 0, 0, 0);
+            if (planned is not var (plan, updated, files)) return new DeltaUpdateResult(null, 0, 0, 0, 0, 0, 0, 0);
 
             long version = await TableCommits.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
             return new DeltaUpdateResult(
-                version, updated, plan.CopiedRows, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
+                version, updated, plan.CopiedRows, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, files - plan.VectorsAdded, plan.ChangeFiles.Count);
 
-            // The engine's part: the matching rows found and the new files written; null when no row matches.
-            (DmlPlan, long)? Prepare(CancellationToken token)
+            // The engine's part: the matching rows found, how many files they are in, and the new files written; null when
+            // no row matches.
+            (DmlPlan, long, int)? Prepare(CancellationToken token)
             {
                 using RowsByFile hits = table.MatchingRows(candidates, matchAll);
                 long updated = hits.TotalRows;
@@ -122,7 +123,7 @@ internal static class DeltaKernelUpdate
                 Apply(table, candidates, hits, assignments, plan, token);
                 plan.AddTo(transaction);
                 transaction.WithMetric("numUpdatedRows", updated);
-                return (plan, updated);
+                return (plan, updated, hits.Count);
             }
         }
         finally
@@ -138,8 +139,6 @@ internal static class DeltaKernelUpdate
         IReadOnlyList<(string Column, ExprHandle Value)> assignments, DmlPlan plan, CancellationToken cancellationToken)
     {
         Snapshot snapshot = table.Snapshot;
-        bool useVectors = table.DeletionVectorsEnabled;
-        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
         List<LazyFrameHandle> written = [];   // rows of new data files
         List<LazyFrameHandle> preimages = [];
         List<LazyFrameHandle> postimages = [];
@@ -154,25 +153,13 @@ internal static class DeltaKernelUpdate
                     postimages.Add(Assign(table, table.ScanFile(file, onlyRows: rows), assignments, onlyListed: null));
                 }
 
-                if (useVectors && rows.Cardinality < table.LiveRows(file))
-                {
-                    // The old rows are deleted; the updated ones go to a new file.
-                    marked.Add((file, rows));
-                    written.Add(Assign(table, table.ScanFile(file, onlyRows: rows), assignments, onlyListed: null));
-                }
-                else
-                {
-                    // The whole file again, the matching rows updated in place.
-                    long live = table.LiveRows(file);
-                    plan.CopiedRows += live - rows.Cardinality;
-                    LazyFrameHandle all = table.ScanFile(file, withRowIndex: true);
-                    written.Add(Assign(table, all, assignments, onlyListed: rows));
-                    plan.Remove(file);
-                    plan.Rewritten++;
-                }
+                // The file's other rows are written again with the updated ones in place; or those go to a new file alone.
+                written.Add(plan.Touch(file, rows, table.LiveRows(file), table.DeletionVectorsEnabled)
+                    ? Assign(table, table.ScanFile(file, withRowIndex: true), assignments, onlyListed: rows)
+                    : Assign(table, table.ScanFile(file, onlyRows: rows), assignments, onlyListed: null));
             }
 
-            plan.MarkDeleted(table.FileSystem, snapshot, marked);
+            plan.Mark(table.FileSystem, snapshot);
 
             LazyFrameHandle? newRows = EngineExprs.Concat(written);
             if (newRows is not null)

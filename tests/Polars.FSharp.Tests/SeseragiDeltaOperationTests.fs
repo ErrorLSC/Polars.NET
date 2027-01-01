@@ -283,6 +283,11 @@ let ``Update sets columns of matching rows, in place or through deletion vectors
         Assert.Equal("UPDATE", info.GetProperty("operation").GetString())
         Assert.Equal(2L, metric info "numUpdatedRows")
 
+        // Files all of whose rows are updated are replaced, whether the table marks rows or not.
+        let all = update path None [ "region", pl.lit "north" ]
+        let files = if withVectors then 2 else 1
+        Assert.Equal((6L, 0, files, 0L), (all.UpdatedRows, all.DeletionVectorsAdded, all.RewrittenFiles, all.CopiedRows))
+
         // No match: nothing committed.
         let miss = update path (Some(pl.col "id" .> pl.lit 100)) [ ("price", pl.lit 0.0) ]
         Assert.False(miss.Version.HasValue))

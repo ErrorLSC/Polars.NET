@@ -441,14 +441,7 @@ internal static class DeltaKernelWrite
             table.FileSystem, NormalizeLazy(rows, schema, [.. table.RowIdColumns, DeltaKernelScan.ChangeTypeColumn]), schema, partitions,
             changeData: true, KernelWriteOptions.Default, DataFiles.TargetFileSize(properties), FilePrefixes.ForDataFiles(properties),
             table.MaterializedRowColumns, tableProperties: properties, cancellationToken: cancellationToken);
-        try
-        {
-            return [.. files.Select(f => new CdcAction { Path = StorageLocations.Encode(f.Relative), PartitionValues = DataFiles.Logged(f.Values, schema, partitions), Size = f.Size })];
-        }
-        finally
-        {
-            foreach (WrittenFile file in files) file.Footer.Dispose();
-        }
+        return DataFiles.Changes(files, schema, partitions);
     }
 
     /// <summary>

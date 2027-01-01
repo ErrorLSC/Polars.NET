@@ -89,15 +89,15 @@ public class DeltaMergeClauseTests
             Assert.Equal((1L, 1L, 1L, 0L, 1L), (Metric(commit, "numTargetRowsMatchedUpdated"), Metric(commit, "numTargetRowsMatchedDeleted"),
                 Metric(commit, "numTargetRowsNotMatchedBySourceUpdated"), Metric(commit, "numTargetRowsNotMatchedBySourceDeleted"), Metric(commit, "numTargetRowsInserted")));
             Assert.Equal((2L, 1L), (Metric(commit, "numTargetRowsUpdated"), Metric(commit, "numTargetRowsDeleted")));
-            // The clauses as Spark records them, each with its action.
+            // The clauses as Spark records them, each with its action, and a predicate where it has a condition.
             string[] Actions(string clauses)
             {
                 using JsonDocument recorded = JsonDocument.Parse(commit.GetProperty("operationParameters").GetProperty(clauses).GetString()!);
-                return [.. recorded.RootElement.EnumerateArray().Select(static c => c.GetProperty("actionType").GetString()!)];
+                return [.. recorded.RootElement.EnumerateArray().Select(static c => c.GetProperty("actionType").GetString() + (c.TryGetProperty("predicate", out _) ? " where" : ""))];
             }
-            Assert.Equal(["delete", "update"], Actions("matchedPredicates"));
-            Assert.Equal(["insert"], Actions("notMatchedPredicates"));
-            Assert.Equal(["update"], Actions("notMatchedBySourcePredicates"));
+            Assert.Equal(["delete where", "update"], Actions("matchedPredicates"));
+            Assert.Equal(["insert where"], Actions("notMatchedPredicates"));
+            Assert.Equal(["update where"], Actions("notMatchedBySourcePredicates"));
         });
     }
 

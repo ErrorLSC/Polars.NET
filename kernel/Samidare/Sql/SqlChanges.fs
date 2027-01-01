@@ -100,6 +100,11 @@ module internal SqlChanges =
     let Deleted = 2
     [<Literal>]
     let Inserted = 3
+    /// Of a row that meets none of the source's (WHEN NOT MATCHED BY SOURCE).
+    [<Literal>]
+    let AloneUpdated = 4
+    [<Literal>]
+    let AloneDeleted = 5
 
     let private fail (text: string) (span: SqlSpan) reason hint = raise (SqlException(reason, text, span, Some hint))
     let private quoted (span: SqlSpan) (name: string) : SqlIdentifier = { Text = name; Quoted = true; Span = span }
@@ -626,16 +631,17 @@ module internal SqlChanges =
         /// The rows of `from`, each by the first clause of a kind whose condition it meets; `old`: what it is where there is none.
         let rows (kind: SqlMergeMatch) (from: SqlTableRef) (place: string * LogicalType -> SqlExpr) (isWhole: bool) (old: SqlTableColumn -> SqlExpr) : SqlQueryBody =
             let clauses = clauses |> List.filter (fun (c, _, _) -> c.Match = kind)
+            let updated, deleted = if kind = SqlMergeMatch.NotMatchedBySource then AloneUpdated, AloneDeleted else Updated, Deleted
             let mark =
                 clauses
                 |> List.map (fun (c, condition, _) ->
                     condition,
                     match c.Action with
                     | SqlMergeAction.Nothing -> literal span SqlLiteral.Null
-                    | SqlMergeAction.Delete -> numberOf span Deleted
+                    | SqlMergeAction.Delete -> numberOf span deleted
                     | SqlMergeAction.Insert _
                     | SqlMergeAction.InsertAll -> numberOf span Inserted
-                    | _ -> numberOf span Updated)
+                    | _ -> numberOf span updated)
             let choose (whens: (SqlExpr * SqlExpr) list) (otherwise: SqlExpr) = if whens.IsEmpty then otherwise else case span whens (Some otherwise)
             let items =
                 columns

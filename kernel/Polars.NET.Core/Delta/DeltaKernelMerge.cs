@@ -165,7 +165,7 @@ internal static class DeltaKernelMerge
                     PlEngine.Auto);
 
                 var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                Counts counts = Apply(table, candidates, actions, changed, schema, sourceSchema, clauses, generate, plan, sourceShapes, canEvolve, token);
+                MergedRows counts = Apply(table, candidates, actions, changed, schema, sourceSchema, clauses, generate, plan, sourceShapes, canEvolve, token);
                 // The metadata goes in once the rows are planned: inserted rows move identity high water marks.
                 newMetadata = DeltaKernelIdentity.WithMarks(newMetadata, snapshot.Metadata, DeltaKernelIdentity.Marks(generate, counts.Inserted));
                 if (newMetadata is not null) transaction.SetMetadata(newMetadata);
@@ -174,21 +174,7 @@ internal static class DeltaKernelMerge
                 if (plan.IsEmpty && newMetadata is null)
                     return (null, new DeltaMergeResult(null, sourceCount, 0, 0, 0, 0, 0, 0, 0, 0, false));
 
-                plan.AddTo(transaction);
-                transaction.WithMetric("numSourceRows", sourceCount)
-                           .WithMetric("numTargetRowsInserted", counts.Inserted)
-                           .WithMetric("numTargetRowsUpdated", counts.Updated)
-                           .WithMetric("numTargetRowsDeleted", counts.Deleted)
-                           .WithMetric("numTargetRowsMatchedUpdated", counts.MatchedUpdated)
-                           .WithMetric("numTargetRowsMatchedDeleted", counts.MatchedDeleted)
-                           .WithMetric("numTargetRowsNotMatchedBySourceUpdated", counts.BySourceUpdated)
-                           .WithMetric("numTargetRowsNotMatchedBySourceDeleted", counts.BySourceDeleted)
-                           .WithMetric("numTargetRowsCopied", plan.CopiedRows)
-                           .WithMetric("numOutputRows", counts.Inserted + counts.Updated + plan.CopiedRows)
-                           .WithMetric("numTargetFilesAdded", plan.Adds.Count)
-                           .WithMetric("numTargetFilesRemoved", plan.Removes.Count)
-                           .WithMetric("numTargetChangeFilesAdded", plan.ChangeFiles.Count)
-                           .WithMetric("numTargetDeletionVectorsAdded", plan.VectorsAdded);
+                plan.AddMergeTo(transaction, sourceCount, counts);
                 return (transaction, new DeltaMergeResult(
                     null, sourceCount, counts.Inserted, counts.Updated, counts.Deleted, plan.CopiedRows,
                     plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.ChangeFiles.Count, evolved));
@@ -416,13 +402,13 @@ internal static class DeltaKernelMerge
         if (clauses.All(static c => c.Kind == MergeClauseKind.NotMatchedInsert)) return false;
         MergeClause[] matched = [.. clauses.Where(static c => c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.MatchedDelete)];
         return !(matched is [{ Kind: MergeClauseKind.MatchedDelete } only] && Unconditional(only));
+    }
 
-        // Whether a clause is a condition-less one (the builders give true for none).
-        static bool Unconditional(MergeClause clause)
-        {
-            using ExprHandle always = PolarsWrapper.Lit(true);
-            return PolarsWrapper.ExprToString(clause.Condition) == PolarsWrapper.ExprToString(always);
-        }
+    /// <summary>Whether a clause takes every row of its kind (the builders give <c>true</c> for no condition).</summary>
+    private static bool Unconditional(MergeClause clause)
+    {
+        using ExprHandle always = PolarsWrapper.Lit(true);
+        return PolarsWrapper.ExprToString(clause.Condition) == PolarsWrapper.ExprToString(always);
     }
 
     /// <summary>Whether two source rows have the same keys, none null (null keys match nothing).</summary>
@@ -455,16 +441,9 @@ internal static class DeltaKernelMerge
     // Applying the plan
     // ------------------------------------------------------------------
 
-    /// <summary>The rows a merge changed, target rows counted once each.</summary>
-    private readonly record struct Counts(long Inserted, long MatchedUpdated, long MatchedDeleted, long BySourceUpdated, long BySourceDeleted)
-    {
-        public long Updated => MatchedUpdated + BySourceUpdated;
-        public long Deleted => MatchedDeleted + BySourceDeleted;
-    }
-
     /// <param name="actions">The changed rows' file, row index and action (the first pass).</param>
     /// <param name="changed">The changed rows in full: the query, run again for what is written (the second pass).</param>
-    private static Counts Apply(
+    private static MergedRows Apply(
         DmlTable table, IReadOnlyList<AddAction> candidates, DataFrameHandle actions, LazyFrameHandle changed, StructType schema,
         StructType sourceSchema, IReadOnlyList<MergeClause> clauses, IReadOnlyList<IdentityColumn> generate, DmlPlan plan,
         IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, bool canEvolve, CancellationToken cancellationToken)
@@ -543,7 +522,7 @@ internal static class DeltaKernelMerge
 
             if (changes.Count > 0)
                 plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, EngineExprs.Concat(changes)!, schema, cancellationToken));
-            return new Counts(inserted, matchedUpdated, matchedDeleted, bySourceUpdated, bySourceDeleted);
+            return new MergedRows(inserted, matchedUpdated, matchedDeleted, bySourceUpdated, bySourceDeleted);
         }
         finally
         {
@@ -700,14 +679,15 @@ internal static class DeltaKernelMerge
     // Commit info
     // ------------------------------------------------------------------
 
-    /// <summary>The operation parameters Spark records for a merge.</summary>
+    /// <summary>The operation parameters Spark records for a merge: a clause without a condition has no predicate.</summary>
     private static void RecordParameters(Transaction transaction, string[] keys, IReadOnlyList<MergeClause> clauses)
     {
         transaction.WithParameter("predicate", JsonText.StringArray([string.Join(" AND ", keys.Select(k => $"source.{k} = target.{k}"))]));
-        string Clauses(Func<MergeClauseKind, bool> which) => JsonText.ObjectArray(clauses.Where(c => which(c.Kind)).Select(c => new Dictionary<string, string>
+        string Clauses(Func<MergeClauseKind, bool> which) => JsonText.ObjectArray(clauses.Where(c => which(c.Kind)).Select(static c =>
         {
-            ["predicate"] = PolarsWrapper.ExprToString(c.Condition),
-            ["actionType"] = Updates.Contains(c.Kind) ? "update" : Inserts.Contains(c.Kind) ? "insert" : "delete",
+            Dictionary<string, string> clause = new() { ["actionType"] = Updates.Contains(c.Kind) ? "update" : Inserts.Contains(c.Kind) ? "insert" : "delete" };
+            if (!Unconditional(c)) clause["predicate"] = PolarsWrapper.ExprToString(c.Condition);
+            return clause;
         }));
         transaction.WithParameter("matchedPredicates", Clauses(k => k is MergeClauseKind.MatchedUpdate or MergeClauseKind.MatchedDelete))
                    .WithParameter("notMatchedPredicates", Clauses(k => k is MergeClauseKind.NotMatchedInsert))

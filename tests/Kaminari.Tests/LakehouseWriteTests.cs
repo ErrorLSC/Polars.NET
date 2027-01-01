@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Kaminari.Samidare.Sql;
 using Kaminari.Seseragi.Lakehouse.Delta;
@@ -201,6 +202,22 @@ public sealed class LakehouseWriteTests : IDisposable
             Assert.Equal(Rows("held"), Rows(table));
         }
         Assert.Contains("\"operation\":\"MERGE\"", Log("t", 3));
+    }
+
+    /// <summary>The log tells the rows that met the source's from those that met none, and has no predicate for a clause without a condition.</summary>
+    [Fact]
+    public void Merge_IsInTheLogAsSparkHasIt()
+    {
+        Six("");
+        // (Row 1 is met twice, and deleted once.)
+        Assert.Equal(6, _catalog.Execute("MERGE INTO lake.t USING (SELECT * FROM (VALUES (1, 0), (1, 1), (9, 0)) v(id, k)) s ON t.id = s.id " +
+            "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id) WHEN NOT MATCHED BY SOURCE AND t.id < 4 THEN UPDATE SET n = 0 WHEN NOT MATCHED BY SOURCE AND t.id < 6 THEN DELETE"));
+        using JsonDocument line = JsonDocument.Parse(File.ReadLines(Path.Combine(_directory, "t", "_delta_log", $"{3:D20}.json")).Single(static l => l.Contains("commitInfo", StringComparison.Ordinal)));
+        JsonElement info = line.RootElement.GetProperty("commitInfo"), metrics = info.GetProperty("operationMetrics"), parameters = info.GetProperty("operationParameters");
+        Assert.Equal(["3", "1", "2", "3", "0", "1", "2", "2", "1"], ((string[])["SourceRows", "TargetRowsInserted", "TargetRowsUpdated", "TargetRowsDeleted", "TargetRowsMatchedUpdated", "TargetRowsMatchedDeleted",
+            "TargetRowsNotMatchedBySourceUpdated", "TargetRowsNotMatchedBySourceDeleted", "TargetRowsCopied"]).Select(name => metrics.GetProperty("num" + name).GetString()!));
+        Assert.Equal("""[{"actionType":"delete"}]""", parameters.GetProperty("matchedPredicates").GetString());
+        Assert.Equal("""[{"actionType":"update","predicate":"t.id < 4"},{"actionType":"delete","predicate":"t.id < 6"}]""", parameters.GetProperty("notMatchedBySourcePredicates").GetString());
     }
 
     [Fact]
