@@ -9,6 +9,9 @@
     <IsPackable>false</IsPackable>
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Left out to publish sooner, neither changes what the program does: methods of equal code made one (.NET 11 RC 3 took 66 of 136 seconds for it, on one thread, for a file 5% smaller), and symbols for a debugger. -->
+    <IlcFoldIdenticalMethodBodies>false</IlcFoldIdenticalMethodBodies>
+    <DebugType>none</DebugType>
     <!-- What the compiler says of the libraries is told one by one and no error: Kaminari.Aot.Tests reads it. -->
     <SuppressTrimAnalysisWarnings>false</SuppressTrimAnalysisWarnings>
     <SuppressAotAnalysisWarnings>false</SuppressAotAnalysisWarnings>
