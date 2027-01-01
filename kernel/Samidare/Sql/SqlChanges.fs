@@ -13,6 +13,18 @@ type internal SqlCounted =
     /// The rows that are no longer there.
     | Removed = 3
 
+/// What a statement does to a table of an added catalog, which writes it.
+[<NoEquality; NoComparison>]
+type internal SqlOutsideChange =
+    { Target: SqlOutsideTarget
+      /// Whether the table is made, in the place of one where there is such.
+      Creates: bool
+      /// Whether the statement says so: OR REPLACE.
+      Replaces: bool
+      Options: SqlTableOptions
+      /// The table's columns that the statement gives no value for.
+      Left: string list }
+
 /// A table as a statement leaves it.
 [<NoEquality; NoComparison>]
 type internal SqlChange =
@@ -24,7 +36,9 @@ type internal SqlChange =
       Appends: bool
       Counted: SqlCounted
       /// Where the statement names the table.
-      Span: SqlSpan }
+      Span: SqlSpan
+      /// None: a table of this catalog's own.
+      Outside: SqlOutsideChange option }
 
 /// An UPDATE of some of a table's rows in two steps, so that only the batches with such a row are written again.
 [<NoEquality; NoComparison>]
@@ -156,7 +170,7 @@ module internal SqlChanges =
 
     let private defined (reading: SqlReading) text (c: SqlColumnDefinition) : SqlTableColumn =
         let t = SqlDefinedFunctions.typeNamed text c.Type
-        { Name = c.Name.Text; Type = t; NotNull = c.NotNull; Default = c.Default |> Option.map (defaultValue reading text c.Name t); DefaultText = c.Default |> Option.map (writtenIn text) }
+        { Name = c.Name.Text; Type = t; NotNull = c.NotNull; Default = c.Default |> Option.map (defaultValue reading text c.Name t); DefaultText = c.Default |> Option.map (writtenIn text); Generated = false }
 
     /// What a column has where no value is given.
     let private defaultOf (reading: SqlReading) (span: SqlSpan) (c: SqlTableColumn) : SqlExpr =
@@ -170,9 +184,12 @@ module internal SqlChanges =
             toColumn span c (node span (SqlExprKind.Function call))
 
     /// A value written for a column, which may be DEFAULT.
-    let private given (reading: SqlReading) (c: SqlTableColumn) (e: SqlExpr) : SqlExpr =
+    let private given (reading: SqlReading) text (c: SqlTableColumn) (e: SqlExpr) : SqlExpr =
         match e.Kind with
-        | SqlExprKind.Column [ { Text = word; Quoted = false } ] when same word "DEFAULT" -> defaultOf reading e.Span c
+        | SqlExprKind.Column [ { Text = word; Quoted = false } ] when same word "DEFAULT" ->
+            if c.Generated then
+                raise (SqlException($"The column {c.Name} is worked out of the row's others, and has no DEFAULT", text, e.Span, Some "Name the other columns, and leave it out: INSERT INTO t (a, b)."))
+            defaultOf reading e.Span c
         | _ -> toColumn e.Span c e
 
     /// The values SET gives, by their columns' names as the table has them.
@@ -182,7 +199,7 @@ module internal SqlChanges =
             let c = columnOf text table columns name
             if SqlCalls.containsAggregate e then
                 fail text e.Span "SET takes a value of the row, and an aggregate is one of many rows" "Write it as a query: SET a = (SELECT max(b) FROM t)."
-            c.Name, given reading c e)
+            c.Name, given reading text c e)
         |> Map.ofList
 
     /// The values of an INSERT for the columns it names, in the order of the table's columns.
@@ -191,7 +208,7 @@ module internal SqlChanges =
             let names = taken |> List.map _.Name |> String.concat ", "
             let plural n = if n = 1 then "" else "s"
             fail text span $"{values.Length} value{plural values.Length} for {taken.Length} column{plural taken.Length}: {names}" "Name the columns the values are for, INSERT INTO t (a, b); the others get their DEFAULT, or NULL."
-        let byName = List.map2 (fun (c: SqlTableColumn) value -> c.Name, given reading c value) taken values |> Map.ofList
+        let byName = List.map2 (fun (c: SqlTableColumn) value -> c.Name, given reading text c value) taken values |> Map.ofList
         columns |> List.map (fun c -> byName |> Map.tryFind c.Name |> Option.defaultWith (fun () -> defaultOf reading span c))
 
     let private takenBy text table (columns: SqlTableColumn list) (names: SqlInsertColumns) =
@@ -204,8 +221,20 @@ module internal SqlChanges =
     // ----------------------------------------------------------------------------------------------------------
 
     let private insert (reading: SqlReading) text reads (target: SqlTarget) (names: SqlInsertColumns) (query: SqlQuery) : SqlChange =
-        let table, columns, _ = made reading.Catalog text target.Table
-        let change rows = { Name = table; Columns = columns; Rows = Some rows; Appends = true; Counted = SqlCounted.Written; Span = target.Table.Span }
+        let table, columns =
+            match target.Within, reading.Target with
+            | [], _ ->
+                let table, columns, _ = made reading.Catalog text target.Table
+                table, columns
+            | _, Some { Name = name; Columns = Some columns } -> name, columns
+            | _ -> failwith "[Samidare Bug] The table of another catalog was not looked up."
+        let change (taken: SqlTableColumn list) rows =
+            let outside =
+                if target.Within.IsEmpty then None
+                else
+                    let left = columns |> List.filter (fun c -> taken |> List.forall (fun given -> given.Name <> c.Name)) |> List.map _.Name
+                    Some { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = left }
+            { Name = table; Columns = columns; Rows = Some rows; Appends = true; Counted = SqlCounted.Written; Span = target.Table.Span; Outside = outside }
         let columnNames (span: SqlSpan) = columns |> List.map (fun c -> quoted span c.Name)
         let query = behind target query
         match query.Body with
@@ -221,7 +250,7 @@ module internal SqlChanges =
                     inserted reading text place columns taken row)
             let values = SqlTableRef.Derived({ query with Body = SqlQueryBody.Values(rows, span); With = []; Recursive = false }, Some { Name = target.Table; Columns = columnNames span }, span)
             let whole = { select span [ every span ] values None with With = query.With; Recursive = query.Recursive }
-            change (reading.Plan(text, whole, reads))
+            change taken (reading.Plan(text, whole, reads))
         | _ ->
             let rows = reading.Plan(text, query, reads)
             let span = query.Span
@@ -232,7 +261,7 @@ module internal SqlChanges =
             reading.Add(Source, rows)
             let values = inserted reading text span columns taken (fields |> List.map (fun name -> column span [ name ]))
             let ordered = List.map2 (fun (c: SqlTableColumn) value -> named span c.Name value) columns values
-            change (reading.Plan(text, select span ordered (tableAs span Source (quoted span Source)) None, noReads))
+            change taken (reading.Plan(text, select span ordered (tableAs span Source (quoted span Source)) None, noReads))
 
     /// The rows `from` gives of the table, those with a mark changed, and the mark behind them.
     let private updated (reading: SqlReading) text reads (target: SqlTarget) (set: SqlAssignments) (from: SqlTableRef) : SqlChange =
@@ -246,7 +275,7 @@ module internal SqlChanges =
                 let old = column span [ c.Name ]
                 named span c.Name (match values.TryFind c.Name with Some value -> case span [ mark, value ] (Some old) | None -> old))
         let changed = select span (items @ [ named span Mark mark ]) from None
-        { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind target changed, reads)); Appends = false; Counted = SqlCounted.Marked; Span = span }
+        { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind target changed, reads)); Appends = false; Counted = SqlCounted.Marked; Span = span; Outside = None }
 
     let private update (reading: SqlReading) text reads (target: SqlTarget) (set: SqlAssignments) (where: SqlExpr option) : SqlChange =
         let _, _, source = made reading.Catalog text target.Table
@@ -283,7 +312,7 @@ module internal SqlChanges =
                 // (A row stays where the condition is null, too.)
                 let stays = node condition.Span (SqlExprKind.IsDistinctFrom(condition, literal condition.Span (SqlLiteral.Boolean true), false))
                 reading.Plan(text, behind target (select span [ every span ] (tableAs span Target target.Name) (Some stays)), reads))
-        { Name = table; Columns = columns; Rows = rows; Appends = false; Counted = SqlCounted.Removed; Span = span }
+        { Name = table; Columns = columns; Rows = rows; Appends = false; Counted = SqlCounted.Removed; Span = span; Outside = None }
 
     let private alter (reading: SqlReading) text reads (name: SqlIdentifier) (alteration: SqlAlteration) : SqlChange option =
         let catalog = reading.Catalog
@@ -296,7 +325,7 @@ module internal SqlChanges =
             reading.Add(Target, source)
             let items = columns |> List.map (fun (c, value) -> named span c.Name value)
             let rows = reading.Plan(text, select span items (tableAs span Target name) None, reads)
-            Some { Name = table; Columns = List.map fst columns; Rows = Some rows; Appends = false; Counted = SqlCounted.Nothing; Span = span }
+            Some { Name = table; Columns = List.map fst columns; Rows = Some rows; Appends = false; Counted = SqlCounted.Nothing; Span = span; Outside = None }
         let replaced (changed: SqlTableColumn) (by: SqlTableColumn * SqlExpr) = with' (columns |> List.map (fun c -> if c.Name = changed.Name then by else old c))
         match alteration with
         | SqlAlteration.AddColumn(written, ifNotExists) ->
@@ -336,12 +365,38 @@ module internal SqlChanges =
             let c = find written
             replaced c ({ c with Default = value |> Option.map (defaultValue reading text written c.Type); DefaultText = value |> Option.map (writtenIn text) }, column span [ c.Name ])
 
+    /// A DEFAULT as Spark's text, which the log of a Delta table keeps: a constant, or the time of a write.
+    let rec private sparkText text (e: SqlExpr) : string =
+        let quoted (s: string) = "'" + s.Replace("\\", "\\\\").Replace("'", "\\'") + "'"
+        match e.Kind with
+        | SqlExprKind.Literal(SqlLiteral.Integer digits | SqlLiteral.Decimal digits | SqlLiteral.Float digits) -> digits
+        | SqlExprKind.Literal(SqlLiteral.String s) -> quoted s
+        | SqlExprKind.Literal(SqlLiteral.Boolean b) -> if b then "true" else "false"
+        | SqlExprKind.Literal SqlLiteral.Null -> "NULL"
+        | SqlExprKind.Literal(SqlLiteral.Typed("DATE", day)) -> "DATE " + quoted day
+        | SqlExprKind.Literal(SqlLiteral.Typed("TIMESTAMP", time)) -> "TIMESTAMP_NTZ " + quoted time
+        | SqlExprKind.Unary(SqlUnaryOp.Negate, ({ Kind = SqlExprKind.Literal(SqlLiteral.Integer _ | SqlLiteral.Decimal _ | SqlLiteral.Float _) } as number)) -> "-" + sparkText text number
+        | SqlExprKind.Column [ { Text = word; Quoted = false } ] when same word "current_date" -> "current_date()"
+        | SqlExprKind.Column [ { Text = word; Quoted = false } ] when same word "current_timestamp" -> "current_timestamp()"
+        | SqlExprKind.Function { Name = [ name ]; Arguments = []; Star = false; Over = None } when same name.Text "now" || same name.Text "current_timestamp" -> "current_timestamp()"
+        | SqlExprKind.Function { Name = [ name ]; Arguments = []; Star = false; Over = None } when same name.Text "current_date" -> "current_date()"
+        | _ -> fail text e.Span "A DEFAULT of a table in a lakehouse is a constant, current_date or current_timestamp" "The table keeps it for all engines that write it, each of which works it out. Give other values in the INSERT."
+
+    /// The same as `canMake`, of a table in an added catalog.
+    let private canMakeOutside text (span: SqlSpan) (target: SqlOutsideTarget) (existing: SqlExisting) : bool =
+        match target.Columns, existing with
+        | None, _ -> true
+        | Some _, SqlExisting.Kept -> false
+        | Some _, SqlExisting.Replaced -> true
+        | Some _, SqlExisting.Fails ->
+            fail text span $"There is a table {target.Name}" "CREATE OR REPLACE TABLE puts this one in its place, for all who read it (its versions stay readable until they are vacuumed); CREATE TABLE IF NOT EXISTS leaves it."
+
     let private createAs (reading: SqlReading) text reads (q: SqlNamedQuery) (withData: bool) : SqlChange =
         let rows = reading.Plan(text, renamed q, reads)
-        let columns = rows.Schema.Fields |> List.map (fun f -> { Name = f.Name; Type = f.DataType; NotNull = false; Default = None; DefaultText = None })
+        let columns = rows.Schema.Fields |> List.map (fun f -> { Name = f.Name; Type = f.DataType; NotNull = false; Default = None; DefaultText = None; Generated = false })
         for c in columns do
             if SqlTypes.isNull c.Type then fail text q.Name.Span $"The column {c.Name} is NULL alone, which has no type" $"Give it one: CAST(NULL AS INTEGER) AS {c.Name}."
-        { Name = q.Name.Text; Columns = columns; Rows = (if withData then Some rows else None); Appends = false; Counted = SqlCounted.Written; Span = q.Name.Span }
+        { Name = q.Name.Text; Columns = columns; Rows = (if withData then Some rows else None); Appends = false; Counted = SqlCounted.Written; Span = q.Name.Span; Outside = None }
 
     /// The rows a MERGE meets the table with: they are read once, whatever gives them.
     let sourceOf (reading: SqlReading) (text: string) (reads: SqlReads) (merge: SqlMerge) : PlannedTable =
@@ -414,7 +469,7 @@ module internal SqlChanges =
                 let missing = nullOf span LogicalTypes.UInt32
                 union all (rows SqlMergeMatch.NotMatched (join source table' SqlJoinKind.Anti) missing none)
             else all
-        { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind merge.Target (queryOf span all), reads)); Appends = false; Counted = SqlCounted.Marked; Span = span }
+        { Name = table; Columns = columns; Rows = Some(reading.Plan(text, behind merge.Target (queryOf span all), reads)); Appends = false; Counted = SqlCounted.Marked; Span = span; Outside = None }
 
     /// Whether a MERGE updates rows that meet the source's: each may meet one alone then.
     let updatesMatched (merge: SqlMerge) =
@@ -441,9 +496,25 @@ module internal SqlChanges =
         | SqlStatement.DropFunction _ ->
             SqlDefinedFunctions.run catalog text statement
             None
-        | SqlStatement.CreateTable(name, existing, written) ->
+        | SqlStatement.CreateTable(_ :: _ :: _ as name, existing, written, options) ->
+            let target = reading.Target.Value
+            let span = SqlNameText.span name
+            if not (canMakeOutside text span target existing) then None
+            else
+                let columns = written |> List.map (fun c -> { defined reading text c with DefaultText = c.Default |> Option.map (sparkText text) })
+                let outside = { Target = target; Creates = true; Replaces = (existing = SqlExisting.Replaced); Options = options; Left = [] }
+                Some { Name = target.Name; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = span; Outside = Some outside }
+        | SqlStatement.CreateTableAs({ Within = _ :: _ } as q, withData) ->
+            let target = reading.Target.Value
+            let span = SqlNameText.span (q.Within @ [ q.Name ])
+            if not (canMakeOutside text span target q.Existing) then None
+            else
+                let outside = { Target = target; Creates = true; Replaces = (q.Existing = SqlExisting.Replaced); Options = q.Options; Left = [] }
+                Some { createAs reading text reads q withData with Name = target.Name; Span = span; Outside = Some outside }
+        | SqlStatement.CreateTable(name, existing, written, _) ->
+            let name = name.Head
             if not (canMake catalog text name existing false) then None
-            else Some { Name = name.Text; Columns = written |> List.map (defined reading text); Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = name.Span }
+            else Some { Name = name.Text; Columns = written |> List.map (defined reading text); Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = name.Span; Outside = None }
         | SqlStatement.CreateTableAs(q, withData) -> if canMake catalog text q.Name q.Existing false then Some(createAs reading text reads q withData) else None
         | SqlStatement.CreateView q ->
             if canMake catalog text q.Name q.Existing true then

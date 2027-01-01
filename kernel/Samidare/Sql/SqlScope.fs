@@ -50,7 +50,9 @@ type internal SqlTableColumn =
       /// What a row has that is given no value: a function without parameters; None: null.
       Default: SqlFunction option
       /// The same as it was written.
-      DefaultText: string option }
+      DefaultText: string option
+      /// Whether the table works its value out of the row's others (a generated column of a Delta table).
+      Generated: bool }
 
 /// A catalog added to another: the tables in it, by names whose first part is the name it was added under. Each fails with SqlTableUnreadable where there is none such.
 type internal ITableCatalog =
@@ -62,6 +64,16 @@ type internal ITableCatalog =
     abstract ColumnsOf: name: SqlName -> SqlTableColumn list option
     /// Whether a table of this name is known of without IO.
     abstract Knows: table: string -> bool
+
+/// The table of an added catalog that a statement makes or changes, as the catalog found it.
+[<NoEquality; NoComparison>]
+type internal SqlOutsideTarget =
+    { /// Its name as messages show it.
+      Name: string
+      /// None: there is no such table.
+      Columns: SqlTableColumn list option
+      /// What the catalog knows it by.
+      Handle: obj }
 
 /// What a name of several parts was found to be, before a text is bound.
 [<RequireQualifiedAccess; NoEquality; NoComparison>]

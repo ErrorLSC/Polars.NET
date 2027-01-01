@@ -2018,7 +2018,37 @@ module internal SqlParser =
             | [ name ] -> name
             | parts ->
                 let shown = parts |> List.map _.Text |> String.concat "."
-                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. The tables of a catalog that was added are read, not changed.")
+                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. Of a table in a lakehouse CREATE TABLE, INSERT INTO and queries are understood.")
+
+        /// A table's name that may be one in an added catalog.
+        member this.OwnedOrOutside(where: string) : SqlName = this.Name where
+
+        /// `[USING DELTA] [PARTITIONED BY (a, b)] [TBLPROPERTIES ('key' = 'value', ...)]`, behind the name and the columns of a table in an added catalog.
+        member this.TableOptions(name: SqlName) : SqlTableOptions =
+            let mutable partitions, properties = [], []
+            let start = this.Peek.Span
+            let mutable go = true
+            while go do
+                if this.IsWord "USING" then
+                    this.Advance() |> ignore
+                    if not (this.AcceptWord "DELTA") then this.Expected("DELTA", "after USING: the tables of a lakehouse are Delta tables")
+                elif this.IsWord "PARTITIONED" && partitions.IsEmpty then
+                    this.Advance() |> ignore
+                    this.ExpectWord("BY", "after PARTITIONED")
+                    partitions <- this.ColumnNames()
+                    if partitions.IsEmpty then this.Expected("'(' and the columns", "after PARTITIONED BY")
+                elif this.IsWord "TBLPROPERTIES" && properties.IsEmpty then
+                    this.Advance() |> ignore
+                    properties <-
+                        this.Parenthesized(fun () ->
+                            this.CommaList(fun () ->
+                                let key = this.CopyValue "A property's name"
+                                if not (this.AcceptSymbol "=") then this.Expected("'=' and a value", "after the property's name")
+                                ({ Text = key.Text; Quoted = true; Span = key.Span }: SqlIdentifier), (this.CopyValue "A property").Text))
+                else go <- false
+            if name.Tail.IsEmpty && not (partitions.IsEmpty && properties.IsEmpty) then
+                this.Fail("PARTITIONED BY and TBLPROPERTIES are of tables in a lakehouse", start, $"{name.Head.Text} is held in memory: leave them out, or name a table of a lakehouse that was added, lake.{name.Head.Text}.")
+            { PartitionedBy = partitions; Properties = properties }
 
         /// Column names in parentheses, where they are written.
         member this.ColumnNames() : SqlIdentifier list =
@@ -2055,13 +2085,13 @@ module internal SqlParser =
             { Name = name; Type = columnType; NotNull = notNull; Default = value }
 
         /// The query behind CREATE TABLE name AS and CREATE VIEW name AS.
-        member this.NamedQuery(name: SqlIdentifier, existing: SqlExisting, columns: SqlIdentifier list) : SqlNamedQuery =
+        member this.NamedQuery(name: SqlName, existing: SqlExisting, columns: SqlIdentifier list, options: SqlTableOptions) : SqlNamedQuery =
             this.ExpectWord("AS", "and a query")
-            { Name = name; Existing = existing; Columns = columns; Query = this.Query() }
+            { Name = List.last name; Within = List.take (name.Length - 1) name; Options = options; Existing = existing; Columns = columns; Query = this.Query() }
 
         /// `name (column type, ...)`, `name [(columns)] AS query [WITH [NO] DATA]`.
         member this.CreateTable(existing: SqlExisting) : SqlStatement =
-            let name = this.Owned "of the table"
+            let name = this.OwnedOrOutside "of the table"
             if this.IsSymbol "(" && not (this.AtName 1 && (this.IsSymbol(",", 2) || this.IsSymbol(")", 2))) then
                 let columns =
                     this.Parenthesized(fun () ->
@@ -2070,9 +2100,11 @@ module internal SqlParser =
                             if this.IsSymbol("(", 1) || this.IsWord("KEY", 1) || this.IsWord "CONSTRAINT" then this.RefuseConstraint()
                             this.ColumnDefinition()))
                 this.ColumnsOnce(columns |> List.map _.Name)
-                SqlStatement.CreateTable(name, existing, columns)
+                SqlStatement.CreateTable(name, existing, columns, this.TableOptions name)
             else
-                let named = this.NamedQuery(name, existing, this.ColumnNames())
+                let columns = this.ColumnNames()
+                let options = this.TableOptions name
+                let named = this.NamedQuery(name, existing, columns, options)
                 let withData =
                     if this.AcceptWord "WITH" then
                         let none = this.AcceptWord "NO"
@@ -2100,7 +2132,7 @@ module internal SqlParser =
             elif this.AcceptWord "VIEW" then
                 let existing = existing ()
                 let name = this.Owned "of the view"
-                SqlStatement.CreateView(this.NamedQuery(name, existing, this.ColumnNames()))
+                SqlStatement.CreateView(this.NamedQuery([ name ], existing, this.ColumnNames(), { PartitionedBy = []; Properties = [] }))
             elif this.IsWord "MATERIALIZED" then
                 this.Fail("A view's rows are not kept", this.Peek.Span, "CREATE TABLE t AS SELECT ... keeps the rows there are now; CREATE VIEW v AS SELECT ... reads them anew each time.")
             else this.Expected("TABLE, VIEW or FUNCTION", "after CREATE")
@@ -2113,6 +2145,13 @@ module internal SqlParser =
                 elif this.AcceptWord "VIEW" then SqlStatement.DropView, "of the view"
                 else this.Expected("TABLE, VIEW or FUNCTION", "after DROP")
             let ifExists = this.AcceptIfExists false
+            if what = "of the table" then
+                let start = this.Position
+                match this.Name what with
+                | _ :: _ :: _ as name ->
+                    let shown = SqlNameText.shown name
+                    this.Fail($"DROP TABLE {shown} would delete the files of all who read it, for good", SqlNameText.span name, "To be rid of the table delete its directory, in the program.")
+                | _ -> this.Rewind start
             let name = this.Owned what
             // (Nothing hangs on a table that would go with it: a view that reads it says so when it is read.)
             if not (this.AcceptWord "CASCADE") then this.AcceptWord "RESTRICT" |> ignore
@@ -2123,7 +2162,7 @@ module internal SqlParser =
         member this.Target(ctes: SqlCommonTable list, recursive: bool) : SqlTarget =
             let table = this.Owned "of the table"
             let alias = if this.AcceptWord "AS" || this.AtName() && not (this.IsWord "SET" || this.IsWord "RETURNING") then Some(this.Identifier "for the table") else None
-            { Table = table; Alias = alias; With = ctes; Recursive = recursive }
+            { Table = table; Within = []; Alias = alias; With = ctes; Recursive = recursive }
 
         /// `a = expression, ...`, behind SET.
         member this.Assignments() : SqlAssignments =
@@ -2151,7 +2190,8 @@ module internal SqlParser =
             if this.IsWord "OR" then this.Fail("INSERT OR ... is not supported: no table here has a key", this.Peek.Span, "MERGE INTO t USING (SELECT ...) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *.")
             if this.IsWord "OVERWRITE" then this.Fail("INSERT OVERWRITE is not supported", this.Peek.Span, "CREATE OR REPLACE TABLE t AS SELECT ... puts other rows in the place of all there are.")
             this.ExpectWord("INTO", "after INSERT")
-            let target = { Table = this.Owned "of the table"; Alias = None; With = ctes; Recursive = recursive }
+            let name = this.OwnedOrOutside "of the table"
+            let target = { Table = List.last name; Within = List.take (name.Length - 1) name; Alias = None; With = ctes; Recursive = recursive }
             let columns =
                 if this.IsSymbol "(" && not (this.StartsQuery 0) then SqlInsertColumns.Named(this.ColumnNames())
                 elif this.IsWord "BY" && (this.IsWord("NAME", 1) || this.IsWord("POSITION", 1)) then
@@ -2319,7 +2359,7 @@ module internal SqlParser =
                 elif this.IsWord "ALTER" then this.Alter()
                 elif this.AcceptWord "TRUNCATE" then
                     this.AcceptWord "TABLE" |> ignore
-                    SqlStatement.Delete({ Table = this.Owned "of the table"; Alias = None; With = []; Recursive = false }, None)
+                    SqlStatement.Delete({ Table = this.Owned "of the table"; Within = []; Alias = None; With = []; Recursive = false }, None)
                 elif [ "BEGIN"; "START"; "COMMIT"; "ROLLBACK"; "END" ] |> List.exists (fun word -> this.IsWord word) then
                     this.Fail("There are no transactions of several statements", this.Peek.Span, "Each statement is done whole or not at all: leave it out.")
                 else

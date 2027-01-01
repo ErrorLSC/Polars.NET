@@ -3,6 +3,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Scan;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -22,6 +23,9 @@ internal sealed class DeltaBatchSource(string name, DeltaScan scan, IReadOnlyLis
     private readonly ParquetDatasetStatistics _footers = new(scan.Dataset);
 
     public override string Kind => "Delta";
+
+    /// <summary>The version it reads.</summary>
+    public Snapshot Snapshot => scan.Snapshot;
 
     public FSharpOption<long>? EstimatedRows => scan.Statistics.Rows is { } rows ? FSharpOption<long>.Some(rows) : _footers.EstimatedRows;
 

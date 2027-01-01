@@ -485,9 +485,17 @@ type internal SqlExisting =
     | Replaced
     | Kept
 
+/// What CREATE TABLE says of a table in a lakehouse: `PARTITIONED BY (day) TBLPROPERTIES ('delta.appendOnly' = 'true')`.
+type internal SqlTableOptions =
+    { PartitionedBy: SqlIdentifier list
+      Properties: (SqlIdentifier * string) list }
+
 /// A query whose rows or whose text CREATE TABLE and CREATE VIEW keep: `name [(columns)] AS query`.
 type internal SqlNamedQuery =
     { Name: SqlIdentifier
+      /// The parts before the name, of a table in an added catalog: `lake.gold`.
+      Within: SqlIdentifier list
+      Options: SqlTableOptions
       Existing: SqlExisting
       /// The columns' names, where they are written.
       Columns: SqlIdentifier list
@@ -496,6 +504,8 @@ type internal SqlNamedQuery =
 /// The table a statement changes, by what name its expressions know it, and the common table expressions before the statement.
 type internal SqlTarget =
     { Table: SqlIdentifier
+      /// The parts before the name, of a table in an added catalog: `lake.gold`.
+      Within: SqlIdentifier list
       Alias: SqlIdentifier option
       With: SqlCommonTable list
       Recursive: bool }
@@ -574,7 +584,7 @@ type internal SqlStatement =
     | CreateFunction of SqlFunctionDefinition
     /// `DROP FUNCTION [IF EXISTS] name`.
     | DropFunction of name: SqlIdentifier * ifExists: bool
-    | CreateTable of SqlIdentifier * SqlExisting * SqlColumnDefinition list
+    | CreateTable of SqlName * SqlExisting * SqlColumnDefinition list * SqlTableOptions
     | CreateTableAs of SqlNamedQuery * withData: bool
     | CreateView of SqlNamedQuery
     | DropTable of name: SqlIdentifier * ifExists: bool
@@ -585,6 +595,15 @@ type internal SqlStatement =
     | Delete of SqlTarget * where: SqlExpr option
     | Merge of SqlMerge
     | Alter of table: SqlIdentifier * ifExists: bool * SqlAlteration
+
+    /// The table it makes or changes, where that is in an added catalog.
+    member this.Outside : SqlName option =
+        match this with
+        | CreateTable(_ :: _ :: _ as name, _, _, _) -> Some name
+        | CreateTableAs({ Within = _ :: _ } as q, _) -> Some(q.Within @ [ q.Name ])
+        | Insert({ Within = _ :: _ } as target, _, _) -> Some(target.Within @ [ target.Table ])
+        | Explain(explained, _) -> explained.Outside
+        | _ -> None
 
     /// Whether it gives rows, and is not run.
     member this.GivesRows =

@@ -23,6 +23,9 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
     /// What the names of several parts that the statement reads were found to be, by the names as they are written.
     member val Outside: IReadOnlyDictionary<string, SqlOutside> = readOnlyDict [] with get, set
 
+    /// The table in an added catalog that the statement makes or changes.
+    member val Target: SqlOutsideTarget option = None with get, set
+
     /// What tells whether the names read so far stand for the same in the catalog.
     member _.IsSame() : Func<bool> =
         let version = ref catalog.Version

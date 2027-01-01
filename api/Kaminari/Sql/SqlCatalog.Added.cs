@@ -1,6 +1,8 @@
+using Kaminari.Inazuma.Lakehouse;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
+using Kaminari.Sazanami.Concurrency;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using FoundTables = System.Collections.Concurrent.ConcurrentDictionary<(object? Catalog, string Key), Kaminari.Samidare.IR.ILogicalTableSource>;
@@ -10,7 +12,7 @@ namespace Kaminari.Sql;
 // Catalogs added to this one, whose tables are named behind their name; and this one, added to another.
 public sealed partial class SqlCatalog : ITableCatalog
 {
-    /// <summary>Adds the tables of a lakehouse, which SQL names behind this name: <c>catalog.Add("lake", Lakehouse.Delta("/data/lake"))</c>, then <c>FROM lake.sales</c>. They are read, not changed. Nothing is read here but whether it is there.</summary>
+    /// <summary>Adds the tables of a lakehouse, which SQL names behind this name: <c>catalog.Add("lake", Lakehouse.Delta("/data/lake"))</c>, then <c>FROM lake.sales</c>. They are changed where <see cref="Lakehouse.Delta"/> says so. Nothing is read here but whether it is there.</summary>
     /// <param name="name">The first part of the tables' names, found in any case. No table of this catalog has the same.</param>
     /// <param name="lakehouse">The tables. A text may read them without <see cref="AllowFileReads"/>: the program said so here.</param>
     /// <exception cref="ArgumentException">There is a table or a catalog of this name.</exception>
@@ -97,6 +99,59 @@ public sealed partial class SqlCatalog : ITableCatalog
         {
             return SqlOutside.NewUnreadable(e.Reason, e.Suggestion);
         }
+    }
+
+    // The table of an added catalog that a statement makes or changes.
+    private async ValueTask<FSharpOption<SqlOutsideTarget>> TargetAsync(SqlStatementText statement, FSharpList<SqlIdentifier> name, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return FSharpOption<SqlOutsideTarget>.Some(_tables.CatalogOf(name.Head)?.Value switch
+            {
+                Lakehouse lakehouse => await lakehouse.TargetAsync(name, statement.Creates, async, cancellationToken).ConfigureAwait(false),
+                null => throw statement.Error(SqlNameText.span(name), $"Unknown catalog {name.Head.Text}", $"A table of this catalog has a name of one part. The program adds a lakehouse: catalog.Add(\"{name.Head.Text}\", Lakehouse.Delta(directory, canWrite: true))."),
+                _ => throw statement.Error(SqlNameText.span(name), $"{name.Head.Text} is another catalog, whose tables are read here, not changed", "They are changed by statements of its own."),
+            });
+        }
+        catch (SqlTableUnreadable e)
+        {
+            throw statement.Error(SqlNameText.span(name), e.reason, e.hint?.Value!);
+        }
+    }
+
+    // A statement whose rows go to a table of a lakehouse. All of it is planned over one version of each table, the one it writes to among them: a commit that came in between is found as its own is made.
+    private async ValueTask<long> WriteAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
+    {
+        FoundTables found = [];
+        await ReadingAsync(statement, found, async, cancellationToken).ConfigureAwait(false);
+        SqlChange? change = await LiveTables.PlanAsync(() => SqlFrontend.Change(DualMode.Sync(ReadingAsync(statement, found, false, CancellationToken.None)), statement)?.Value, async, cancellationToken).ConfigureAwait(false);
+        if (change is null) return 0;
+        SqlOutsideChange outside = change.Outside.Value;
+        DeltaTarget target = (DeltaTarget)outside.Target.Handle;
+        DeltaDefinition? definition = !outside.Creates ? null
+            : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
+        DeltaWrite write = new(target.Directory, target.Snapshot, definition);
+        if (change.Rows?.Value is not { } rows) return await write.RunAsync(null, static _ => { }, false, async, cancellationToken).ConfigureAwait(false);
+        Query query = new(write.Plan(rows, [.. outside.Left]));
+        try
+        {
+            return await write.RunAsync(query.Execution, batch => CheckNotNull(statement, change, [batch]), target.IsReadBy(rows), async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (IsOfValue(e))
+        {
+            await ExplainAsync(statement, change, query, e, async, cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static Dictionary<string, string> Properties(SqlStatementText statement, SqlTableOptions options)
+    {
+        Dictionary<string, string> properties = [];
+        foreach (var (name, value) in options.Properties)
+        {
+            if (!properties.TryAdd(name.Text, value)) throw statement.Error(name.Span, $"The property {name.Text} is given twice", null!);
+        }
+        return properties;
     }
 
     // The tables of the catalog a statement shows, listed.

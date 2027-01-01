@@ -143,42 +143,48 @@ public sealed partial class SqlCatalog
         Query query = new(change.Rows.Value) { Now = now };
         try
         {
-            return await RowsAsync(query).ConfigureAwait(false);
+            return await RowsAsync(query, async, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e) when (IsOfValue(e))
         {
-            using SqlCatalog steps = new();
-            steps.Add("made", query);
-            // (Of a condition the statement has, or of a mark, it is no column's.)
-            if (await FailsAsync("count(*)").ConfigureAwait(false) || change.Counted == SqlCounted.Marked && await FailsAsync(Quoted(SqlChanges.Mark)).ConfigureAwait(false)) throw;
-            foreach (SqlTableColumn column in change.Columns)
-            {
-                if (!await FailsAsync(Quoted(column.Name)).ConfigureAwait(false)) continue;
-                // (Without the expression behind it, and for .NET's own sentence of arithmetic one of the type.)
-                int expression = e.Message.IndexOf(": checked_", StringComparison.Ordinal);
-                string why = e is OverflowException && e.Message == new OverflowException().Message ? "a number is outside the range of the type" : expression < 0 ? e.Message : e.Message[..expression];
-                throw statement.Error(change.Span, $"A value for the column {column.Name} of {change.Name} ({SqlFrontend.SqlTypeName(column.Type)}) fails: {why}", null!);
-            }
+            await ExplainAsync(statement, change, query, e, async, cancellationToken).ConfigureAwait(false);
             throw;
+        }
+    }
 
-            // (Put together, not interpolated: what stands in an interpolated text is a value.)
-            async ValueTask<bool> FailsAsync(string what)
-            {
-                try
-                {
-                    foreach (RecordBatch batch in await RowsAsync(steps.Query("SELECT " + what + " FROM made")).ConfigureAwait(false)) batch.Dispose();
-                    return false;
-                }
-                catch (Exception other) when (IsOfValue(other))
-                {
-                    return true;
-                }
-            }
+    private static ValueTask<RecordBatch[]> RowsAsync(Query of, bool async, CancellationToken cancellationToken) => HeldRows.GatherAsync(of.Execution.Execute(), null, async, cancellationToken);
+
+    private static bool IsOfValue(Exception e) => e is InvalidCastException or OverflowException;
+
+    // Fails with the column that a value which failed is for, if it is one's.
+    private static async ValueTask ExplainAsync(SqlStatementText statement, SqlChange change, Query query, Exception e, bool async, CancellationToken cancellationToken)
+    {
+        using SqlCatalog steps = new();
+        steps.Add("made", query);
+        // (Of a condition the statement has, or of a mark, it is no column's.)
+        if (await FailsAsync("count(*)").ConfigureAwait(false) || change.Counted == SqlCounted.Marked && await FailsAsync(Quoted(SqlChanges.Mark)).ConfigureAwait(false)) return;
+        foreach (SqlTableColumn column in change.Columns)
+        {
+            if (!await FailsAsync(Quoted(column.Name)).ConfigureAwait(false)) continue;
+            // (Without the expression behind it, and for .NET's own sentence of arithmetic one of the type.)
+            int expression = e.Message.IndexOf(": checked_", StringComparison.Ordinal);
+            string why = e is OverflowException && e.Message == new OverflowException().Message ? "a number is outside the range of the type" : expression < 0 ? e.Message : e.Message[..expression];
+            throw statement.Error(change.Span, $"A value for the column {column.Name} of {change.Name} ({SqlFrontend.SqlTypeName(column.Type)}) fails: {why}", null!);
         }
 
-        ValueTask<RecordBatch[]> RowsAsync(Query of) => HeldRows.GatherAsync(of.Execution.Execute(), null, async, cancellationToken);
-
-        static bool IsOfValue(Exception e) => e is InvalidCastException or OverflowException;
+        // (Put together, not interpolated: what stands in an interpolated text is a value.)
+        async ValueTask<bool> FailsAsync(string what)
+        {
+            try
+            {
+                foreach (RecordBatch batch in await RowsAsync(steps.Query("SELECT " + what + " FROM made"), async, cancellationToken).ConfigureAwait(false)) batch.Dispose();
+                return false;
+            }
+            catch (Exception other) when (IsOfValue(other))
+            {
+                return true;
+            }
+        }
     }
 
     private static string Quoted(string name) => $"\"{name.Replace("\"", "\"\"")}\"";

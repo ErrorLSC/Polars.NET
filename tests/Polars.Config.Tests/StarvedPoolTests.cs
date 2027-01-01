@@ -1186,8 +1186,9 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 {
                     using Kaminari.Sql.SqlCatalog catalog = new() { AllowFileReads = true };
                     Assert.Equal([Rows - 1L], catalog.Query("SELECT count(*) FROM delta_scan('" + lake + "') WHERE Id >= 0").ToList<long>());
-                    catalog.Add("root", Kaminari.Sql.Lakehouse.Delta(Path.GetDirectoryName(lake)!));
+                    catalog.Add("root", Kaminari.Sql.Lakehouse.Delta(Path.GetDirectoryName(lake)!, canWrite: true));
                     Assert.Equal([Rows - 1L], catalog.Query("SELECT count(*) FROM root.lake WHERE Id >= 0").ToList<long>());
+                    Assert.Equal(Rows - 1L, catalog.Execute("CREATE OR REPLACE TABLE root.copied PARTITIONED BY (Part) AS SELECT * FROM root.lake"));
                 };
             }
             case "managed engine, a frame of a data reader's rows":

@@ -774,6 +774,17 @@ type internal SqlStatementText(text: string, statement: Kaminari.Samidare.Sql.Sq
     member _.IsCopy = (match statement with Kaminari.Samidare.Sql.SqlStatement.Copy _ -> true | _ -> false)
     member _.Merge = (match statement with Kaminari.Samidare.Sql.SqlStatement.Merge merge -> Some merge | _ -> None)
     member _.Reads = reads
+    /// The table it makes or changes, where that is in an added catalog.
+    member _.Outside = statement.Outside
+    /// Whether it makes a table.
+    member _.Creates =
+        let rec creates (statement: Kaminari.Samidare.Sql.SqlStatement) =
+            match statement with
+            | Kaminari.Samidare.Sql.SqlStatement.CreateTable _
+            | Kaminari.Samidare.Sql.SqlStatement.CreateTableAs _ -> true
+            | Kaminari.Samidare.Sql.SqlStatement.Explain(explained, _) -> creates explained
+            | _ -> false
+        creates statement
     /// What is wrong at a place of the text, with a suggestion or null.
     member _.Error(span: Kaminari.Samidare.Sql.SqlSpan, reason: string, suggestion: string) = Kaminari.Samidare.Sql.SqlException(reason, text, span, Option.ofObj suggestion)
 
@@ -851,6 +862,10 @@ type SqlFrontend =
 
     /// A SQL query over the catalog's tables, or that of a `COPY`, as a table of its rows: its names and types resolved, not optimized. Fails with SqlException where the text is not a query over these tables.
     static member internal Table(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : PlannedTable = reading.Plan(statement.Text, statement.Query.Value, statement.Reads)
+
+    /// A DEFAULT that is known as an expression, without a function of a text's.
+    static member internal Constant(value: ScalarExpr, t: LogicalType) : Kaminari.Samidare.Sql.SqlFunction =
+        { Parameters = []; Scans = false; Call = fun _ -> Ok(value, t) }
 
     /// The rows of a `COPY ... TO`, where they go and the options written; otherwise as `Table`.
     static member internal Copy(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : SqlCopyStatement =

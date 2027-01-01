@@ -159,7 +159,7 @@ public sealed class SqlTableTests : IDisposable
     [InlineData("CREATE TABLE n AS SELECT NULL AS a", "n", "The column a is NULL alone, which has no type")]
     [InlineData("CREATE TABLE n (a INTEGER DEFAULT b)", "b", "The DEFAULT of a is a value worked out without a row: b is no parameter of a()")]
     [InlineData("CREATE TABLE n (a INTEGER PRIMARY KEY)", "PRIMARY", "Keys are not kept")]
-    [InlineData("CREATE TABLE lake.n (a INTEGER)", "lake.n", "The name lake.n has 2 parts, and a table of this catalog has one")]
+    [InlineData("CREATE TABLE lake.n (a INTEGER)", "lake.n", "Unknown catalog lake")]
     [InlineData("ALTER TABLE t ADD COLUMN e INTEGER NOT NULL", "t", "The column e of t is NOT NULL, and a row has none there: (id = 1, qty = 10, name = \"a\", e = null)")]
     [InlineData("ALTER TABLE t RENAME qty TO Name", "Name", "The table t has a column name")]
     [InlineData("ALTER TABLE t ALTER name TYPE DATE", "DATE", "The DEFAULT of name is no DATE: 'none' is not a date", true)]

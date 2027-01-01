@@ -5,6 +5,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma;
+using Kaminari.Inazuma.Lakehouse;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -234,7 +235,8 @@ public sealed partial class SqlCatalog : IDisposable
     /// </summary>
     /// <remarks>
     /// <para>Tables are made by <c>CREATE TABLE t (column type [NOT NULL] [DEFAULT value], ...)</c> and <c>CREATE TABLE t AS SELECT ...</c>, and changed by <c>INSERT INTO</c>, <c>UPDATE</c>, <c>DELETE FROM</c>,
-    /// <c>MERGE INTO</c>, <c>TRUNCATE</c> and <c>ALTER TABLE</c>. They are held in memory and go with the catalog (<see cref="Dispose"/>). What the program added (<see cref="Add(string, Query)"/>) is never changed by a text.
+    /// <c>MERGE INTO</c>, <c>TRUNCATE</c> and <c>ALTER TABLE</c>. They are held in memory and go with the catalog (<see cref="Dispose"/>). What the program added (<see cref="Add(string, Query)"/>) is never changed by a text, but for the tables of a lakehouse that it may write
+    /// (<see cref="Lakehouse.Delta"/>): <c>CREATE TABLE lake.t ... PARTITIONED BY (day)</c>, <c>INSERT INTO lake.t</c>.
     /// A query made before reads the tables as they are each time it runs; rows that are to stay as they were are a frame (<see cref="Query.ToDataFrame"/>).</para>
     /// <para><c>CREATE VIEW v AS SELECT ...</c> keeps the query's text, which is read anew each time: rows inserted later are seen, as by a query added by <see cref="Add(string, Query)"/>.</para>
     /// <para><c>COPY table | (query) TO 'path' (options)</c> writes there and then:
@@ -432,6 +434,7 @@ public sealed partial class SqlCatalog : IDisposable
 
     internal async ValueTask<long> RunAsync(SqlStatementText statement, bool async, CancellationToken cancellationToken)
     {
+        if (statement.Outside is not null) return await DeltaWrite.RetriedAsync((async, ct) => WriteAsync(statement, async, ct), async, cancellationToken).ConfigureAwait(false);
         Kernel.SqlReading reading = await ReadingAsync(statement, [], async, cancellationToken).ConfigureAwait(false);
         return statement.IsCopy
             ? await new CopyRun(SqlFrontend.Copy(reading, statement)).RunAsync(async, cancellationToken).ConfigureAwait(false)
@@ -487,7 +490,9 @@ public sealed partial class SqlCatalog : IDisposable
                 else if (_tables.GivenOf(name)?.Value is { } given) await LiveTables.PlanAsync(() => LookedAt(given), async, cancellationToken).ConfigureAwait(false);
             }
         }
-        return SqlFrontend.Reading(_tables, EngineBackend.Instance, opened, outside, ListTable);
+        Kernel.SqlReading reading = SqlFrontend.Reading(_tables, EngineBackend.Instance, opened, outside, ListTable);
+        if (statement.Outside?.Value is { } changed) reading.Target = await TargetAsync(statement, changed, async, cancellationToken).ConfigureAwait(false);
+        return reading;
 
         // (Files it reads are looked up for it. What is wrong with it is told where the text reads it, if it does: a common table expression may have its name.)
         static ILogicalTableSource LookedAt(ILogicalTableSource given)

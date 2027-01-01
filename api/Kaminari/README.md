@@ -253,7 +253,11 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   `AllowFileReads` is needed, as the program named the directory. `catalog.Add("other", otherCatalog)` does so with the tables and views of another `SqlCatalog`, which keep its functions, time zone and permissions. Tables of all of them go together in one query, planned as one.
   * Each run reads the newest version of each table, one version however often the table is named, and finds tables that were made since.
   * Columns are `sales.id` or `lake.sales.id`, all of them `lake.sales.*`, and those of `lake.gold.sales` `gold.sales.id` too; where a table `sales` of the catalog's own stands beside it, only the longer name is not ambiguous.
-  * `SHOW TABLES` has such a one as a `CATALOG`, `SHOW TABLES FROM lake` lists its tables, `DESCRIBE lake.sales` tells their columns. They are read, not changed: no `INSERT INTO lake.sales` yet.
+  * `SHOW TABLES` has such a one as a `CATALOG`, `SHOW TABLES FROM lake` lists its tables, `DESCRIBE lake.sales` tells their columns. What is in another `SqlCatalog` is changed by statements of its own alone.
+  * **Delta tables are made and written** where the program says so: `Lakehouse.Delta("/data/lake", canWrite: true)`. `CREATE TABLE lake.gold.daily (day DATE, total DECIMAL(18, 2) DEFAULT 0) PARTITIONED BY (day) TBLPROPERTIES ('key' = 'value')`, `CREATE TABLE ... AS SELECT`,
+    `CREATE OR REPLACE TABLE` (a new version of the same table: the old ones stay readable) and `INSERT INTO`. Each statement is one version, there whole or not at all; where another writer commits first, it runs again over what the table is then.
+    `NOT NULL`, `CHECK` constraints, generated columns and defaults of the table are kept, whoever declared them. A `DEFAULT` is a constant, `current_date` or `current_timestamp`, which all engines read alike. Unsigned numbers are held one size up; `UBIGINT`, `UUID`, `TIME` and `INTERVAL`
+    have no type there and are refused with the `CAST` to write. Not yet: `UPDATE`, `DELETE`, `MERGE`, `ALTER`, tables with an identity column. `DROP TABLE lake.t` is refused, as it would delete the files of all who read them.
 * **Files named in SQL**: `SELECT * FROM 'sales/*.parquet'`, `FROM read_csv('sales.csv', delim := ';', types := {'code': 'VARCHAR'})`. **Off unless the program says `new SqlCatalog { AllowFileReads = true }`**: whoever writes the text
   then reads every file the program may read, and no text can switch it on. `COPY` reads by the same rule; that it writes is up to the program, which calls `Execute` for it.
   * The path is a file, a directory or a glob, in single quotes; its extension says the format (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.arrow`, `.avro`, `.orc`, `.xlsx`, `.xlsb`, `.xls`, `.ods`). Without an alias the table goes by the file's name: `SELECT a.id FROM 'a.csv'`.
@@ -383,7 +387,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 | `Files/FileColumns.cs` | A planned query bound with the columns of a file: names, UUIDs, marks, the order it declares |
 | `Files/FileFormats.cs`, `Files/FileWrites.cs` | The formats' writers as a run drives them; one file whole or not at all, a stream, a dataset |
 | `Sql/SqlCatalog.cs`, `Sql/SqlCatalog.Changes.cs` | `SqlCatalog`: the tables and functions of SQL queries by name; the tables that SQL makes, and the statements that change them (as queries: `Samidare/Sql/SqlChanges.fs`) |
-| `Sql/SqlCatalog.Added.cs`, `Sql/Lakehouse.cs`, `Sql/CatalogListing.cs` | Catalogs added to a catalog: another one, and a directory of Delta tables (`kernel/Inazuma.Lakehouse/DeltaDirectory.cs`); their tables listed |
+| `Sql/SqlCatalog.Added.cs`, `Sql/Lakehouse.cs`, `Sql/CatalogListing.cs` | Catalogs added to a catalog: another one, and a directory of Delta tables (`kernel/Inazuma.Lakehouse/DeltaDirectory.cs`), read and written; their tables listed |
 | `Sql/SqlStatement.cs` | `SqlStatement`: one of a text of several |
 | `Query.cs` | `Query<T>` (an `IQueryable<T>`: compiles, refuses, binds, reads the rows) and its provider |
 | `Linq/QueryExtensions.cs` | `AsQuery()` |
@@ -407,5 +411,5 @@ facade and by LINQ to Objects; one that is refused is listed with its reasons in
 refused, no more and no less. `QueryTests.cs` has what the shapes cannot tell (when rows are enumerated and let go,
 failures, what a refusal says). `ScanShapeTests.cs` runs every shape again from files of each format; `ScanTests.cs` has the rules of columns, types, partitions and options. Every shape
 runs over a SQL query over a view too, as rows of a type. `WriteTests.cs` writes the rows of every shape in each format and reads them again, and has the rules of what is written. `DataFrameTests.cs`, `ShowTests.cs`, `SummaryTests.cs` and `ExchangeTests.cs` have the rules of frames.
-`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlTableTests.cs` those of tables and views made in SQL, `LakehouseTests.cs` those of catalogs in a catalog, `SqlParameterTests.cs` those of parameters, `SqlStatementsTests.cs` those of texts of several statements, `ExplainTests.cs` those of plans as text. `tests/Kaminari.Aot.Tests` publishes the
+`SqlCatalogTests.cs` has the rules of catalogs, `As<T>` and data readers, `SqlTableTests.cs` those of tables and views made in SQL, `LakehouseTests.cs` those of catalogs in a catalog, `LakehouseWriteTests.cs` those of Delta tables written by SQL, `SqlParameterTests.cs` those of parameters, `SqlStatementsTests.cs` those of texts of several statements, `ExplainTests.cs` those of plans as text. `tests/Kaminari.Aot.Tests` publishes the
 same shapes with Native AOT and compares what they give with the JIT's rows and with LINQ to Objects.
