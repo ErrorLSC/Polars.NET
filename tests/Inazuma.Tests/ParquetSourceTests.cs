@@ -133,7 +133,8 @@ public sealed class ParquetSourceTests : IDisposable
             LogicalPlan late = LogicalPlan.NewFilter(Scan(), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(9000))));
             (string Name, LogicalPlan Plan, int Tests)[] cases =
             [
-                ("two keys", Join(JoinKind.Inner, false, 1, "L", "S"), 1),
+                // (The values of one are asked for one by one: of a quarter of the rows, of which the whole key is then asked.)
+                ("two keys", Join(JoinKind.Inner, false, 3, "L", "S"), 1),
                 ("a string key", Join(JoinKind.Semi, false, 1, "T"), 1),
                 ("a string key, nulls equal", Join(JoinKind.Inner, true, 1, "T"), 1),
                 ("a key and nulls equal", Join(JoinKind.Semi, true, 1, "L"), 1),

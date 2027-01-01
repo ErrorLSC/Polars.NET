@@ -197,7 +197,7 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
 * **Windows** end a stage (`WindowSink`), which keeps its rows as they came and gives them with a column more for each function; what
   is around the functions is computed behind it. A window that reads another one's values comes a stage later; all others share one. Functions with the same partitions and order
   share the sorted row numbers, and those with the same distances the ends of their frames (`Sazanami/Windowing`). What takes a whole partition alike uses any order of the same partitions that is
-  there; where none is, it is a grouping's aggregates read by the group of each row, or, of many groups, by sorted rows too: each thread looks at its first rows to tell.
+  there, or one of larger ones that is by the further columns first, of which each partition is a stretch (`RowPartitions.Finer`); where none is, it is a grouping's aggregates read by the group of each row, or, of many groups, by sorted rows too: each thread looks at its first rows to tell.
   A distinct count is always a grouping's.
 * **A filter that bounds a rank** (`LeadingStep`): rows with as many of their partition before them never reach the windows. Only where every function of the
   windows counts rows up to the row's own, nobody else reads them, and nothing between them and the filter looks at every row (a limit, a check that may fail). The threads share the bounds of
@@ -338,7 +338,7 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
   a limit asks for; a run as long as the table is held whole (or read whole, up to a limit). Not where the rows are a join's, a grouping's, or read by others too.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
-  opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
+  opened it is also told the keys that joins on the way of its rows look for, a few of them or their range; of keys of several columns the few values of one.
 * **The first rows by a column of a source** (`ORDER BY t LIMIT 10`): the source is handed a test of its rows (`FirstRowsTest`), by the last of as many first ones as the threads have seen
   together. The Parquet reader asks it before a filter of strings: where no row of a row group is left, nothing else of it is read. It stops where nearly every row passes.
 * **Late columns** (`SELECT * … ORDER BY x LIMIT 10` of Parquet files, `Binding/LateColumns`): which rows are the first is found by the columns of the order and the filter alone, with the rows'

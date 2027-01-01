@@ -60,7 +60,7 @@ internal sealed unsafe class JoinTable : IDisposable
     private ulong* _filter;
     private int* _rows;
     private int _slotShift, _filterShift, _regionMask;
-    private readonly ColumnBlock _key; // the first key column
+    private readonly ColumnBlock[] _columns; // of the keys
     private readonly JoinPlaces? _places; // instead of all these, for one whole number of a small range
     private int _nullRow, _nullCount; // the rows of the null key, where it is one that matches
 
@@ -75,7 +75,7 @@ internal sealed unsafe class JoinTable : IDisposable
     /// <param name="byPlace">Whether one whole number of a small range may be an index (<see cref="JoinPlaces"/>); tests of the hash table say no.</param>
     public JoinTable(JoinKeys keys, ReadOnlySpan<ColumnBlock> columns, int length, int threads, bool byPlace = true)
     {
-        (_keys, _length, _key) = (keys, length, columns[0]);
+        (_keys, _length, _columns) = (keys, length, [.. columns]);
         _build = new BatchKey[keys.Count];
         foreach (ref readonly ColumnBlock column in columns)
         {
@@ -119,22 +119,35 @@ internal sealed unsafe class JoinTable : IDisposable
     public long[]? FewKeys(int most)
     {
         if (KeyRange is not var (_, greatest) || greatest > long.MaxValue || Distinct > most || _length > 256L * most) return null;
-        HashSet<long> keys = new(Distinct);
+        return ValuesOf(_columns[0], Distinct);
+    }
+
+    /// <summary>
+    /// Of keys of several columns the values column <paramref name="column"/> has, each once in any order: no row that has another one there has a key. Null where more than
+    /// <paramref name="most"/> rows have keys, the column is not of whole numbers (or dates, or times) of 64 bits at most, or a null may be a key.
+    /// </summary>
+    public long[]? FewValues(int column, int most) =>
+        _keys.NullsEqual || _length > most || _columns[column].Storage is not (StorageType.Int8 or StorageType.UInt8 or StorageType.Int16 or StorageType.UInt16 or StorageType.Int32 or StorageType.UInt32 or StorageType.Int64)
+            ? null : ValuesOf(_columns[column], _length);
+
+    private long[] ValuesOf(in ColumnBlock column, int about)
+    {
+        HashSet<long> values = new(about);
         for (int row = 0; row < _length; row++)
         {
-            if (_key.Valid != null && (_key.Valid[row >> 6] >> (row & 63) & 1) == 0) continue;
-            keys.Add(_key.Storage switch
+            if (column.Valid != null && (column.Valid[row >> 6] >> (row & 63) & 1) == 0) continue;
+            values.Add(column.Storage switch
             {
-                StorageType.Int8 => ((sbyte*)_key.Values)[row],
-                StorageType.UInt8 => ((byte*)_key.Values)[row],
-                StorageType.Int16 => ((short*)_key.Values)[row],
-                StorageType.UInt16 => ((ushort*)_key.Values)[row],
-                StorageType.Int32 => ((int*)_key.Values)[row],
-                StorageType.UInt32 => ((uint*)_key.Values)[row],
-                _ => ((long*)_key.Values)[row],
+                StorageType.Int8 => ((sbyte*)column.Values)[row],
+                StorageType.UInt8 => ((byte*)column.Values)[row],
+                StorageType.Int16 => ((short*)column.Values)[row],
+                StorageType.UInt16 => ((ushort*)column.Values)[row],
+                StorageType.Int32 => ((int*)column.Values)[row],
+                StorageType.UInt32 => ((uint*)column.Values)[row],
+                _ => ((long*)column.Values)[row],
             });
         }
-        return [.. keys];
+        return [.. values];
     }
 
     /// <summary>The distinct keys among them.</summary>

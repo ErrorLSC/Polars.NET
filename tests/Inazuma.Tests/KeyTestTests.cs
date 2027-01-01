@@ -384,6 +384,16 @@ public sealed class KeyTestTests
             Assert.Equal(100, Run(plan, [just, small], Options() with { KeyRows = 200 }).Count);
             Assert.Contains("IN", just.Asked.Single());
 
+            // Of a key of several columns the values of one are told, and the test of the whole key is handed in beside them. Where a null is a key none are.
+            MemoryBatchSource pairs = Table("pairs", Enumerable.Range(0, 20_000).Select(static i => Of(i, i, null, (short)(i % 7))), made), some = Table("some", Enumerable.Range(0, 100).Select(static i => Of(i, i == 9 ? null : i * 100L, null, (short)(i % 2))), made);
+            long expected = Enumerable.Range(0, 100).Count(static i => i != 9 && i * 100 % 7 == i % 2);
+            Filtering whole = new(pairs), nullable = new(pairs);
+            Assert.Equal(expected, Run(Join(Scan(0), Scan(1), JoinKind.Inner, ["S", "L"]), [whole, some], Options()).Count);
+            Assert.Contains("\"L\") IN", whole.Asked.Single());
+            Assert.Equal(["S", "L"], Assert.Single(whole.Handed).Columns);
+            Assert.Equal(expected, Run(Join(Scan(0), Scan(1), JoinKind.Inner, ["S", "L"], nullsEqual: true), [nullable, some], Options()).Count);
+            Assert.Empty(nullable.Asked);
+
             // A second join on the way, whose keys are no numbers, is told of beside the list: its test is asked of the rows the list leaves.
             Filtering second = new(big);
             LogicalPlan two = Join(Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]);

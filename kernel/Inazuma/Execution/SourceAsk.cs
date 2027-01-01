@@ -65,8 +65,33 @@ internal static class SourceAsk
         {
             if (Built(built).Table is not { Rows: > 0 } table) return;
             bool told = keys.Length == 1 && table.KeyRange is var (least, greatest) && known.TryGetValue(keys[0], out SourceColumn? column) && Told(table, least, greatest, column);
+            if (keys.Length > 1) TellOne(table, keys);
             if (!told && Test(built, keys) is { } test) tests.Add(test);
         }
+
+        // Asks for the values that one column of a key has, where they are few: that which leaves the fewest rows. Whether a row has the whole key is for a test to tell, of the rows left.
+        void TellOne(JoinTable table, int[] keys)
+        {
+            (ScalarExpr Filter, double Share)? best = null;
+            for (int k = 0; k < keys.Length; k++)
+            {
+                if (!known.TryGetValue(keys[k], out SourceColumn? column) || table.FewValues(k, MostKeys) is not { Length: > 0 } few) continue;
+                // (As beside one key: a column more is not worth decoding of every row where the filter leaves few.)
+                if (asked is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name)) continue;
+                double values = ValuesOf(column) is var (from, to) ? (double)(to - from + 1) : double.PositiveInfinity, share = few.Length / values;
+                if (2 * share >= 1 || !Pays(few.Length) || best is { } other && share >= other.Share) continue;
+                if (few.Select(v => Literal(v, column.Type)?.value).ToArray() is var list && !list.Contains(null))
+                    best = (ScalarExpr.NewInList(ScalarExpr.NewColumn(column.Name), InListSource.NewLiterals(ListModule.OfArray(list!)), false, false), share);
+            }
+            if (best is var (filter, _)) Ask(filter);
+        }
+
+        // (Each key told is worth many rows read: of a source of few rows, all of them are read sooner.)
+        bool Pays(int keys) => pipeline.Source is not ISourceStatistics { EstimatedRows: { } rows } || !OptionModule.IsSome(rows) || rows.Value >= (long)options.KeyRows * keys;
+
+        // The least and the greatest value the source has in a column, where it says so.
+        (Int128 From, Int128 To)? ValuesOf(SourceColumn column) =>
+            pipeline.Source is IColumnStatisticsSource source && source.TryGetColumnRange(column.Name)?.Value is var (low, high) && Whole(low) is { } from && Whole(high) is { } to ? (from, to) : null;
 
         // Asks for the keys of one whole number one by one where they are few, else for their range; whether the source then leaves out
         // every row without a match, or has none.
@@ -76,7 +101,7 @@ internal static class SourceAsk
             // The values the source has, where it says so: what it has no others of is not worth asking.
             Int128 values = Int128.MaxValue;
             bool inRange = false;
-            if (pipeline.Source is IColumnStatisticsSource source && source.TryGetColumnRange(column.Name)?.Value is var (low, high) && Whole(low) is { } from && Whole(high) is { } to)
+            if (ValuesOf(column) is var (from, to))
             {
                 values = to - from + 1;
                 inRange = from >= least && to <= greatest;
@@ -88,9 +113,7 @@ internal static class SourceAsk
             // Beside a filter of the plan, or keys another join has told, the key column would be decoded for every row, not for those the
             // filter leaves: only worth it for whole parts of the file left out.
             if (asked is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
-            // (Each key told is worth many rows read: of a source of few rows, all of them are read sooner.)
-            bool pays = pipeline.Source is not ISourceStatistics { EstimatedRows: { } rows } || !OptionModule.IsSome(rows) || rows.Value >= (long)options.KeyRows * table.Distinct;
-            if (pays && 2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
+            if (Pays(table.Distinct) && 2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
             {
                 return Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
             }
