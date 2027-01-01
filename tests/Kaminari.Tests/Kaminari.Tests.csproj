@@ -19,6 +19,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <None Include="refused.tsv" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="unbound.tsv" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../Seseragi.Files.Tests/TestData/excel/*.*" Exclude="../Seseragi.Files.Tests/TestData/excel/*.py" LinkBase="TestData/excel" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

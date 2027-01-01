@@ -12,10 +12,10 @@ module internal ScopeNavigation =
     let internal isTupleOrAnonType (t: Type) : bool =
         ClrTypeHelper.IsTupleOrAnonymousType t
 
-    /// Whether `construction` makes one value (`new DateTime(...)`, `new string(...)`), not a row whose members are its
+    /// Whether `construction` makes one value (`new DateTime(...)`, `new string(...)`, `new Int128(...)`), not a row whose members are its
     /// arguments. F#'s `Nullable(x)` is its argument.
     let internal isValueConstruction (construction: NewExpression) : bool =
-        isNull (Nullable.GetUnderlyingType construction.Type) && ClrTypeHelper.IsScalarType construction.Type
+        isNull (Nullable.GetUnderlyingType construction.Type) && (ClrTypeHelper.IsScalarType construction.Type || ClrTypeHelper.IsSupportedSimpleType construction.Type)
 
     /// Checks if a Type is a closed IGrouping<TKey, TElement>.
     let internal isGroupingType (t: Type) : bool =

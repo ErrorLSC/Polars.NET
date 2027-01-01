@@ -1,0 +1,138 @@
+characters	Char.CompareTo
+characters	Char.IsBetween
+characters	Convert.ToChar
+numbers	Byte.Clamp
+numbers	Decimal.Ceiling
+numbers	Decimal.Clamp
+numbers	Decimal.Floor
+numbers	Decimal.IsInteger
+numbers	Decimal.Sign
+numbers	Decimal.Truncate
+numbers	Double.Acosh
+numbers	Double.Asinh
+numbers	Double.Atanh
+numbers	Double.Clamp
+numbers	Double.CopySign
+numbers	Double.FusedMultiplyAdd
+numbers	Double.IsNegative
+numbers	Double.IsPositive
+numbers	Double.Log10
+numbers	Double.Log2
+numbers	Double.MaxMagnitude
+numbers	Double.MinMagnitude
+numbers	Double.ScaleB
+numbers	Double.Sign
+numbers	Int16.Clamp
+numbers	Int16.Sign
+numbers	Int32.Clamp
+numbers	Int32.Sign
+numbers	Int64.Clamp
+numbers	Int64.Sign
+numbers	Math.Acosh
+numbers	Math.Asinh
+numbers	Math.Atanh
+numbers	Math.Ceiling
+numbers	Math.Clamp
+numbers	Math.CopySign
+numbers	Math.Floor
+numbers	Math.FusedMultiplyAdd
+numbers	Math.IEEERemainder
+numbers	Math.Log10
+numbers	Math.Log2
+numbers	Math.MaxMagnitude
+numbers	Math.MinMagnitude
+numbers	Math.ScaleB
+numbers	Math.Sign
+numbers	Math.Truncate
+numbers	MathF.Sign
+numbers	SByte.Clamp
+numbers	SByte.Sign
+numbers	Single.Clamp
+numbers	Single.IsNegative
+numbers	Single.IsPositive
+numbers	Single.Sign
+numbers	UInt16.Clamp
+numbers	UInt32.Clamp
+numbers	UInt64.Clamp
+numbers of 32 bits	MathF.Acos
+numbers of 32 bits	MathF.Asin
+numbers of 32 bits	MathF.Atan
+numbers of 32 bits	MathF.Atan2
+numbers of 32 bits	MathF.Cbrt
+numbers of 32 bits	MathF.Cos
+numbers of 32 bits	MathF.Cosh
+numbers of 32 bits	MathF.Exp
+numbers of 32 bits	MathF.Log
+numbers of 32 bits	MathF.Log10
+numbers of 32 bits	MathF.Log2
+numbers of 32 bits	MathF.Pow
+numbers of 32 bits	MathF.Sin
+numbers of 32 bits	MathF.Sinh
+numbers of 32 bits	MathF.Sqrt
+numbers of 32 bits	MathF.Tan
+numbers of 32 bits	MathF.Tanh
+numbers of 32 bits	Single.Acos
+numbers of 32 bits	Single.Asin
+numbers of 32 bits	Single.Atan
+numbers of 32 bits	Single.Atan2
+numbers of 32 bits	Single.Cbrt
+numbers of 32 bits	Single.Cos
+numbers of 32 bits	Single.Cosh
+numbers of 32 bits	Single.Exp
+numbers of 32 bits	Single.Log
+numbers of 32 bits	Single.Log10
+numbers of 32 bits	Single.Log2
+numbers of 32 bits	Single.Pow
+numbers of 32 bits	Single.Sin
+numbers of 32 bits	Single.Sinh
+numbers of 32 bits	Single.Sqrt
+numbers of 32 bits	Single.Tan
+numbers of 32 bits	Single.Tanh
+texts	Convert.ToDateTime
+texts	Convert.ToDecimal
+texts	Convert.ToInt32
+texts	Convert.ToInt64
+texts	Convert.ToSingle
+texts	Convert.ToString
+texts	DateOnly.Parse
+texts	DateOnly.ParseExact
+texts	DateTime.Parse
+texts	DateTime.ParseExact
+texts	Decimal.Parse
+texts	Double.ToString
+texts	Regex.Escape
+texts	Single.ToString
+texts	String.IndexOfAny
+texts	String.PadLeft
+texts	String.PadRight
+texts	String.Split
+texts	String.Trim
+texts	String.TrimEnd
+texts	String.TrimStart
+texts	String.new
+texts	TimeOnly.Parse
+texts	TimeOnly.ParseExact
+times	DateOnly.AddMonths
+times	DateOnly.AddYears
+times	DateTime.Add
+times	DateTime.AddMonths
+times	DateTime.AddYears
+times	DateTime.Microsecond
+times	DateTime.Millisecond
+times	DateTime.Nanosecond
+times	DateTime.Subtract
+times	DateTimeOffset.AddMonths
+times	DateTimeOffset.AddYears
+times	DateTimeOffset.Microsecond
+times	DateTimeOffset.Millisecond
+times	DateTimeOffset.Nanosecond
+times	DateTimeOffset.ToString
+times	DateTimeOffset.new
+times	TimeOnly.Microsecond
+times	TimeOnly.Millisecond
+times	TimeOnly.Nanosecond
+times	TimeOnly.ToString
+times	TimeSpan.Add
+times	TimeSpan.Duration
+times	TimeSpan.Negate
+times	TimeSpan.Subtract
