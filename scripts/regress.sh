@@ -146,22 +146,22 @@ declare -A P=(
 # December 2026: sazanami beside the engine's groups takes 150 s for 80 and runs both into their limits, and 20 times
 # slower tests beside aot; the engine's beside linq 380 s for 300; csharp beside files past its limit. Records are kept by
 # what ran beside a group: a group moved to another batch starts without comparisons.
-batches="kernel engine compiler storage library waiting integration"
+batches="kernel engine compiler storage library waiting native integration"
 declare -A B=(
     [sazanami]=kernel
     [inazuma]=engine [kaminari]=engine [conformance]=engine
     [linq]=compiler [linq-sql]=compiler [fsharp]=compiler [fsharp-sql]=compiler [tpch]=compiler [tpcds]=compiler
     [files]=storage [lakehouse]=storage
     [csharp]=library [csharp-delta]=library [fsharp-delta]=library [csharp-iceberg]=library [fsharp-iceberg]=library
-    [config-rest]=waiting [config-starved-1]=waiting [config-starved-2]=waiting [config-starved-3]=waiting [config-starved-4]=waiting [aot]=waiting
+    [config-rest]=waiting [config-starved-1]=waiting [config-starved-2]=waiting [config-starved-3]=waiting [config-starved-4]=waiting [aot]=native
 )
 for g in "${!G[@]}"; do
     [[ "${G[$g]}" != int\|* ]] || B[$g]=integration
     [[ " $batches " == *" ${B[$g]:-none} "* ]] || { echo "regress.sh: the group $g is in no batch: add it to the table B." >&2; exit 2; }
 done
-# The groups of a batch that run at once, where not $REGRESS_JOBS: the config groups mostly sleep, and Native AOT mostly
-# compiles on a few threads, so all six fit beside each other.
-declare -A J=([waiting]=6)
+# The groups of a batch that run at once, where not $REGRESS_JOBS: the config groups mostly sleep, so all five fit beside
+# each other. (Native AOT beside them ran into its limit three times: its compiler takes every thread for a while.)
+declare -A J=([waiting]=5)
 # Memory caps of groups that need more than REGRESS_UNIT_MEM / REGRESS_INT_MEM (measured: Seseragi.Files' large IPC
 # batches, then the Parquet ownership test in the same process, throw OutOfMemoryException at 8G, pass at 10G).
 declare -A M=([files]=12G)
