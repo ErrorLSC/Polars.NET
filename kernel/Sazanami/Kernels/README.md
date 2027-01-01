@@ -23,6 +23,7 @@ comparison of your own.
 | Title case and digests of a whole Arrow array, for an engine that calls back | `TextFunctions` (`TitleCased`, `Digested`) |
 | 10^n as `long` (n ≤ 18), `Int128` (n ≤ 38) or 256 bits (n ≤ 76) | `PowersOfTen` (`Longs`, `Int128s`, `Int256s`) |
 | A big-endian two's complement decimal of any length as a `long`, an `Int128` or Decimal256's 256 bits; a little-endian value checked against a width and written big-endian at any width; big-endian bytes resized to another width; two of any lengths ordered by value; an `Int128` in the fewest bytes (Iceberg's decimal bounds) | `TwosComplement` (`ReadLong`, `TryReadInt128`, `TryReadInt256`, `FitsIn`, `TryWriteBigEndian`, `TryResizeBigEndian`, `CompareBigEndian`, `MinimalBigEndian`) |
+| The least bytes above every byte string with a prefix: a binary's upper bound cut short, the end of a prefix's range | `PrefixBound.Above` (text by characters: `Utf8Text.UpperBound`) |
 | A number's little-endian bytes as a new array (a statistics bound: Parquet PLAIN, Iceberg single values) | `LittleEndianBytes` (`Int32`, `Int64`, `Single`, `Double`) |
 | Decimal256's 256 bits checked against a precision, negated, added; the 256-bit product of two 128-bit numbers, and its quotient by one | `Int256Math` (`FitsDigits`, `Negate`, `Add`, `Multiply`, `DivRem`) |
 | Floating values rounded to decimal places by their exact value, as .NET 11's `Math.Round` (the tensors' `Round` scales and rounds twice) | `RoundToPlaces` (`Round`) |

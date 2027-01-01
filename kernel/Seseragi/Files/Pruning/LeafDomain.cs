@@ -174,19 +174,9 @@ internal sealed class LeafDomain
         byte[]? min = s.Min, max = s.Max;
         if (min is not null && max is not null && min.AsSpan().SequenceCompareTo(max) > 0) return (true, true); // damaged
         bool some = !(max is not null && max.AsSpan().SequenceCompareTo(prefix) < 0)
-                    && !(min is not null && Successor(prefix) is { } upper && min.AsSpan().SequenceCompareTo(upper) >= 0);
+                    && !(min is not null && PrefixBound.Above(prefix) is { } upper && min.AsSpan().SequenceCompareTo(upper) >= 0);
         bool other = !(min is not null && max is not null && min.AsSpan().StartsWith(prefix) && max.AsSpan().StartsWith(prefix));
         return (some, other);
-
-        static byte[]? Successor(byte[] prefix)
-        {
-            int end = prefix.Length;
-            while (end > 0 && prefix[end - 1] == 0xFF) end--;
-            if (end == 0) return null; // no string above all those with the prefix
-            byte[] next = prefix[..end];
-            next[end - 1]++;
-            return next;
-        }
     }
 
     /// <summary>

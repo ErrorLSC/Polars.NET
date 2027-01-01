@@ -361,29 +361,13 @@ internal sealed class DataFileSkipping
             case (PrimitiveKind.String, string p):
             {
                 byte[] bytes = System.Text.Encoding.UTF8.GetBytes(p);
-                return (bytes, Successor(bytes));
+                return (bytes, PrefixBound.Above(bytes));
             }
             case (PrimitiveKind.Binary, byte[] p):
-                return (p, Successor(p));
+                return (p, PrefixBound.Above(p));
             default:
                 return null;
         }
-    }
-
-    /// <summary>
-    /// The least byte string above every string that starts with <paramref name="prefix"/> (its last byte below 0xFF
-    /// raised, the bytes after it dropped); null when there is none.
-    /// </summary>
-    private static byte[]? Successor(byte[] prefix)
-    {
-        for (int i = prefix.Length - 1; i >= 0; i--)
-        {
-            if (prefix[i] == 0xFF) continue;
-            byte[] next = prefix[..(i + 1)];
-            next[i]++;
-            return next;
-        }
-        return null;
     }
 
     /// <summary>The first and last instant (or date) of period <paramref name="value"/> of a temporal transform, in the source's unit.</summary>

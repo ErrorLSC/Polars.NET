@@ -365,15 +365,7 @@ internal static class DataFileMetrics
         if (kind == PrimitiveKind.Binary)
         {
             if (value.Length <= max) return value;
-            if (!upper) return value[..max];
-            for (int last = max - 1; last >= 0; last--)
-            {
-                if (value[last] == 0xFF) continue;
-                byte[] raised = value[..(last + 1)];
-                raised[last]++;
-                return raised;
-            }
-            return null;
+            return upper ? PrefixBound.Above(value.AsSpan(0, max)) : value[..max];
         }
         return value;
     }

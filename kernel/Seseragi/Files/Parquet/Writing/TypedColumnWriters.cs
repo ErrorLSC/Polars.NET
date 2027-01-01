@@ -1396,18 +1396,7 @@ internal static class BoundTruncation
             value.CopyTo(into);
             return value.Length;
         }
-        if (!utf8 || !IsUtf8(value))
-        {
-            Span<byte> prefix = into[..limit];
-            value[..limit].CopyTo(prefix);
-            for (int k = prefix.Length - 1; k >= 0; k--)
-            {
-                if (prefix[k] == 0xFF) continue;
-                prefix[k]++;
-                return k + 1;
-            }
-            return -1;
-        }
+        if (!utf8 || !IsUtf8(value)) return PrefixBound.Above(value[..limit], into);
         // The last character of the prefix (cut on a boundary) incremented, past the surrogates; one that has no
         // successor (U+10FFFF) dropped, and the one before it tried.
         return Utf8Text.UpperBound(value, limit, into);
