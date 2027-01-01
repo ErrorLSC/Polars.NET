@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Buffers.Text;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -257,7 +256,7 @@ internal sealed class FileSkipping
     /// </remarks>
     private sealed class FileStatistics(FileSkipping skipping) : IUnitStatistics, IDisposable
     {
-        private const int Min = 0, Max = 1, Nulls = 2, MaxDepth = 64;
+        private const int Min = 0, Max = 1, Nulls = 2, MaxDepth = FileStats.MaxDepth;
 
         private readonly Leaf[] _leaves = skipping._leaves;
         private readonly StatsPaths _paths = skipping._paths;
@@ -362,7 +361,7 @@ internal sealed class FileSkipping
             var reader = JsonTokenReader.Value(text);
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             {
-                Skip(ref reader);
+                JsonFields.Skip(ref reader, MaxDepth);
                 return false;
             }
             Span<byte> scratch = stackalloc byte[256];
@@ -383,7 +382,7 @@ internal sealed class FileSkipping
                         continue;
                     }
                 }
-                Skip(ref reader);
+                JsonFields.Skip(ref reader, MaxDepth);
             }
             // One value, nothing but white space after it.
             return text[reader.BytesConsumed..].IndexOfAnyExcept(" \t\r\n"u8) < 0;
@@ -392,27 +391,27 @@ internal sealed class FileSkipping
         // The fields of an object of a section (the reader on its start, left on its end) at node.
         private void Within(ref JsonTokenReader reader, StatsPaths.Node node, int section, scoped Span<byte> scratch)
         {
-            if (reader.CurrentDepth >= MaxDepth) throw TooDeep(reader.TokenStartIndex);
+            JsonFields.RequireDepth(in reader, MaxDepth);
             while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
             {
                 StatsPaths.Node? child = node.Find(Name(in reader, scratch));
                 reader.Read();
                 if (child is null)
                 {
-                    Skip(ref reader);
+                    JsonFields.Skip(ref reader, MaxDepth);
                     continue;
                 }
                 if (child.Number >= 0)
                 {
                     int start = reader.TokenType == JsonTokenType.String ? reader.TokenStartIndex + 1 : reader.TokenStartIndex;
                     _values[3 * child.Number + section] = new Value(reader.TokenType, start, reader.ValueSpan.Length, reader.ValueIsEscaped);
-                    Skip(ref reader);
+                    JsonFields.Skip(ref reader, MaxDepth);
                     continue;
                 }
                 // A struct: its last object counts as a whole; anything else holds none of its leaves.
                 Reset(child, section);
                 if (reader.TokenType == JsonTokenType.StartObject) Within(ref reader, child, section, scratch);
-                else Skip(ref reader);
+                else JsonFields.Skip(ref reader, MaxDepth);
             }
         }
 
@@ -428,37 +427,9 @@ internal sealed class FileSkipping
             !reader.ValueIsEscaped ? reader.ValueSpan
             : reader.ValueSpan.Length > scratch.Length ? [] : scratch[..reader.CopyString(scratch)];
 
-        // Past the value the reader stands on, refusing nesting deeper than a JSON document allows.
-        private static void Skip(ref JsonTokenReader reader)
-        {
-            if (reader.TokenType is not (JsonTokenType.StartObject or JsonTokenType.StartArray)) return;
-            if (reader.CurrentDepth >= MaxDepth) throw TooDeep(reader.TokenStartIndex);
-            int depth = reader.CurrentDepth;
-            while (reader.Read())
-            {
-                switch (reader.TokenType)
-                {
-                    case JsonTokenType.StartObject or JsonTokenType.StartArray:
-                        if (reader.CurrentDepth >= MaxDepth) throw TooDeep(reader.TokenStartIndex);
-                        break;
-                    case JsonTokenType.EndObject or JsonTokenType.EndArray when reader.CurrentDepth == depth:
-                        return;
-                }
-            }
-        }
-
-        private static JsonSyntaxException TooDeep(int position) => new($"Nesting deeper than {MaxDepth} levels.", position);
-
         // A whole 64-bit integer; null for anything else.
         private static long? Integer(ReadOnlySpan<byte> text, Value value) =>
-            value.Type == JsonTokenType.Number && TryInt64(text.Slice(value.Start, value.Length), out long n) ? n : null;
-
-        // A JSON number as a JSON document reader reads it as Int64 / as Double.
-        private static bool TryInt64(ReadOnlySpan<byte> raw, out long value) =>
-            JsonNumbers.TryInt64(raw, out value) || (Utf8Parser.TryParse(raw, out value, out int used) && used == raw.Length);
-
-        private static bool TryDouble(ReadOnlySpan<byte> raw, out double value) =>
-            JsonNumbers.TryExactDouble(raw, out value) || (Utf8Parser.TryParse(raw, out value, out int used) && used == raw.Length);
+            value.Type == JsonTokenType.Number && JsonNumbers.TryReadInt64(text.Slice(value.Start, value.Length), out long n) ? n : null;
 
         /// <summary>A statistics value (a JSON number, or text for dates, timestamps, strings and decimals) as stored bytes; null when unusable.</summary>
         private static byte[]? FromStat(ReadOnlySpan<byte> text, Value value, Leaf column, TimeZoneInfo zone)
@@ -469,9 +440,9 @@ internal sealed class FileSkipping
                 case JsonTokenType.Number:
                     return column.Kind switch
                     {
-                        Kind.Integer when TryInt64(raw, out long l) => IntegerBytes(l, column.Storage),
-                        Kind.Float when TryDouble(raw, out double d) && float.IsFinite((float)d) && double.IsFinite(d) => LittleEndianBytes.Single((float)d),
-                        Kind.Double when TryDouble(raw, out double d) && double.IsFinite(d) => LittleEndianBytes.Double(d),
+                        Kind.Integer when JsonNumbers.TryReadInt64(raw, out long l) => IntegerBytes(l, column.Storage),
+                        Kind.Float when JsonNumbers.TryReadDouble(raw, out double d) && float.IsFinite((float)d) && double.IsFinite(d) => LittleEndianBytes.Single((float)d),
+                        Kind.Double when JsonNumbers.TryReadDouble(raw, out double d) && double.IsFinite(d) => LittleEndianBytes.Double(d),
                         Kind.Decimal => DecimalBytes(raw, column),
                         _ => null,
                     };

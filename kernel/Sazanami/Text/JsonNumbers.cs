@@ -1,9 +1,11 @@
+using System.Buffers.Text;
+
 namespace Kaminari.Sazanami.Text;
 
 /// <summary>
 /// Fast paths for numbers in JSON's grammar (<c>-?int(.frac)?([eE][+-]?digits)?</c>, validated by the caller's tokenizer):
 /// the common cases parsed directly, every other number left to a full parser (the methods return false). What they
-/// return is what a correctly rounded parser returns, bit for bit.
+/// return is what a correctly rounded parser returns, bit for bit. <see cref="TryReadInt64"/> and <see cref="TryReadDouble"/> go on to that parser.
 /// </summary>
 internal static class JsonNumbers
 {
@@ -16,6 +18,22 @@ internal static class JsonNumbers
 
     /// <summary>The largest integer every smaller one of which a double holds exactly (2^53).</summary>
     private const ulong ExactMantissa = 1UL << 53;
+
+    /// <summary>A JSON number's text read as a 64-bit integer (no fraction, no exponent, in range); false, and 0, for any other text.</summary>
+    public static bool TryReadInt64(ReadOnlySpan<byte> text, out long value)
+    {
+        if (TryInt64(text, out value) || (Utf8Parser.TryParse(text, out value, out int used) && used == text.Length)) return true;
+        value = 0;
+        return false;
+    }
+
+    /// <summary>A JSON number's text read as the nearest double (an infinity beyond the doubles' range, as Utf8JsonReader gives it); false, and 0, for any other text.</summary>
+    public static bool TryReadDouble(ReadOnlySpan<byte> text, out double value)
+    {
+        if (TryExactDouble(text, out value) || (Utf8Parser.TryParse(text, out value, out int used) && used == text.Length)) return true;
+        value = 0;
+        return false;
+    }
 
     /// <summary>A whole number of at most 18 digits (no fraction, no exponent); false for any other number.</summary>
     public static bool TryInt64(ReadOnlySpan<byte> text, out long value)

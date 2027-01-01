@@ -281,7 +281,7 @@ internal sealed partial class CheckpointStatistics
 
         private bool SectionRepeats(ref JsonTokenReader reader, Node node)
         {
-            if (reader.CurrentDepth >= MaxDepth) throw new JsonSyntaxException($"Nesting deeper than {MaxDepth} levels.", reader.TokenStartIndex);
+            JsonFields.RequireDepth(in reader, MaxDepth);
             bool repeats = false;
             bool[] seen = node.Seen;
             Array.Clear(seen);

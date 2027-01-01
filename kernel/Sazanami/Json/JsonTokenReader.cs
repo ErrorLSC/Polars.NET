@@ -165,11 +165,7 @@ internal ref struct JsonTokenReader
     public readonly bool TryGetInt64(out long value)
     {
         RequireNumber();
-        ReadOnlySpan<byte> text = ValueSpan;
-        if (JsonNumbers.TryInt64(text, out value)) return true;
-        if (Utf8Parser.TryParse(text, out value, out int consumed) && consumed == text.Length) return true;
-        value = 0;
-        return false;
+        return JsonNumbers.TryReadInt64(ValueSpan, out value);
     }
 
     /// <summary>The number read as an unsigned 64-bit integer (no sign, fraction or exponent, in range); false otherwise.</summary>
@@ -186,11 +182,7 @@ internal ref struct JsonTokenReader
     public readonly bool TryGetDouble(out double value)
     {
         RequireNumber();
-        ReadOnlySpan<byte> text = ValueSpan;
-        if (JsonNumbers.TryExactDouble(text, out value)) return true;
-        if (Utf8Parser.TryParse(text, out value, out int consumed) && consumed == text.Length) return true;
-        value = 0;
-        return false;
+        return JsonNumbers.TryReadDouble(ValueSpan, out value);
     }
 
     /// <summary>The unescaped UTF-8 of the string or name read, written to <paramref name="destination"/> (at least <see cref="ValueSpan"/>'s length): its length.</summary>

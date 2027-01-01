@@ -372,19 +372,26 @@ internal static class JsonFields
     public static void Skip(ref JsonTokenReader reader, int maxDepth = JsonTokenReader.MaxDepth)
     {
         if (reader.TokenType is not (JsonTokenType.StartObject or JsonTokenType.StartArray)) return;
+        RequireDepth(in reader, maxDepth);
         int depth = reader.CurrentDepth;
         while (reader.Read())
         {
             switch (reader.TokenType)
             {
                 case JsonTokenType.StartObject or JsonTokenType.StartArray:
-                    if (reader.CurrentDepth >= maxDepth)
-                        throw new JsonSyntaxException($"Nesting deeper than {maxDepth} levels.", reader.TokenStartIndex);
+                    RequireDepth(in reader, maxDepth);
                     break;
                 case JsonTokenType.EndObject or JsonTokenType.EndArray when reader.CurrentDepth == depth:
                     return;
             }
         }
+    }
+
+    /// <summary>Refuses the object or array the reader stands on the start of, when <paramref name="maxDepth"/> others or more are around it.</summary>
+    /// <exception cref="JsonSyntaxException">It is nested that deep.</exception>
+    public static void RequireDepth(in JsonTokenReader reader, int maxDepth)
+    {
+        if (reader.CurrentDepth >= maxDepth) throw new JsonSyntaxException($"Nesting deeper than {maxDepth} levels.", reader.TokenStartIndex);
     }
 
     /// <summary>The slot of the value the reader stands on (left on its last token).</summary>

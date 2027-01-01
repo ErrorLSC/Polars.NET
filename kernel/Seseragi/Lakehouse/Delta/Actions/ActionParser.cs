@@ -1,4 +1,3 @@
-using System.Buffers.Text;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
@@ -390,9 +389,7 @@ public static class ActionParser
     {
         if (slot.Type != JsonTokenType.Number) return null;
         ReadOnlySpan<byte> text = source.Slice(slot.Start, slot.Length);
-        if (JsonNumbers.TryInt64(text, out long value)) return value;
-        if (Utf8Parser.TryParse(text, out value, out int used) && used == text.Length) return value;
-        throw new FormatException($"The number {Encoding.UTF8.GetString(text)} is not a 64-bit integer.");
+        return JsonNumbers.TryReadInt64(text, out long value) ? value : throw new FormatException($"The number {Encoding.UTF8.GetString(text)} is not a 64-bit integer.");
     }
 
     private static bool Bool(JsonSlot slot, bool fallback) => slot.Type switch
