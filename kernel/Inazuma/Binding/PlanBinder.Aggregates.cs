@@ -140,12 +140,12 @@ internal sealed partial class PlanBinder
             }
             else if (e is not (ScalarExpr.Window or ScalarExpr.Subquery))
             {
-                foreach (ScalarExpr part in ScalarExprOps.children(e)) Find(part, inside || IsAround(e));
+                foreach (ScalarExpr part in OfRow(e)) Find(part, inside || IsAround(e));
             }
         }
 
         ScalarExpr Read(ScalarExpr e, bool inside) => inside && IsAggregate(e) ? columns[within.IndexOf(e)]! : e is ScalarExpr.Window or ScalarExpr.Subquery ? e
-            : ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => Read(part, inside || IsAround(e))), e);
+            : MapOfRow(part => Read(part, inside || IsAround(e)), e);
     }
 
     // The columns an expression over aggregates reads them as.
@@ -268,7 +268,7 @@ internal sealed partial class PlanBinder
                 case var _ when ReadsRowsItsOwnWay(e):
                     return Refused(e);
                 default:
-                    return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
+                    return MapOfRow(Map, e);
             }
         }
 
@@ -411,7 +411,14 @@ internal sealed partial class PlanBinder
     private static bool HasAggregate(ScalarExpr e) => IsAggregate(e) || !ReadsRowsItsOwnWay(e) && OfRow(e).Any(HasAggregate);
 
     /// <summary>The parts of an expression that are of its rows: not the aggregate of a list's items as <see cref="OverAggregates"/> writes it.</summary>
-    private static IEnumerable<ScalarExpr> OfRow(ScalarExpr e) => e is ScalarExpr.Function { args: [var lists, ScalarExpr.Aggregation { expr.Value: ScalarExpr.Column { name: "" } }] } f && ExpressionBinder.IsOfItems(f.func) ? [lists] : ScalarExprOps.children(e);
+    private static IEnumerable<ScalarExpr> OfRow(ScalarExpr e) => IsOverItems(e) ? [((ScalarExpr.Function)e).args.Head] : ScalarExprOps.children(e);
+
+    /// <summary>An expression with <paramref name="map"/> of each of those parts in its place.</summary>
+    private static ScalarExpr MapOfRow(Func<ScalarExpr, ScalarExpr> map, ScalarExpr e) => IsOverItems(e) && e is ScalarExpr.Function { args: [var lists, var body] } f
+        ? ScalarExpr.NewFunction(f.func, ListModule.OfArray([map(lists), body]), f.returnType) : ScalarExprOps.mapChildren(FuncConvert.FromFunc(map), e);
+
+    // Whether an expression is an aggregate of the items of each row's list.
+    private static bool IsOverItems(ScalarExpr e) => e is ScalarExpr.Function { args: [_, ScalarExpr.Aggregation { expr.Value: ScalarExpr.Column { name: "" } }] } f && ExpressionBinder.IsOfItems(f.func);
 
     /// <summary>Whether an aggregate puts the bits of integers together.</summary>
     internal static bool IsOfBits(AggKind kind) => kind.IsBitAnd || kind.IsBitOr || kind.IsBitXor;
@@ -538,12 +545,12 @@ internal sealed partial class PlanBinder
             if (part is ScalarExpr.Column && !steps.Take(depth).All(static s => s is ScalarExpr.Function { func.IsFilter: true })) return null;
             if (part is ScalarExpr.Window or ScalarExpr.Aggregation || part is ScalarExpr.Function { func: var f } && ScalarExprOps.isFrameFunction(f) || ReadsRowsItsOwnWay(part)) return null;
             bool all = true;
-            ScalarExpr whole = ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(child =>
+            ScalarExpr whole = MapOfRow(child =>
             {
                 ScalarExpr? under = Under(child, depth);
                 all &= under is not null;
                 return under ?? child;
-            }), part);
+            }, part);
             return all ? whole : null;
         }
 
@@ -627,5 +634,5 @@ internal sealed partial class PlanBinder
     }
 
     // Whether an expression has one value for each row, read from that row alone.
-    private static bool IsOfARow(ScalarExpr e) => !ReadsOtherRows(e) && !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).All(IsOfARow);
+    private static bool IsOfARow(ScalarExpr e) => !ReadsOtherRows(e) && !ReadsRowsItsOwnWay(e) && OfRow(e).All(IsOfARow);
 }

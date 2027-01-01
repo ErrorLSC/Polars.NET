@@ -127,8 +127,6 @@ internal sealed partial class PlanBinder
                 return ScalarExprOps.children(e).Any(ReadsOtherRows) ? Mapped(e) : Function();
             case var _ when ReadsRowsItsOwnWay(e):
                 return Refused();
-            case ScalarExpr.Function { args: [var lists, ScalarExpr.Aggregation { expr.Value: ScalarExpr.Column { name: "" } } body] } f when ExpressionBinder.IsOfItems(f.func):
-                return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Taken(lists, around, rows, round, node), body]), f.returnType);
             default:
                 return Mapped(e);
         }
@@ -145,7 +143,7 @@ internal sealed partial class PlanBinder
 
         ScalarExpr Alone(ScalarExpr part) => Taken(part, Around.None, rows, round, node);
 
-        ScalarExpr Mapped(ScalarExpr whole) => ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => Taken(part, around, rows, round, node)), whole);
+        ScalarExpr Mapped(ScalarExpr whole) => MapOfRow(part => Taken(part, around, rows, round, node), whole);
 
         ScalarExpr Refused()
         {
@@ -283,7 +281,7 @@ internal sealed partial class PlanBinder
             ScalarExpr.Aggregation { expr.Value: var argument } when Stepped(argument) is not null => e,
             ScalarExpr.Aggregation { expr.Value: var argument } a => ScalarExpr.NewAggregation(a.kind, FSharpOption<ScalarExpr>.Some(replaced(argument, state)), a.isDistinct),
             _ when ReadsRowsItsOwnWay(e) => e,
-            _ => ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => OfArguments(part, replaced, state)), e),
+            _ => MapOfRow(part => OfArguments(part, replaced, state), e),
         };
     }
 }

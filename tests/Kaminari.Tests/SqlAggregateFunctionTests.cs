@@ -31,6 +31,8 @@ public sealed class SqlAggregateFunctionTests
     [InlineData("SELECT sum(x), sum(DISTINCT x), sum(x) FILTER (WHERE x IS NULL) FROM (VALUES (true), (false), (true), (NULL)) t(x)", "2|1|NULL")]
     [InlineData("SELECT count(DISTINCT (a, b)), count((a, b)) FROM (VALUES (1, 2), (1, 2), (NULL, 2), (NULL, NULL), (NULL, NULL)) t(a, b)", "3|5")]
     [InlineData($"SELECT max(x, 2), min(x, 2), max(x, 9), min(DISTINCT x % 2, 3) FROM {Few}", "[10, 4]|[1, 2]|[10, 4, 2, 1]|[0, 1]")]
+    [InlineData("SELECT max(list_median(l)), sum(DISTINCT list_entropy(l)), list(list_mad(l) ORDER BY list_median(l) DESC), count(*) FILTER (WHERE list_median(l) > 2) FROM (VALUES ([1, 2]), ([3, 3, 9]), (NULL)) t(l)", "3|1.9182958340544896|[0, 0.5, NULL]|1")]
+    [InlineData("SELECT x % 2, max(list_median([x, 9])), list_median(list(x)) FROM range(5) t(x) GROUP BY 1 ORDER BY 1", "0|6.5|2/1|6|2")]
     public void Of_a_group(string sql, string expected) => Assert.Equal(expected, SqlAnswers.Of(sql));
 
     private const string Keyed = "(VALUES (1, 'x', 1), (2, NULL, 5), (3, 'z', 3), (4, 'w', NULL)) t(i, a, b)";
