@@ -37,6 +37,7 @@ public sealed class DearTextTests(SqlFunctionTests.SqlData tables) : IClassFixtu
     [InlineData("AND", 2000)]
     [InlineData("CASE", 1000)]
     [InlineData("JOIN", 160)]
+    [InlineData("FROM", 60)]
     public void ThousandsOfParts(string of, int count)
     {
         string Repeated(Func<int, string> part) => DearTextTests.Repeated(count, part);
@@ -46,6 +47,8 @@ public sealed class DearTextTests(SqlFunctionTests.SqlData tables) : IClassFixtu
             "EXCEPT" => ($"SELECT 1 AS n{Repeated(static i => $" EXCEPT SELECT {i + 2}")}", 1, 1),
             "AND" => ($"SELECT n FROM (VALUES (1), (2), (13)) v(n) WHERE n > 0{Repeated(static i => $" AND n <> {i + 10}")} ORDER BY n", 1, 2),
             "CASE" => ($"SELECT CASE{Repeated(static i => $" WHEN n = {i} THEN {i + 1}")} END AS c FROM (VALUES (800), (1)) v(n) ORDER BY n", 2, 2),
+            // (Each query names the 200 columns of the one within.)
+            "FROM" => ($"{Repeated(static _ => $"SELECT n{DearTextTests.Repeated(200, static i => $", c{i}")} FROM (")}SELECT 5 AS n{DearTextTests.Repeated(200, static i => $", {i} AS c{i}")}{Repeated(static i => $") q{i} WHERE c{i} = {i}")}", 5, 1),
             _ => ($"WITH t(k) AS (VALUES (1), (3)) SELECT t0.k FROM t t0{Repeated(static i => $" JOIN t t{i + 1} ON t{i}.k = t{i + 1}.k")} ORDER BY 1", 1, 2),
         };
         // (Of a second or two; a Debug build among all the other tests took up to 9 for the CASE.)
@@ -55,6 +58,21 @@ public sealed class DearTextTests(SqlFunctionTests.SqlData tables) : IClassFixtu
             Assert.Equal(rows, found.Count);
             Assert.Equal(first, Convert.ToInt32(found[0][0]));
         });
+    }
+
+    /// <summary>Of many columns a name is looked for in an index: it finds what it finds among few.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(40)]
+    public void ManyColumns_GoByTheSameNamesAsFew(int more)
+    {
+        string rows = $"(SELECT 1 AS \"Ab\", 2 AS \"aB\", 3 AS shop_id, 4 AS Total{Repeated(more, static i => $", {i} AS c{i}")}) q";
+        Assert.Equal([2, 3, 3, 4], RecursiveQueryTests.Rows(tables.Catalog, $"SELECT \"aB\", SHOP_ID, q.ShopId, total FROM {rows}", 1)[0].Select(Convert.ToInt32));
+        Assert.Contains("ambiguous", Failure("ab"));
+        Assert.Contains("Did you mean Total?", Failure("totl"));
+        Assert.Contains("Unknown column", Failure("\"total\""));
+
+        string Failure(string name) => Assert.ThrowsAny<Exception>(() => RecursiveQueryTests.Rows(tables.Catalog, $"SELECT {name} FROM {rows}", 1)).Message;
     }
 
     /// <summary>

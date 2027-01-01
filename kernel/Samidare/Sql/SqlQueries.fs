@@ -43,6 +43,9 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     let mutable rebound = 0
     let mutable explained = 0
     let subqueries = SharedOnce<bool>()
+    let correlated = SharedOnce<bool>()
+    let numbers = Dictionary<SqlQuery, int>(HashIdentity.Reference)
+    let texts = Dictionary<string, int>()
     member _.Text = text
     member _.Zone = catalog.TimeZone
     member _.SupportsAssertions = supportsAssertions
@@ -72,7 +75,45 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     /// Whether a plan holds a subquery (LogicalPlanOps.containsSubqueries), each shared plan looked at once in the whole translation.
     member _.HoldsSubqueries(plan: LogicalPlan) : bool = LogicalPlanOps.containsSubqueriesKnown subqueries plan
 
-    /// Derived tables bound so far, by their text and the common table expressions in scope: a derived table written
+    /// Whether a plan reads a column of a query around it, each shared plan looked at once in the whole translation.
+    member _.ReadsOuter(plan: LogicalPlan) : bool =
+        let rec reads (plan: LogicalPlan) =
+            correlated.Of(plan, fun plan -> LogicalPlanOps.expressionsOf plan |> List.exists ScalarExprOps.containsOuterColumn || LogicalPlanOps.getInputs plan |> List.exists reads)
+        reads plan
+
+    /// The number of a query's text, one for all queries written alike. The derived tables in its FROM stand in the text by their own numbers: written out, a query
+    /// within queries would be written once more for each around it.
+    member this.NumberOf(query: SqlQuery) : int =
+        match numbers.TryGetValue query with
+        | true, number -> number
+        | _ ->
+            let rec table (t: SqlTableRef) =
+                Depth.check ()
+                match t with
+                // (A name no text can write.)
+                | SqlTableRef.Derived(q, alias, span) -> SqlTableRef.Table([ { Text = "\001" + string (this.NumberOf q); Quoted = false; Span = span } ], alias, span)
+                | SqlTableRef.Join(left, right, kind, condition, span) -> SqlTableRef.Join(table left, table right, kind, condition, span)
+                | SqlTableRef.Pivot(source, pivot, alias, span) -> SqlTableRef.Pivot(table source, pivot, alias, span)
+                | SqlTableRef.Unpivot(source, unpivot, alias, span) -> SqlTableRef.Unpivot(table source, unpivot, alias, span)
+                | other -> other
+            let rec body (b: SqlQueryBody) =
+                Depth.check ()
+                match b with
+                | SqlQueryBody.Select s -> SqlQueryBody.Select { s with From = s.From |> List.map table }
+                | SqlQueryBody.Nested q -> SqlQueryBody.Nested(numbered q)
+                | SqlQueryBody.SetOperation(op, all, left, right, span) -> SqlQueryBody.SetOperation(op, all, body left, body right, span)
+                | SqlQueryBody.Values _ -> b
+            and numbered (q: SqlQuery) = { q with With = q.With |> List.map (fun cte -> { cte with Query = numbered cte.Query }); Body = body q.Body }
+            let text = SqlFormat.query (numbered query)
+            let number =
+                match texts.TryGetValue text with
+                | true, number -> number
+                | _ -> texts.Count
+            texts.[text] <- number
+            numbers.[query] <- number
+            number
+
+    /// Derived tables bound so far, by the number of their text and the common table expressions in scope: a derived table written
     /// again is the same plan, shared as a common table expression is.
     member val DerivedTables = Dictionary<string, SqlBound * int>()
 
@@ -165,21 +206,21 @@ module internal SqlQueries =
     /// A plan of one row and no columns that matter (SELECT without FROM).
     let private oneRow = LogicalPlan.Project(LogicalPlan.Empty { Fields = [] }, [ "one", ScalarExpr.Aggregation(AggKind.Len, None, false) ])
 
-    let private relationColumns (relations: SqlRelation list) =
-        relations |> List.collect (fun r -> r.Columns |> List.map (fun c -> c.Internal)) |> Set.ofList
+    /// Whether an IR column holds one of the relations' columns.
+    let private holds (relations: SqlRelation list) (column: string) = relations |> List.exists (fun r -> SqlColumnIndex.Holds(r.Columns, column))
 
     /// Whether an expression reads only plain columns of this row (no subquery, no outer column, no other rows).
     let private rowLocal (e: ScalarExpr) =
         not (ScalarExprOps.containsOuterColumn e) && (ScalarExprOps.subqueries e).IsEmpty && not (ScalarExprOps.dependsOnOtherRows e)
 
     /// An equality conjunct between an expression over `left`'s columns and one over `right`'s: the two sides in that order.
-    let private equiKey (left: Set<string>) (right: Set<string>) (conjunct: ScalarExpr) =
+    let private equiKey (left: SqlRelation list) (right: SqlRelation list) (conjunct: ScalarExpr) =
         match conjunct with
         | ScalarExpr.Binary(BinaryOp.Eq, a, b) when rowLocal a && rowLocal b ->
             let ca, cb = ScalarExprOps.collectColumns a, ScalarExprOps.collectColumns b
             if ca.IsEmpty || cb.IsEmpty then None
-            elif Set.isSubset ca left && Set.isSubset cb right then Some(a, b)
-            elif Set.isSubset cb left && Set.isSubset ca right then Some(b, a)
+            elif Set.forall (holds left) ca && Set.forall (holds right) cb then Some(a, b)
+            elif Set.forall (holds left) cb && Set.forall (holds right) ca then Some(b, a)
             else None
         | _ -> None
 
@@ -238,7 +279,7 @@ module internal SqlQueries =
 
     /// An inequality conjunct between an expression over `left`'s columns and one over `right`'s: the two sides in that order, on which side of the
     /// left's value the right's lies, and whether they may be equal.
-    let private nearestKey (left: Set<string>) (right: Set<string>) (conjunct: ScalarExpr) =
+    let private nearestKey (left: SqlRelation list) (right: SqlRelation list) (conjunct: ScalarExpr) =
         match conjunct with
         | ScalarExpr.Binary((BinaryOp.Lt | BinaryOp.LtEq | BinaryOp.Gt | BinaryOp.GtEq) as op, a, b) ->
             let orEqual = (op = BinaryOp.LtEq || op = BinaryOp.GtEq)
@@ -483,9 +524,9 @@ module internal SqlQueries =
     /// nothing else, no column of the query around, nor a subquery of it that does (a correlation stays on top, where the Decorrelation pass pulls
     /// it up from; it does not pull through joins), and it cannot fail (one that may, a conversion, is evaluated only
     /// on the rows the joins keep: SEMANTICS.md, Rows a raising expression sees).
-    let private within (columns: Set<string>) (conjunct: ScalarExpr) =
+    let private within (relations: SqlRelation list) (conjunct: ScalarExpr) =
         let r = reads conjunct
-        not r.IsEmpty && Set.isSubset r columns && not (LogicalPlanOps.expressionReadsEnclosingRow conjunct) && not (ScalarExprOps.raises conjunct)
+        not r.IsEmpty && Set.forall (holds relations) r && not (LogicalPlanOps.expressionReadsEnclosingRow conjunct) && not (ScalarExprOps.raises conjunct)
 
     /// The plan with copies of a common table expression's plan for the references whose filters select branches of
     /// a UNION ALL in it.
@@ -1174,11 +1215,7 @@ module internal SqlQueries =
             // A derived table written twice (TPC-DS Q65's sa and sc) is bound once and shared, under fresh names the
             // second time; one written once is unshared again (`unshareSingle`). Not one that reads the query around
             // or holds a subquery, as common table expressions.
-            let key = String.Join("|", SqlFormat.query query :: (env.Ctes |> List.map (fun (_, _, id) -> string id)))
-            let readsOuter (plan: LogicalPlan) =
-                plan
-                |> LogicalPlanOps.sharedOnce (fun reads p ->
-                    LogicalPlanOps.expressionsOf p |> List.exists ScalarExprOps.containsOuterColumn || LogicalPlanOps.getInputs p |> List.exists reads)
+            let key = String.Join("|", t.NumberOf query :: (env.Ctes |> List.map (fun (_, _, id) -> id)))
             let bound =
                 match t.DerivedTables.TryGetValue key with
                 | true, (first, id) ->
@@ -1191,7 +1228,7 @@ module internal SqlQueries =
                     { first with Plan = plan; Columns = fresh }
                 | _ ->
                     let bound = bindQuery t env query
-                    if t.HoldsSubqueries bound.Plan || readsOuter bound.Plan then
+                    if t.HoldsSubqueries bound.Plan || t.ReadsOuter bound.Plan then
                         bound
                     else
                         let id = t.NextShared()
@@ -1447,11 +1484,10 @@ module internal SqlQueries =
     /// A semi or anti join takes any condition. An ASOF join takes, beside its equalities, one inequality between the two sides, and conditions of
     /// one side alone, which are asked before the nearest row is looked for.
     and private onJoin (t: SqlTranslation) (kind: SqlJoinKind) (lp: LogicalPlan, lr: SqlRelation list) (rp: LogicalPlan, rr: SqlRelation list) (conjuncts: ScalarExpr list) (span: SqlSpan) : LogicalPlan =
-        let lCols, rCols = relationColumns lr, relationColumns rr
-        let classified = conjuncts |> List.map (fun c -> c, equiKey lCols rCols c)
+        let classified = conjuncts |> List.map (fun c -> c, equiKey lr rr c)
         let keys = classified |> List.choose snd
         let rest = classified |> List.filter (fun (_, k) -> k.IsNone) |> List.map fst
-        let readsOnly (side: Set<string>) (e: ScalarExpr) = rowLocal e && Set.isSubset (ScalarExprOps.collectColumns e) side
+        let readsOnly (side: SqlRelation list) (e: ScalarExpr) = rowLocal e && Set.forall (holds side) (ScalarExprOps.collectColumns e)
         match kind with
         | SqlJoinKind.Inner
         | SqlJoinKind.Cross ->
@@ -1460,9 +1496,9 @@ module internal SqlQueries =
         | SqlJoinKind.Left
         | SqlJoinKind.Right ->
             let innerPlan = if kind = SqlJoinKind.Left then rp else lp
-            let innerCols, keptCols = if kind = SqlJoinKind.Left then rCols, lCols else lCols, rCols
-            let ofInner, others = rest |> List.partition (readsOnly innerCols)
-            if keys.IsEmpty || others |> List.exists (readsOnly keptCols >> not) then
+            let innerSide, keptSide = if kind = SqlJoinKind.Left then rr, lr else lr, rr
+            let ofInner, others = rest |> List.partition (readsOnly innerSide)
+            if keys.IsEmpty || others |> List.exists (readsOnly keptSide >> not) then
                 let kept = if kind = SqlJoinKind.Left then lp else rp
                 metByNumber t false kept (if ofInner.IsEmpty then innerPlan else LogicalPlan.Filter(innerPlan, conjoin ofInner)) (if kind = SqlJoinKind.Left then keys else keys |> List.map (fun (a, b) -> b, a)) others
             else
@@ -1475,7 +1511,7 @@ module internal SqlQueries =
             join (if kind = SqlJoinKind.Left then lp else rp) innerPlan keys JoinKind.Left
         | SqlJoinKind.Semi
         | SqlJoinKind.Anti ->
-            let ofRight, others = rest |> List.partition (readsOnly rCols)
+            let ofRight, others = rest |> List.partition (readsOnly rr)
             if not keys.IsEmpty && others.IsEmpty then semiJoin kind lp (if ofRight.IsEmpty then rp else LogicalPlan.Filter(rp, conjoin ofRight)) keys
             else
                 // By any other condition: EXISTS over the right's rows, which reads the left's as its outer row.
@@ -1484,16 +1520,16 @@ module internal SqlQueries =
                 let exists = ScalarExpr.Subquery(scope, LogicalPlan.Filter(rp, test), SubqueryKind.Exists)
                 LogicalPlan.Filter(lp, (if kind = SqlJoinKind.Semi then exists else ScalarExpr.Unary(UnaryOp.Not, exists)))
         | SqlJoinKind.Full ->
-            let ofLeft, others = rest |> List.partition (readsOnly lCols)
-            let ofRight, others = others |> List.partition (readsOnly rCols)
+            let ofLeft, others = rest |> List.partition (readsOnly lr)
+            let ofRight, others = others |> List.partition (readsOnly rr)
             match keys with
             | (l, r) :: more when others.IsEmpty -> join lp rp ((onlyWhere ofLeft l, onlyWhere ofRight r) :: more) JoinKind.Full
             | _ -> metByNumber t true lp rp keys rest
         | SqlJoinKind.AsOf how ->
-            let nearest, others = rest |> List.partition (fun c -> (nearestKey lCols rCols c).IsSome)
-            let ofRight, others = others |> List.partition (readsOnly rCols)
-            let ofLeft, others = others |> List.partition (readsOnly lCols)
-            match nearest |> List.choose (nearestKey lCols rCols) with
+            let nearest, others = rest |> List.partition (fun c -> (nearestKey lr rr c).IsSome)
+            let ofRight, others = others |> List.partition (readsOnly rr)
+            let ofLeft, others = others |> List.partition (readsOnly lr)
+            match nearest |> List.choose (nearestKey lr rr) with
             | [] ->
                 fail t span "An ASOF JOIN needs an inequality between its two sides: the row that comes nearest by it is taken" (Some "As in ON t.symbol = q.symbol AND t.at >= q.at, each side of it over one of the tables.")
             | _ :: _ :: _ as several ->
@@ -1972,10 +2008,10 @@ module internal SqlQueries =
         Depth.check ()
         match node with
         | FromNode.Leaf(plan, rs) ->
-            let mine, rest = outside |> List.partition (within (relationColumns rs))
+            let mine, rest = outside |> List.partition (within rs)
             (if mine.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin mine)), rest
         | FromNode.Group(items, conditions) ->
-            let mine, rest = outside |> List.partition (within (relationColumns (relationsOf node)))
+            let mine, rest = outside |> List.partition (within (relationsOf node))
             let all = conditions @ mine
             // Each item takes the conditions it alone reads; the rest join or filter the items. A subquery is not joined
             // to the item with the most rows (the fact table) before the other items reduce it: a semi or anti join on
@@ -1992,10 +2028,10 @@ module internal SqlQueries =
                         | FromNode.Lateral(left, _, plan, _, _) -> plan :: leaves left
                         | FromNode.Unnest(left, _, _) -> leaves left
                     items |> List.mapi (fun i item -> i, leaves item |> List.map t.EstimatedRows |> List.fold max 0L) |> List.maxBy snd |> fst
-            let columnsOf = lazy (items |> List.map (relationsOf >> relationColumns)) // once, not for each condition
+            let relationsOfItems = lazy (items |> List.map relationsOf) // once, not for each condition
             let owner (c: ScalarExpr) =
-                columnsOf.Value
-                |> List.tryFindIndex (fun columns -> within columns c)
+                relationsOfItems.Value
+                |> List.tryFindIndex (fun relations -> within relations c)
                 |> Option.filter (fun i -> i <> largest || (ScalarExprOps.subqueries c).IsEmpty)
             let owned = all |> List.map (fun c -> c, owner c)
             let built, leftovers =
@@ -2018,21 +2054,21 @@ module internal SqlQueries =
                 | _ -> None // (of an ASOF JOIN fewer right rows would be other matches)
             let mine, rest =
                 match preserved with
-                | Some side -> outside |> List.partition (within (relationColumns (relationsOf side)))
+                | Some side -> outside |> List.partition (within (relationsOf side))
                 | None -> [], outside
             let side (n: FromNode) =
                 let plan, left = build t n (if preserved |> Option.exists (fun p -> obj.ReferenceEquals(p, n)) then mine else [])
                 (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), relationsOf n
             onJoin t kind (side l) (side r) (FilterShapes.conjuncts on) span, rest
         | FromNode.Lateral(left, scope, plan, _, keepsUnmatched) ->
-            let mine, rest = outside |> List.partition (within (relationColumns (relationsOf left)))
+            let mine, rest = outside |> List.partition (within (relationsOf left))
             let rows, unused = build t left mine
             LogicalPlan.Lateral((if unused.IsEmpty then rows else LogicalPlan.Filter(rows, conjoin unused)), scope, plan, keepsUnmatched, None), rest
         // What reads the rows alone filters them before their lists are taken apart (and joins them: a comma list's WHERE);
         // what reads the items filters the items.
         | FromNode.Unnest(left, explode, _) ->
-            let ofRows, others = outside |> List.partition (within (relationColumns (relationsOf left)))
-            let ofItems, rest = others |> List.partition (within (relationColumns (relationsOf node)))
+            let ofRows, others = outside |> List.partition (within (relationsOf left))
+            let ofItems, rest = others |> List.partition (within (relationsOf node))
             let filtered plan conjuncts = if List.isEmpty conjuncts then plan else LogicalPlan.Filter(plan, conjoin conjuncts)
             filtered (explode (build t left ofRows ||> filtered)) ofItems, rest
 
@@ -2051,13 +2087,12 @@ module internal SqlQueries =
         | [] -> oneRow, conjuncts
         | (first, firstRelations) :: others ->
             let mutable plan = first
-            let mutable columns = relationColumns firstRelations
+            let mutable joined = firstRelations
             let mutable remaining = others
             let mutable pending = conjuncts
             while not remaining.IsEmpty do
                 let keysWith (relations: SqlRelation list) =
-                    let candidate = relationColumns relations
-                    pending |> List.choose (fun c -> equiKey columns candidate c |> Option.map (fun k -> c, k))
+                    pending |> List.choose (fun c -> equiKey joined relations c |> Option.map (fun k -> c, k))
                 let next =
                     remaining
                     |> List.tryPick (fun (p, rs) ->
@@ -2067,14 +2102,14 @@ module internal SqlQueries =
                 match next with
                 | Some(p, rs, keys) ->
                     plan <- join plan p (keys |> List.map snd) JoinKind.Inner
-                    columns <- Set.union columns (relationColumns rs)
+                    joined <- joined @ rs
                     let used = keys |> List.map fst
                     pending <- pending |> List.filter (fun c -> not (used |> List.exists (fun u -> obj.ReferenceEquals(u, c))))
                     remaining <- remaining |> List.filter (fun (q, _) -> not (obj.ReferenceEquals(q, p)))
                 | None ->
                     let p, rs = remaining.Head
                     plan <- LogicalPlan.Join(plan, p, [], [], JoinKind.Cross, None, JoinKeyCoalescing.KeepBoth, false, true)
-                    columns <- Set.union columns (relationColumns rs)
+                    joined <- joined @ rs
                     remaining <- remaining.Tail
             plan, pending
 

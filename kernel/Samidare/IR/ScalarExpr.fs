@@ -455,20 +455,20 @@ module ScalarExprOps =
 
     /// Whether `exprs` with the columns of `definitions` written into them are so many times as large as both apart that they are better left as they are: queries within
     /// queries that each read a column twice are twice as large a level when put into one. (Never of a few thousand nodes.)
-    let growsTooLarge (definitions: Map<string, ScalarExpr>) (exprs: ScalarExpr list) : bool =
-        let own = exprs |> List.sumBy sizeOf
-        let defined = definitions |> Map.toList |> List.map (fun (name, e) -> name, sizeOf e)
-        let apart = own + List.sumBy snd defined
-        let greatest = defined |> List.fold (fun most (_, size) -> max most size) 0L
-        if own * greatest <= 5_000L then false
-        else
-            let sizes = Map.ofList defined
-            let rec written (e: ScalarExpr) : int64 =
-                match e with
-                | ScalarExpr.Column c -> sizes |> Map.tryFind c |> Option.defaultValue 1L
-                | _ -> 1L + (children e |> List.sumBy written)
-            let together = exprs |> List.sumBy written
-            together > 5_000L && together > 3L * apart
+    /// (The definitions are gone through once, however many `exprs` are then asked about.)
+    let growsTooLarge (definitions: Map<string, ScalarExpr>) : ScalarExpr list -> bool =
+        let defined = definitions |> Map.fold (fun all _ e -> all + sizeOf e) 0L
+        let greatest = definitions |> Map.fold (fun most _ e -> max most (sizeOf e)) 0L
+        fun exprs ->
+            let own = exprs |> List.sumBy sizeOf
+            if own * greatest <= 5_000L then false
+            else
+                let rec written (e: ScalarExpr) : int64 =
+                    match e with
+                    | ScalarExpr.Column c -> definitions |> Map.tryFind c |> Option.map sizeOf |> Option.defaultValue 1L
+                    | _ -> 1L + (children e |> List.sumBy written)
+                let together = exprs |> List.sumBy written
+                together > 5_000L && together > 3L * (own + defined)
 
     /// Whether an expression aggregates the rows of its node: it holds an aggregate, not one of a window, which gives each
     /// row a value over the window's rows, nor one of a subquery.

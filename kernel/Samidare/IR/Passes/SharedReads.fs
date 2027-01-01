@@ -98,12 +98,15 @@ module internal SharedReads =
                 | _ -> id
             [ left, asked; right, { asked with Columns = beside asked.Columns; Keys = beside asked.Keys } ]
         | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, _, _, _) ->
-            let ofLeft, ofRight = columnsOf left, columnsOf right
+            let ofLeft = (SchemaInference.inferPlanSchema left).Contains
             let leftKeys = readBy leftOn
             // (A column of the right's whose name the left has too comes out with the suffix.)
-            let rightColumns = ofRight |> Set.filter (fun c -> asked.Columns.Contains(if ofLeft.Contains c then c + defaultArg suffix "" else c))
+            let rightColumns =
+                (SchemaInference.inferPlanSchema right).ColumnNames
+                |> List.filter (fun c -> asked.Columns.Contains(if ofLeft c then c + defaultArg suffix "" else c))
+                |> Set.ofList
             let left' =
-                let mine = { asked with Columns = Set.intersect asked.Columns ofLeft + leftKeys; Keys = Set.intersect asked.Keys ofLeft }
+                let mine = { asked with Columns = Set.filter ofLeft asked.Columns + leftKeys; Keys = Set.filter ofLeft asked.Keys }
                 match how with
                 | JoinKind.Inner
                 | JoinKind.Semi ->

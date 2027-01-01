@@ -1,6 +1,8 @@
 namespace Kaminari.Samidare.Sql
 
 open System
+open System.Collections.Generic
+open System.Runtime.CompilerServices
 open Kaminari.Samidare.IR
 
 /// A value a function of the catalog takes.
@@ -95,6 +97,53 @@ type internal SqlColumn =
       /// Whether an unqualified name reaches it (false for a USING key's second occurrence).
       Unqualified: bool }
 
+/// A relation's columns by their names: every name of a query is looked for among them, so of many an index is made, once for a list of columns.
+type internal SqlColumnIndex private (columns: SqlColumn list) =
+    /// The columns looked through one by one before an index is worth it.
+    static let fewColumns = 16
+    static let known = ConditionalWeakTable<obj, SqlColumnIndex>()
+    static let make = ConditionalWeakTable<obj, SqlColumnIndex>.CreateValueCallback(fun columns -> SqlColumnIndex(unbox<SqlColumn list> columns))
+    static let rec isMoreThan (most: int) (columns: SqlColumn list) =
+        match columns with
+        | [] -> false
+        | _ :: rest -> most = 0 || isMoreThan (most - 1) rest
+
+    let by (comparer: IEqualityComparer<string>) =
+        lazy
+            (let found = Dictionary<string, ResizeArray<SqlColumn>>(comparer)
+             for column in columns do
+                 match found.TryGetValue column.Name with
+                 | true, those -> those.Add column
+                 | _ -> found.[column.Name] <- ResizeArray [ column ]
+             found)
+
+    let ignoringCase = by StringComparer.OrdinalIgnoreCase
+    let alike = by Kaminari.Sazanami.Arrow.TypeSystem.ArrowNames.Alike
+    let held = lazy (columns |> Seq.map _.Internal |> HashSet)
+
+    member private _.IgnoringCase: Dictionary<string, ResizeArray<SqlColumn>> = ignoringCase.Value
+    member private _.Alike: Dictionary<string, ResizeArray<SqlColumn>> = alike.Value
+    member private _.Held: HashSet<string> = held.Value
+
+    static member private Of(columns: SqlColumn list) : SqlColumnIndex = known.GetValue(box columns, make)
+
+    /// The columns `isNamed` says have a name, in order: `isAlike` of it but for case and underscores, else but for case.
+    static member Named(columns: SqlColumn list, name: string, isAlike: bool, isNamed: string -> bool) : SqlColumn list =
+        if isMoreThan fewColumns columns then
+            let index: SqlColumnIndex = SqlColumnIndex.Of columns
+            match (if isAlike then index.Alike else index.IgnoringCase).TryGetValue name with
+            | true, those -> [ for c in those do if isNamed c.Name then c ]
+            | _ -> []
+        else
+            columns |> List.filter (fun c -> isNamed c.Name)
+
+    /// Whether an IR column holds one of the columns.
+    static member Holds(columns: SqlColumn list, column: string) : bool =
+        if isMoreThan fewColumns columns then
+            let index: SqlColumnIndex = SqlColumnIndex.Of columns
+            index.Held.Contains column
+        else columns |> List.exists (fun c -> c.Internal = column)
+
 /// A FROM item as names see it: its name (the alias, or the table's name; None for a derived table without an alias)
 /// and its columns.
 type internal SqlRelation =
@@ -119,7 +168,7 @@ type internal SqlResolution =
     | Found of SqlColumn * outer: int list * fields: SqlIdentifier list
     | Ambiguous of candidates: string list
     /// No such column: the names that were in reach (for a suggestion), or no such table qualifier.
-    | NotFound of inReach: string list
+    | NotFound of inReach: Lazy<string list>
     | NoRelation of qualifier: string
     /// The name before the last is no table but a column, which has no such field (`column` holds a struct, or another value).
     | NoField of column: SqlColumn * field: SqlIdentifier
@@ -146,29 +195,33 @@ module internal SqlNames =
     let private isAlike (written: SqlIdentifier) (defined: string) =
         not written.Quoted && Kaminari.Sazanami.Arrow.TypeSystem.ArrowNames.AreAlike(written.Text, defined)
 
-    /// A name's column, columns told by `names`.
-    let rec private resolveIn (names: SqlIdentifier -> string -> bool) (scope: SqlScope) (name: SqlName) (outer: int list) : SqlResolution =
+    /// The columns of a relation that have a name as written; `alike`: that it is but for case and underscores.
+    let private named (alike: bool) (written: SqlIdentifier) (columns: SqlColumn list) =
+        SqlColumnIndex.Named(columns, written.Text, alike, (if alike then isAlike written else matches written))
+
+    /// A name's column, columns told by `named`.
+    let rec private resolveIn (alike: bool) (scope: SqlScope) (name: SqlName) (outer: int list) : SqlResolution =
         let ofColumn (column: SqlIdentifier) (fields: SqlIdentifier list) =
             let hits =
                 [ for relation in scope.Relations do
-                      for c in relation.Columns do
-                          if c.Unqualified && names column c.Name then relation, c ]
+                      for c in named alike column relation.Columns do
+                          if c.Unqualified then relation, c ]
             match hits with
             | [ _, c ] -> SqlResolution.Found(c, outer, fields)
             | [] ->
               // (No two tables of a FROM have one name.)
               match scope.Relations |> List.tryFind (fun r -> r.IsItem && r.Columns.Head.Unqualified && matches column r.Name.Value.Text) with
               | Some item -> SqlResolution.Found(item.Columns.Head, outer, fields)
-              | None -> SqlResolution.NotFound [ for r in scope.Relations do for c in r.Columns do if c.Unqualified then c.Name ]
+              | None -> SqlResolution.NotFound(lazy [ for r in scope.Relations do for c in r.Columns do if c.Unqualified then c.Name ])
             | many -> SqlResolution.Ambiguous(many |> List.map (fun (r, c) -> qualified r c))
         let ofRelation (qualifier: SqlIdentifier) (column: SqlIdentifier) (fields: SqlIdentifier list) =
             let relations = scope.Relations |> List.filter (fun r -> r.Name |> Option.exists (fun n -> matches qualifier n.Text))
             match relations with
             | [] -> SqlResolution.NoRelation qualifier.Text
             | [ relation ] ->
-                match relation.Columns |> List.filter (fun c -> names column c.Name) with
+                match named alike column relation.Columns with
                 | [ c ] -> SqlResolution.Found(c, outer, fields)
-                | [] -> SqlResolution.NotFound(relation.Columns |> List.map (fun c -> c.Name))
+                | [] -> SqlResolution.NotFound(lazy (relation.Columns |> List.map _.Name))
                 | many -> SqlResolution.Ambiguous(many |> List.map (qualified relation))
             | many -> SqlResolution.Ambiguous(many |> List.map (fun r -> r.Name.Value.Text + "." + column.Text))
         // What a name leads to where the first field it reads is one of the column's.
@@ -178,7 +231,7 @@ module internal SqlNames =
             | _ -> found
         let local =
             match name with
-            | [] -> SqlResolution.NotFound []
+            | [] -> SqlResolution.NotFound(lazy [])
             | [ column ] -> ofColumn column []
             // `x.a`: the column a of the table x, else the field a of the column x.
             | first :: second :: rest ->
@@ -192,14 +245,14 @@ module internal SqlNames =
                     | field -> field
         match local, scope.Outer with
         | (SqlResolution.NotFound _ | SqlResolution.NoRelation _ | SqlResolution.NoField _), Some(parent, subquery) ->
-            match resolveIn names parent name (outer @ [ subquery ]) with
+            match resolveIn alike parent name (outer @ [ subquery ]) with
             | SqlResolution.Found _ as found -> found
             | SqlResolution.Ambiguous _ as ambiguous -> ambiguous
             | _ -> local
         | _ -> local
 
     /// Resolves a column name in a scope, then in the scopes around it.
-    let resolve (scope: SqlScope) (name: SqlName) = resolveIn matches scope name []
+    let resolve (scope: SqlScope) (name: SqlName) = resolveIn false scope name []
 
     /// `resolve`, and for a name that finds nothing so, in no scope, the one column it is but for underscores. A SELECT item of the very name comes
     /// before such a column: whoever looks for one asks `resolve` first.
@@ -208,7 +261,7 @@ module internal SqlNames =
         | SqlResolution.Found _
         | SqlResolution.Ambiguous _ as known -> known
         | unknown ->
-            match resolveIn isAlike scope name [] with
+            match resolveIn true scope name [] with
             | SqlResolution.Found _ as found -> found
             | _ -> unknown
 

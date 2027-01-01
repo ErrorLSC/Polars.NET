@@ -1,6 +1,7 @@
 namespace Kaminari.Samidare.IR.Passes
 
 open System.Collections.Generic
+open System.Runtime.CompilerServices
 open Kaminari.Samidare.IR
 
 /// Relational optimization pass that pushes Filter predicates down through
@@ -28,9 +29,9 @@ module internal PredicatePushdown =
             || ScalarExprOps.dependsOnOtherRows expr
         )
 
-    /// A predicate over the `allowed` columns that holds wherever `pred` does, as strong as its AND / OR shape gives:
+    /// A predicate over the columns `allowed` says yes to that holds wherever `pred` does, as strong as its AND / OR shape gives:
     /// `(k = 1 AND sum > 0) OR k = 2` implies `k = 1 OR k = 2`. None when a branch of an OR has no part over them.
-    let rec private impliedOn (allowed: Set<string>) (pred: ScalarExpr) : ScalarExpr option =
+    let rec private impliedOn (allowed: string -> bool) (pred: ScalarExpr) : ScalarExpr option =
         match pred with
         | ScalarExpr.Binary(BinaryOp.Or, _, _) ->
             // (All branches at once: taken two and two, those of each would be told apart again at every OR above them.)
@@ -45,13 +46,13 @@ module internal PredicatePushdown =
             | None, None -> None
         | _ ->
             let columns = ScalarExprOps.collectColumns pred
-            if not columns.IsEmpty && Set.isSubset columns allowed && isRowLocal pred then Some pred else None
+            if not columns.IsEmpty && Set.forall allowed columns && isRowLocal pred then Some pred else None
 
     /// The conjuncts of a predicate, with the tests every branch of a disjunction makes on their own.
     let private factored (pred: ScalarExpr) = splitConjuncts pred |> FilterShapes.factorDisjunctions
 
     /// What a row-local predicate over a projection's columns is beneath it; None where it stays above.
-    let private throughProjection (projs: (string * ScalarExpr) list) : ScalarExpr -> ScalarExpr option =
+    let private beneathProjection (projs: (string * ScalarExpr) list) : ScalarExpr -> ScalarExpr option =
         // σ_p(π_rank(R)) ≠ π_rank(σ_p(R)): a projection whose values depend on other rows sees a
         // different input once the filter moves below it.
         if projs |> List.exists (snd >> ScalarExprOps.dependsOnOtherRows) then
@@ -61,17 +62,24 @@ module internal PredicatePushdown =
             // Beneath it, a predicate of one of these would call back for a value the projection calls back for as well: twice the work, and
             // another value where the method does not give the same one again.
             let callbacks = projs |> List.filter (snd >> ScalarExprOps.containsCallback) |> List.map fst |> Set.ofList
+            let growsTooLarge = ScalarExprOps.growsTooLarge projMap
             let holdsMore expr = ScalarExprOps.containsAggregation expr || ScalarExprOps.containsWindow expr || ScalarExprOps.containsSubquery expr
             fun pred ->
                 let refCols = ScalarExprOps.collectColumns pred
                 if holdsMore pred
                    || refCols |> Set.exists callbacks.Contains
                    || refCols |> Set.exists (projMap.ContainsKey >> not)
-                   || ScalarExprOps.growsTooLarge projMap [ pred ] then
+                   || growsTooLarge [ pred ] then
                     None
                 else
                     let beneath = ScalarExprOps.substitute (fun col -> projMap.TryFind col) pred
                     if holdsMore beneath then None else Some beneath
+
+    let private projections = ConditionalWeakTable<obj, ScalarExpr -> ScalarExpr option>()
+    let private lookInto = ConditionalWeakTable<obj, ScalarExpr -> ScalarExpr option>.CreateValueCallback(fun projs -> beneathProjection (unbox<(string * ScalarExpr) list> projs))
+
+    /// `beneathProjection`, the projection looked into once: each predicate of each query around a wide one passes it on its own.
+    let private throughProjection (projs: (string * ScalarExpr) list) : ScalarExpr -> ScalarExpr option = projections.GetValue(box projs, lookInto)
 
     /// Attempts to push a single conjunct predicate down into a target plan.
     let rec pushdownConjunct (pred: ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
@@ -112,10 +120,9 @@ module internal PredicatePushdown =
 
             // 4. Pushdown through Join
             | LogicalPlan.Join(left, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered) ->
-                let leftSchema = SchemaInference.inferPlanSchema left
-                let leftCols = leftSchema.ColumnNames |> Set.ofList
-                let rightSchema = SchemaInference.inferPlanSchema right
-                let rightCols = rightSchema.ColumnNames |> Set.ofList
+                let ofLeft = (SchemaInference.inferPlanSchema left).Contains
+                let ofRight = (SchemaInference.inferPlanSchema right).Contains
+                let ofRightAlone column = ofRight column && not (ofLeft column)
 
                 // A predicate over both sides stays above; what it implies about one side alone filters that side:
                 // `(l.n = 1 AND r.n = 2) OR (l.n = 2 AND r.n = 1)` keeps of the left the rows with `l.n = 1 OR l.n = 2`.
@@ -132,31 +139,31 @@ module internal PredicatePushdown =
                 match how with
                 | JoinKind.Inner
                 | JoinKind.Cross ->
-                    if not refCols.IsEmpty && Set.isSubset refCols leftCols then
+                    if not refCols.IsEmpty && Set.forall ofLeft refCols then
                         let pushedLeft = pushdownConjunct pred left
                         LogicalPlan.Join(pushedLeft, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
-                    elif not refCols.IsEmpty && Set.isSubset refCols rightCols && (Set.intersect refCols leftCols).IsEmpty then
+                    elif not refCols.IsEmpty && Set.forall ofRightAlone refCols then
                         let pushedRight = pushdownConjunct pred right
                         LogicalPlan.Join(left, pushedRight, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
                     else
-                        withImplied (impliedOn leftCols pred) (impliedOn (Set.difference rightCols leftCols) pred)
+                        withImplied (impliedOn ofLeft pred) (impliedOn ofRightAlone pred)
 
                 // The result is left rows only (Semi, Anti), or every left row at least once (Left).
                 | JoinKind.Left
                 | JoinKind.Semi
                 | JoinKind.Anti ->
-                    if not refCols.IsEmpty && Set.isSubset refCols leftCols then
+                    if not refCols.IsEmpty && Set.forall ofLeft refCols then
                         let pushedLeft = pushdownConjunct pred left
                         LogicalPlan.Join(pushedLeft, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
                     else
-                        withImplied (impliedOn leftCols pred) None
+                        withImplied (impliedOn ofLeft pred) None
 
                 | _ ->
                     LogicalPlan.Filter(plan, pred)
 
             // 4b. Into the left side of an as-of join, whose rows each find their match alone. (Fewer right rows would be other matches.)
             | LogicalPlan.JoinAsOf(left, right, ({ How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) } as spec)) when
-                not refCols.IsEmpty && Set.isSubset refCols (Set.ofList (SchemaInference.inferPlanSchema left).ColumnNames)
+                not refCols.IsEmpty && Set.forall (SchemaInference.inferPlanSchema left).Contains refCols
                 ->
                 LogicalPlan.JoinAsOf(pushdownConjunct pred left, right, spec)
 
@@ -219,7 +226,7 @@ module internal PredicatePushdown =
                 else
                     // A disjunction whose every branch tests keys (beside aggregates) still drops whole groups by
                     // what it implies about the keys; the predicate itself stays above.
-                    match impliedOn (keyExprs |> Map.keys |> Set.ofSeq) pred with
+                    match impliedOn keyExprs.ContainsKey pred with
                     | Some keyPred ->
                         let filtered = factored keyPred |> List.fold (fun plan p -> pushdownConjunct (onInput p) plan) input
                         LogicalPlan.Filter(LogicalPlan.GroupBy(filtered, keys, aggs, having, maintainOrder), pred)
@@ -260,29 +267,29 @@ module internal PredicatePushdown =
                     | pushed when obj.ReferenceEquals(pushed, input) -> plan
                     | pushed -> LogicalPlan.Project(pushed, projs))))
         | LogicalPlan.Join(left, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered) when not how.IsFull ->
-            let leftCols = (SchemaInference.inferPlanSchema left).ColumnNames |> Set.ofList
-            let rightCols = (SchemaInference.inferPlanSchema right).ColumnNames |> Set.ofList
-            let ofRightAlone = lazy (Set.difference rightCols leftCols)
+            let ofLeft = (SchemaInference.inferPlanSchema left).Contains
+            let ofRight = (SchemaInference.inferPlanSchema right).Contains
+            let ofRightAlone column = ofRight column && not (ofLeft column)
             let isInner = how.IsInner || how.IsCross
             ValueSome(struct (
                 (fun pred ->
                     let refCols = ScalarExprOps.collectColumns pred
                     if refCols.IsEmpty then Way.Asked
-                    elif Set.isSubset refCols leftCols then Way.Into(0, pred)
-                    elif isInner && Set.isSubset refCols rightCols && (Set.intersect refCols leftCols).IsEmpty then Way.Into(1, pred)
+                    elif Set.forall ofLeft refCols then Way.Into(0, pred)
+                    elif isInner && Set.forall ofRightAlone refCols then Way.Into(1, pred)
                     // One over both sides stays above; what it implies of one goes on into that.
-                    elif (impliedOn leftCols pred).IsSome || isInner && (impliedOn ofRightAlone.Value pred).IsSome then Way.Asked
+                    elif (impliedOn ofLeft pred).IsSome || isInner && (impliedOn ofRightAlone pred).IsSome then Way.Asked
                     else Way.Above),
                 (fun push into ->
                     let l, r = push into.[0] left, push into.[1] right
                     if obj.ReferenceEquals(l, left) && obj.ReferenceEquals(r, right) then plan
                     else LogicalPlan.Join(l, r, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered))))
         | LogicalPlan.JoinAsOf(left, right, ({ How = (AsofKind.Inner | AsofKind.Left | AsofKind.Semi | AsofKind.Anti) } as spec)) ->
-            let leftCols = (SchemaInference.inferPlanSchema left).ColumnNames |> Set.ofList
+            let ofLeft = (SchemaInference.inferPlanSchema left).Contains
             ValueSome(struct (
                 (fun pred ->
                     let refCols = ScalarExprOps.collectColumns pred
-                    if not refCols.IsEmpty && Set.isSubset refCols leftCols then Way.Into(0, pred) else Way.Above),
+                    if not refCols.IsEmpty && Set.forall ofLeft refCols then Way.Into(0, pred) else Way.Above),
                 (fun push into ->
                     match push into.[0] left with
                     | pushed when obj.ReferenceEquals(pushed, left) -> plan

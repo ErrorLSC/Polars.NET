@@ -360,10 +360,10 @@ module internal SemiJoinReduction =
 
             | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, joinOrdered) ->
                 let rebuild l r = LogicalPlan.Join(l, r, leftOn, rightOn, how, suffix, coalescing, nullsEqual, joinOrdered)
-                let leftHas = (SchemaInference.inferPlanSchema left).ColumnNames |> List.contains key
+                let leftHas = (SchemaInference.inferPlanSchema left).Contains key
                 match how with
                 | JoinKind.Inner ->
-                    let rightHas = not leftHas && ((SchemaInference.inferPlanSchema right).ColumnNames |> List.contains key)
+                    let rightHas = not leftHas && (SchemaInference.inferPlanSchema right).Contains key
                     // The same value on the other side: only join keys that reject nulls say so for every kept row.
                     let partner (ownKeys: ScalarExpr list) (otherKeys: ScalarExpr list) =
                         if nullsEqual then

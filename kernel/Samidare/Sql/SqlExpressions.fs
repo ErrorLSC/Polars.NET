@@ -1771,7 +1771,7 @@ module internal SqlExpressions =
         | SqlResolution.NotFound _ when isClock name -> clock binder (name.Head.Text.ToLowerInvariant())
         | SqlResolution.NotFound inReach ->
             let last = (List.last name).Text
-            let hint = SqlNames.suggest last inReach |> Option.map (fun n -> $"Did you mean {n}?")
+            let hint = SqlNames.suggest last inReach.Value |> Option.map (fun n -> $"Did you mean {n}?")
             fail binder span $"Unknown column {shown}" hint
 
     /// A value as text, for || and concat (a number or a date as its SQL text).

@@ -40,6 +40,24 @@ internal static class ArrowNames
         }
     }
 
+    /// <summary>Names told apart as <see cref="AreAlike"/> does, for a dictionary of them.</summary>
+    public static IEqualityComparer<string> Alike { get; } = new AlikeComparer();
+
+    private sealed class AlikeComparer : IEqualityComparer<string>
+    {
+        public bool Equals(string? a, string? b) => a is null || b is null ? a == b : AreAlike(a, b);
+
+        public int GetHashCode(string name)
+        {
+            HashCode hash = new();
+            foreach (char c in name)
+            {
+                if (c != '_') hash.Add(char.ToUpperInvariant(c));
+            }
+            return hash.ToHashCode();
+        }
+    }
+
     /// <summary>
     /// For each source name, the target it matches (-1: none): the target of the same name; else the only target equal
     /// to it ignoring case that no source names exactly (none when two targets are).

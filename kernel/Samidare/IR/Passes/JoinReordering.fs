@@ -566,21 +566,23 @@ module internal JoinReordering =
 
             /// The columns the node outputs, as (name, token).
             let rec flatten (node: LogicalPlan) : (string * string) list =
-                let qualify (scope: (string * string) list) (expr: ScalarExpr) =
-                    let names = Map.ofList scope
-                    ScalarExprOps.substitute
-                        (fun column ->
-                            match names.TryFind column with
-                            | Some token -> Some(ScalarExpr.Column token)
-                            | None -> raise NotFlattenable)
-                        expr
+                // (A scope's names are gone through once, not for each of its expressions.)
+                let qualifier (scope: (string * string) list) : ScalarExpr -> ScalarExpr =
+                    let names = Dictionary<string, string>()
+                    for name, token in scope do
+                        names.[name] <- token
+                    ScalarExprOps.substitute (fun column ->
+                        match names.TryGetValue column with
+                        | true, token -> Some(ScalarExpr.Column token)
+                        | _ -> raise NotFlattenable)
 
                 match node with
                 | LogicalPlan.Join(left, right, leftOn, rightOn, _, suffix, coalesce, _, joinOrdered) when isFlattenableJoin node ->
                     let leftScope = flatten left
                     let rightScope = flatten right
+                    let ofLeft, ofRight = qualifier leftScope, qualifier rightScope
                     for leftKey, rightKey in List.zip leftOn rightOn do
-                        let a, b = qualify leftScope leftKey, qualify rightScope rightKey
+                        let a, b = ofLeft leftKey, ofRight rightKey
                         match Set.toList (relationsOf a), Set.toList (relationsOf b) with
                         | [ ra ], [ rb ] -> edges.Add { A = ra; B = rb; KeyA = a; KeyB = b }
                         | _ -> raise NotFlattenable
@@ -597,7 +599,7 @@ module internal JoinReordering =
 
                 | LogicalPlan.Filter(input, predicate) when isRowLocal predicate && reachesJoin input ->
                     let scope = flatten input
-                    residuals.Add(qualify scope predicate)
+                    residuals.Add(qualifier scope predicate)
                     scope
 
                 | LogicalPlan.Project(input, projections) when
