@@ -132,6 +132,8 @@ public static partial class Shapes
         Rows("select Trim", static (o, _) => o.Select(static x => (" " + x.Region + " ").Trim())),
         Rows("select PadLeft", static (o, _) => o.Select(static x => x.Region.PadLeft(8, '.'))),
         Rows("select IndexOf", static (o, _) => o.Select(static x => x.Region.IndexOf("t"))),
+        // (Their bounds are known without the fields of the types, which a trimmed program does not keep.)
+        Rows("select narrow integers", static (o, _) => o.Select(static x => new { Cut = (short)(x.Price * 1000), Least = (byte)-x.Price, Checked = checked((short)x.Id) })),
         Rows("select int ToString", static (o, _) => o.Select(static x => x.Id.ToString())),
         Rows("select int.Parse", static (o, _) => o.Select(static x => int.Parse(x.Id.ToString()))),
         Rows("select Math.Round places", static (o, _) => o.Select(static x => Math.Round(x.Price / 3, 2))),

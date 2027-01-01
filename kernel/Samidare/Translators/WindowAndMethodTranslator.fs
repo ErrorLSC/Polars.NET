@@ -598,8 +598,15 @@ module internal WindowAndMethodTranslator =
                 eval ctx (Expression.Call(valueOf receiver, underlying.GetMethod("ToString", Type.EmptyTypes)))
             // All the digits of its type in hexadecimal, large ones for "x" too.
             | Some(:? string as ("X" | "x")) ->
-                let digits = 2 * System.Runtime.InteropServices.Marshal.SizeOf underlying
-                eval ctx (Expression.Call(valueOf receiver, underlying.GetMethod("ToString", [| typeof<string> |]), Expression.Constant $"X{digits}"))
+                let digits =
+                    match Type.GetTypeCode underlying with
+                    | TypeCode.SByte | TypeCode.Byte -> 2
+                    | TypeCode.Int16 | TypeCode.UInt16 -> 4
+                    | TypeCode.Int32 | TypeCode.UInt32 -> 8
+                    | _ -> 16
+                eval ctx (valueOf receiver)
+                |> Option.map (fun number ->
+                    ScalarExpr.Function(ScalarFunction.PadStart, [ ScalarExpr.Function(ScalarFunction.IntegerHex true, [ number ], LogicalTypes.String); ScalarExpr.Literal(LiteralValue.Int32 digits); ScalarExpr.Literal(LiteralValue.String "0") ], LogicalTypes.String))
             // (The names of several flags where a number is no member's: no column of names holds such a one.)
             | Some(:? string as ("F" | "f")) when (ScalarExprOps.tryEnumMapping receiver.Type).IsSome ->
                 eval ctx (Expression.Call(receiver, receiver.Type.GetMethod("ToString", Type.EmptyTypes)))

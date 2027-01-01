@@ -243,7 +243,6 @@ module internal NumericTranslator =
 
     /// The least and the greatest x of an integer type whose power x^n (n > 0) the type holds.
     let private powerDomain (t: Type) (n: int) : struct (bigint * bigint) =
-        let bound name = Numerics.BigInteger.Parse((t.GetField name).GetValue(null).ToString())
         // The greatest root whose n-th power is at most `limit`.
         let root (limit: bigint) =
             let rec search low high = // low^n <= limit < high^n
@@ -252,7 +251,8 @@ module internal NumericTranslator =
                     let middle = (low + high) / Numerics.BigInteger 2
                     if Numerics.BigInteger.Pow(middle, n) <= limit then search middle high else search low middle
             search Numerics.BigInteger.Zero (limit + Numerics.BigInteger.One)
-        let least, greatest = bound "MinValue", bound "MaxValue"
+        let struct (min, max) = integerBounds t
+        let least, greatest = Numerics.BigInteger.Parse(string min), Numerics.BigInteger.Parse(string max)
         if least.IsZero then struct (least, root greatest)
         elif n % 2 = 0 then struct (-(root greatest), root greatest)
         else struct (-(root (-least)), root greatest)

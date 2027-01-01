@@ -154,21 +154,9 @@ public class LinqEnumColumnTests
         AssertNative(layout, q => q.Where(r => r.Opt != null).Select(r => r.Shade.CompareTo(r.Opt!.Value)));
         AssertNative(layout, q => q.Select(r => r.Shade.ToString("G")));
         AssertNative(layout, q => q.Select(r => r.Shade.ToString("d")));
+        AssertNative(layout, q => q.Select(r => r.Shade.ToString("X")));
         // An undefined value made from a number has its number as its name.
         AssertNative(layout, q => q.Select(r => ((LeShade)(r.Code + 1)).ToString()));
-    }
-
-    [Fact]
-    public void Formats_Without_A_Native_Form_Run_As_Udfs()
-    {
-        foreach (string layout in (string[])["enum", "integer", "names", "categorical"])
-        {
-            using var df = Frame(layout);
-            var query = df.AsQueryable<LeRow>().Select(r => r.Shade.ToString("X"));
-
-            Assert.True(((IQueryExplainable)query).InspectPlan(true).HasUdf);
-            Assert.Equal(Rows.Select(r => r.Shade.ToString("X")), query.ToList());
-        }
     }
 
     [Theory, MemberData(nameof(Layouts))]

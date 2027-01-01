@@ -17,6 +17,19 @@ module internal DotNetText =
     /// Another keeps its own functions where those differ in rare values alone.
     let managedEngine () = CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack)
 
+    /// The least and the greatest value of an integer type, each as one. (Not read of its fields, which a trimmed program does not keep.)
+    let integerBounds (t: Type) : struct (obj * obj) =
+        match Type.GetTypeCode t with
+        | TypeCode.SByte -> struct (box SByte.MinValue, box SByte.MaxValue)
+        | TypeCode.Byte -> struct (box Byte.MinValue, box Byte.MaxValue)
+        | TypeCode.Int16 -> struct (box Int16.MinValue, box Int16.MaxValue)
+        | TypeCode.UInt16 -> struct (box UInt16.MinValue, box UInt16.MaxValue)
+        | TypeCode.Int32 -> struct (box Int32.MinValue, box Int32.MaxValue)
+        | TypeCode.UInt32 -> struct (box UInt32.MinValue, box UInt32.MaxValue)
+        | TypeCode.Int64 -> struct (box Int64.MinValue, box Int64.MaxValue)
+        | TypeCode.UInt64 -> struct (box UInt64.MinValue, box UInt64.MaxValue)
+        | _ -> invalidArg (nameof t) (t.Name + " is no integer type.")
+
     /// The type whose ToString a string concatenation or string.Format calls: a boxed operand's own type.
     let operandTextType (e: Expression) : Type =
         match e with

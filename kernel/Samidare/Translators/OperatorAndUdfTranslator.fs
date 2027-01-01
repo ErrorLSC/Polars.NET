@@ -51,8 +51,8 @@ module internal OperatorAndUdfTranslator =
     /// plain one).
     let private holdsEveryValue (target: Type) (source: Type) =
         let core (t: Type) = match Nullable.GetUnderlyingType t with null -> t | u -> u
-        let bound (t: Type) (name: string) = Convert.ToDecimal((core t).GetField(name).GetValue(null))
-        bound target "MinValue" <= bound source "MinValue" && bound source "MaxValue" <= bound target "MaxValue"
+        let struct (targetLeast, targetGreatest), struct (sourceLeast, sourceGreatest) = integerBounds (core target), integerBounds (core source)
+        Convert.ToDecimal targetLeast <= Convert.ToDecimal sourceLeast && Convert.ToDecimal sourceGreatest <= Convert.ToDecimal targetGreatest
 
     /// An integer type (or Nullable of one), excluding enums.
     let private isIntegralClrType (t: Type) =
@@ -465,7 +465,7 @@ module internal OperatorAndUdfTranslator =
         | ExpressionType.Convert when NaNSemantics.isFloatingClrType operand.Type && isIntegralClrType targetType ->
             let target = match Nullable.GetUnderlyingType targetType with null -> targetType | u -> u
             let core = target
-            let bound (name: string) = core.GetField(name).GetValue(null)
+            let struct (least, greatest) = integerBounds core
             // The bounds are compared as doubles and produced as the target's own literals (long.MaxValue is not
             // a double, so casting the double bound back would overflow).
             let asDouble (v: obj) = ScalarExpr.Literal(LiteralValue.Float64(Convert.ToDouble v))
@@ -477,8 +477,8 @@ module internal OperatorAndUdfTranslator =
                     ScalarExpr.Conditional(
                         ScalarExpr.Unary(UnaryOp.IsNan, x), asTarget (Convert.ChangeType(0, core)),
                         ScalarExpr.Conditional(
-                            ScalarExpr.Binary(BinaryOp.GtEq, x, asDouble (bound "MaxValue")), asTarget (bound "MaxValue"),
-                            ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.LtEq, x, asDouble (bound "MinValue")), asTarget (bound "MinValue"), cast)))))
+                            ScalarExpr.Binary(BinaryOp.GtEq, x, asDouble greatest), asTarget greatest,
+                            ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.LtEq, x, asDouble least), asTarget least, cast)))))
             |> Option.bind (fun saturated -> if targetType = core then Some saturated else tryTranslateCast targetType saturated)
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked ->
