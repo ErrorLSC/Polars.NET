@@ -117,7 +117,7 @@ internal static unsafe partial class TextBlocks
     }
 
     /// <summary>
-    /// What .NET reads of each string as a date (Date32), a time of day (Time64 in nanoseconds) or a date-time (a timestamp in microseconds, finer parts dropped): by
+    /// What .NET reads of each string as a date (Date32), a time of day (Time64 in nanoseconds), a date-time or an instant (a timestamp in microseconds without a zone or in UTC, finer parts dropped): by
     /// <c>ParseExact(text, formats, culture, styles)</c>, or by <c>Parse(text, culture, styles)</c> where there are no formats. Null where it throws.
     /// </summary>
     public static ColumnBlock TimesParsed(in ColumnBlock texts, IArrowType type, string[] formats, DateTimeStyles styles, CultureInfo culture, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => type switch
@@ -125,7 +125,35 @@ internal static unsafe partial class TextBlocks
         Date32Type => Parsed<int, DateParser>(texts, new(formats, styles, culture), scratch, memo, wanted),
         Time64Type { Unit: TimeUnit.Nanosecond } => Parsed<long, ClockParser>(texts, new(formats, styles, culture), scratch, memo, wanted),
         TimestampType { Unit: TimeUnit.Microsecond, Timezone: null or "" } => Parsed<long, MomentParser>(texts, new(formats, styles, culture), scratch, memo, wanted),
+        TimestampType { Unit: TimeUnit.Microsecond, Timezone: "UTC" } => Parsed<long, InstantParser>(texts, new(formats, styles, culture), scratch, memo, wanted),
         _ => throw new ArgumentException($"{type.Name} values are not parsed as times."),
+    };
+
+    /// <summary>
+    /// What .NET reads of each string as a TimeSpan (a duration in microseconds, finer parts dropped): by <c>ParseExact(text, formats, culture, styles)</c>, or by
+    /// <c>Parse(text, culture)</c> where there are no formats. Null where it throws.
+    /// </summary>
+    public static ColumnBlock SpansParsed(in ColumnBlock texts, string[] formats, TimeSpanStyles styles, CultureInfo culture, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        Parsed<long, SpanParser>(texts, new(formats, styles, culture), scratch, memo, wanted);
+
+    /// <summary>The 16 bytes of the Guid .NET reads of each string: by <c>Guid.ParseExact(text, format)</c>, or by <c>Guid.Parse(text)</c> where the format is empty. Null where it throws.</summary>
+    public static ColumnBlock GuidsParsed(in ColumnBlock texts, string format, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) =>
+        Rewritten(texts, new GuidRead(new(new(format))), scratch, memo, wanted);
+
+    /// <summary>
+    /// The number of <paramref name="type"/> each string says of an enum with these <paramref name="members"/> (the bits of each one's number), as <c>Enum.Parse(text, ignoreCase)</c>
+    /// reads it: a member's name, several behind commas, whose bits are put together, or a number. Null where it throws.
+    /// </summary>
+    public static ColumnBlock MembersParsed(in ColumnBlock texts, IntegerType type, (string Name, long Value)[] members, bool ignoreCase, BlockScratch scratch, MapMemo? memo = null, ReadOnlySpan<ulong> wanted = default) => type switch
+    {
+        Int8Type => Parsed<sbyte, MemberParser<sbyte>>(texts, new(members, ignoreCase), scratch, memo, wanted),
+        UInt8Type => Parsed<byte, MemberParser<byte>>(texts, new(members, ignoreCase), scratch, memo, wanted),
+        Int16Type => Parsed<short, MemberParser<short>>(texts, new(members, ignoreCase), scratch, memo, wanted),
+        UInt16Type => Parsed<ushort, MemberParser<ushort>>(texts, new(members, ignoreCase), scratch, memo, wanted),
+        Int32Type => Parsed<int, MemberParser<int>>(texts, new(members, ignoreCase), scratch, memo, wanted),
+        UInt32Type => Parsed<uint, MemberParser<uint>>(texts, new(members, ignoreCase), scratch, memo, wanted),
+        Int64Type => Parsed<long, MemberParser<long>>(texts, new(members, ignoreCase), scratch, memo, wanted),
+        _ => Parsed<ulong, MemberParser<ulong>>(texts, new(members, ignoreCase), scratch, memo, wanted),
     };
 
     private static ColumnBlock Parsed<T, TParser>(in ColumnBlock texts, TParser parser, BlockScratch scratch, MapMemo? memo, ReadOnlySpan<ulong> wanted) where T : unmanaged where TParser : struct, IParser<T> =>
@@ -203,6 +231,69 @@ internal static unsafe partial class TextBlocks
             bool isTime = formats.Length == 0 ? DateTime.TryParse(text, culture, styles, out DateTime read) : DateTime.TryParseExact(text, formats, culture, styles, out read);
             value = DateTimeToMicros.Convert(read);
             return isTime;
+        }
+    }
+
+    private readonly struct InstantParser(string[] formats, DateTimeStyles styles, CultureInfo culture) : IParser<long>
+    {
+        public bool TryParse(ReadOnlySpan<char> text, out long value)
+        {
+            bool isTime = formats.Length == 0 ? DateTimeOffset.TryParse(text, culture, styles, out DateTimeOffset read) : DateTimeOffset.TryParseExact(text, formats, culture, styles, out read);
+            value = DateTimeOffsetToMicros.Convert(read);
+            return isTime;
+        }
+    }
+
+    private readonly struct SpanParser(string[] formats, TimeSpanStyles styles, CultureInfo culture) : IParser<long>
+    {
+        public bool TryParse(ReadOnlySpan<char> text, out long value)
+        {
+            bool isSpan = formats.Length == 0 ? TimeSpan.TryParse(text, culture, out TimeSpan read) : TimeSpan.TryParseExact(text, formats, culture, styles, out read);
+            value = TimeSpanToMicros.Convert(read);
+            return isSpan;
+        }
+    }
+
+    private readonly struct GuidParser(string format) : IParser<Guid>
+    {
+        public bool TryParse(ReadOnlySpan<char> text, out Guid value) => format.Length == 0 ? Guid.TryParse(text, out value) : Guid.TryParseExact(text, format, out value);
+    }
+
+    private readonly struct GuidRead(OfUnits<Guid, GuidParser> read) : IRewrite
+    {
+        public static bool MayLack => true;
+
+        public int Most(ReadOnlySpan<byte> text, int row) => UuidBytes;
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row) => read.TryRead(text, out Guid value) && value.TryWriteBytes(to) ? UuidBytes : -1;
+    }
+
+    private readonly struct MemberParser<T>((string Name, long Value)[] members, bool ignoreCase) : IParser<T> where T : unmanaged, IBinaryInteger<T>
+    {
+        public bool TryParse(ReadOnlySpan<char> text, out T value)
+        {
+            if (T.TryParse(text.TrimStart(), NumberStyles.AllowLeadingSign | NumberStyles.AllowTrailingWhite, CultureInfo.InvariantCulture, out value)) return true;
+            value = T.Zero;
+            while (true)
+            {
+                int comma = text.IndexOf(',');
+                if (!TryFind((comma < 0 ? text : text[..comma]).Trim(), out long bits)) return false;
+                value |= T.CreateTruncating(bits);
+                if (comma < 0) return true;
+                text = text[(comma + 1)..];
+            }
+        }
+
+        private bool TryFind(ReadOnlySpan<char> name, out long bits)
+        {
+            foreach (var (known, value) in members)
+            {
+                if (!name.Equals(known, ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) continue;
+                bits = value;
+                return true;
+            }
+            bits = 0;
+            return false;
         }
     }
 

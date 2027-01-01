@@ -398,45 +398,11 @@ internal sealed unsafe class EnumAccessor<TEnum> : TypedColumnAccessor<TEnum>,
             return TryParse(s, out var parsed) ? parsed : throw NotAValue(s);
         }
 
-        if (_numericAccessor is ITypedAccessor<int> i32)
+        // Integers of every width are read as 64 bits, of which the enum's own are the lowest.
+        if (_numericAccessor is ITypedAccessor<long> numbers)
         {
-            int v = i32.GetTypedValue(index);
-            return Unsafe.As<int, TEnum>(ref v);
-        }
-        if (_numericAccessor is ITypedAccessor<long> i64)
-        {
-            long v = i64.GetTypedValue(index);
+            long v = numbers.GetTypedValue(index);
             return Unsafe.As<long, TEnum>(ref v);
-        }
-        if (_numericAccessor is ITypedAccessor<byte> u8)
-        {
-            byte v = u8.GetTypedValue(index);
-            return Unsafe.As<byte, TEnum>(ref v);
-        }
-        if (_numericAccessor is ITypedAccessor<short> i16)
-        {
-            short v = i16.GetTypedValue(index);
-            return Unsafe.As<short, TEnum>(ref v);
-        }
-        if (_numericAccessor is ITypedAccessor<sbyte> i8)
-        {
-            sbyte v = i8.GetTypedValue(index);
-            return Unsafe.As<sbyte, TEnum>(ref v);
-        }
-        if (_numericAccessor is ITypedAccessor<ushort> u16)
-        {
-            ushort v = u16.GetTypedValue(index);
-            return Unsafe.As<ushort, TEnum>(ref v);
-        }
-        if (_numericAccessor is ITypedAccessor<uint> u32)
-        {
-            uint v = u32.GetTypedValue(index);
-            return Unsafe.As<uint, TEnum>(ref v);
-        }
-        if (_numericAccessor is ITypedAccessor<ulong> u64)
-        {
-            ulong v = u64.GetTypedValue(index);
-            return Unsafe.As<ulong, TEnum>(ref v);
         }
 
         return (TEnum)Enum.ToObject(typeof(TEnum), _numericAccessor!.GetValue(index)!);

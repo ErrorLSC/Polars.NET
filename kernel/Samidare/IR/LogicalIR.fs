@@ -604,7 +604,7 @@ type ScalarFunction =
     | StrToInteger of targetType: LogicalType
     | StrToDecimal
     /// `[text]`, or `[text; base]` (an integer) for TextReading.Digits: the value of the return type (an integer, a Float32, a Float64, a
-    /// date, a time of day, a date-time without a zone) .NET's own method reads of it; null where that throws, where the value is beyond what
+    /// date, a time of day, a date-time without a zone or in UTC, a duration, a Guid's bytes) .NET's own method reads of it; null where that throws, where the value is beyond what
     /// the type holds, and for null. Of the managed engine's plans alone.
     | ParsedText of reading: TextReading
     /// `[text; guard]`: the decimal .NET's decimal.Parse(text, styles, culture) reads, as the function's decimal type; null where that throws, for null, and on every

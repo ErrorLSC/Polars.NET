@@ -129,6 +129,7 @@ public static class UserFunctions
 
     private static UserFunction? Generated(MethodInfo method, ParameterInfo[] parameters)
     {
+        if (NetValues.Find(method) is { } own) return own;
         if (method.DeclaringType is not { } declaring || !Registered.TryGetValue((declaring, method.Name), out var known)) return null;
         Type[] signature = [.. method.GetGenericArguments(), .. parameters.Select(static p => p.ParameterType)];
         return known.FirstOrDefault(k => k.Signature.AsSpan().SequenceEqual(signature)).Function;

@@ -210,8 +210,8 @@ seconds on a day no date counts), a strict `Cast` fails the query and another gi
 **Text read by .NET's methods.** `ParsedText` is what `T.Parse`, `T.ParseExact` and `Convert.ToT` read of a text by the styles, the formats and the culture the
 call names (none: the thread's when the query is compiled): `1,234.5` and ` 12 ` are numbers there, which no `Cast` takes. Null where .NET throws. `ParsedDecimal`
 (`[text; guard]`) is the same of a decimal; a number .NET reads and the type does not hold (more than 18 places or 20 digits before them) fails the query (`QueryErrorKind.Overflow`): nothing is
-lost without a word. Styles or a format that are none of .NET's fail the query, as they fail every row there. `TextReading.Digits` is `Convert.ToInt32(text, base)`: `FFFFFFFF` in base 16 is -1. LINQ emits it for
-the managed engine alone.
+lost without a word. Styles or a format that are none of .NET's fail the query, as they fail every row there. `TextReading.Digits` is `Convert.ToInt32(text, base)`: `FFFFFFFF` in base 16 is -1. An enum's name, several of them
+behind commas and its number are read by `TextReading.Member` (`Enum.Parse`), a Guid by `TextReading.Guid`. LINQ emits it for the managed engine alone.
 
 **Enums.** `EnumConvert` is resolved by how the enum is stored (`EnumResolution`): an `Enum`, the names of its members, or
 its numbers. An enum the query makes (a constant, a number converted) is an `Enum` where the backend has such a type

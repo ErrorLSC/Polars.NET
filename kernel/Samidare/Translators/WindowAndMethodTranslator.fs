@@ -596,6 +596,13 @@ module internal WindowAndMethodTranslator =
             // The underlying value as the current culture writes the integer (as .NET's "D").
             | Some(:? string as ("D" | "d")) ->
                 eval ctx (Expression.Call(valueOf receiver, underlying.GetMethod("ToString", Type.EmptyTypes)))
+            // All the digits of its type in hexadecimal, large ones for "x" too.
+            | Some(:? string as ("X" | "x")) ->
+                let digits = 2 * System.Runtime.InteropServices.Marshal.SizeOf underlying
+                eval ctx (Expression.Call(valueOf receiver, underlying.GetMethod("ToString", [| typeof<string> |]), Expression.Constant $"X{digits}"))
+            // (The names of several flags where a number is no member's: no column of names holds such a one.)
+            | Some(:? string as ("F" | "f")) when (ScalarExprOps.tryEnumMapping receiver.Type).IsSome ->
+                eval ctx (Expression.Call(receiver, receiver.Type.GetMethod("ToString", Type.EmptyTypes)))
             | _ -> None
         | _ -> None
 
@@ -619,21 +626,36 @@ module internal WindowAndMethodTranslator =
 
     /// Static methods of Enum over a non-[Flags] enum: GetName (null for a value no member has), IsDefined (of a
     /// value of the enum, of its underlying type, or of a name), Parse (a name, in any case with ignoreCase, or a
-    /// number, around white space; null where .NET throws, as the provider's other conversions of row values).
+    /// number, around white space; null where .NET throws, as the provider's other conversions of row values). The managed engine
+    /// parses as .NET does, several names behind commas too, and an enum of flags.
     let private translateEnumStatic
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
         (m: MethodInfo)
         (args: Expression list)
         : ScalarExpr option =
-        match enumTypeOf m args with
-        | None -> None
-        | Some enumType ->
+        let flagOf (rest: Expression list) =
+            match rest with
+            | [] -> Some false
+            | [ flag ] -> match PartialEvaluator.tryEvaluate flag with Some(:? bool as b) -> Some b | _ -> None
+            | _ -> None
+        match enumTypeOf m args, (if m.IsGenericMethod then args else List.tail args) with
+        | None, _ -> None
+        | Some enumType, text :: rest when m.Name = "Parse" && text.Type = typeof<string> && managedEngine () ->
+            let bitsOf (value: obj) = match value with :? uint64 as n -> int64 n | n -> Convert.ToInt64 n
+            let members = [ for struct (name, value) in EnumCategories.GetMembers enumType -> name, bitsOf value ]
+            match flagOf rest, eval ctx text, LogicalTypes.tryOfClrType (Enum.GetUnderlyingType enumType) with
+            | Some ignoreCase, Some text, Some underlying ->
+                let number = ScalarExpr.Function(ScalarFunction.ParsedText(TextReading.Member(members, ignoreCase)), [ text ], underlying)
+                match ScalarExprOps.tryEnumMapping enumType with
+                | Some mapping -> Some(ScalarExpr.EnumConvert(EnumConversion.FromValue, number, mapping))
+                | None -> Some number
+            | _ -> None
+        | Some enumType, valueArgs ->
             match ScalarExprOps.tryEnumMapping enumType with
             | None -> None
             | Some mapping ->
                 let underlying = Enum.GetUnderlyingType enumType
-                let valueArgs = if m.IsGenericMethod then args else List.tail args
                 let names = EnumCategories.GetMembers enumType |> Array.map (fun struct (name, _) -> name)
                 let isDefined (value: Expression) : ScalarExpr option =
                     match unboxed value with
@@ -666,15 +688,7 @@ module internal WindowAndMethodTranslator =
                                 LogicalTypes.String))
                     | _ -> None
                 | "Parse", (text :: rest) when text.Type = typeof<string> ->
-                    let ignoreCase =
-                        match rest with
-                        | [] -> Some false
-                        | [ flag ] ->
-                            match PartialEvaluator.tryEvaluate flag with
-                            | Some(:? bool as b) -> Some b
-                            | _ -> None
-                        | _ -> None
-                    match ignoreCase, eval ctx (Expression.Call(text, typeof<string>.GetMethod("Trim", Type.EmptyTypes))) with
+                    match flagOf rest, eval ctx (Expression.Call(text, typeof<string>.GetMethod("Trim", Type.EmptyTypes))) with
                     | Some ignoreCase, Some trimmed ->
                         // A member's name (exactly, or lower-cased on both sides), else the number the text is.
                         let members =

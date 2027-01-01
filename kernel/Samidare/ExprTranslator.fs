@@ -220,6 +220,13 @@ module internal ExprTranslator =
                     let fieldType = LogicalTypes.tryOfClrType expr.Type |> Option.defaultValue LogicalType.Unknown
                     ScalarExpr.Function(ScalarFunction.StructFieldByName, [ element; ScalarExpr.Literal(LiteralValue.String name) ], fieldType))
 
+            // 4b. What .NET reads of a value and no function of the plan does
+            | MemberAccess(target, (:? System.Reflection.PropertyInfo as p)) when
+                managedEngine () && not (isNull target)
+                && (p.DeclaringType = typeof<Guid> && (p.Name = "Version" || p.Name = "Variant") || p.DeclaringType = typeof<DateTimeOffset> && p.Name = "LocalDateTime")
+                ->
+                OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx (Expression.Call(target, p.GetMethod))
+
             // 4. Member / Property Access
             | MemberAccess _ as memberExpr -> MemberAccessTranslator.translateMemberAccess eval ctx memberExpr
 
@@ -267,7 +274,7 @@ module internal ExprTranslator =
                     | None -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
 
             // 5a. A date or time from its parts
-            | :? NewExpression as construction when Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsTemporalType construction.Type ->
+            | :? NewExpression as construction when Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsTemporalType construction.Type && (managedEngine () || not (TemporalConstruction.losesPart construction)) ->
                 TemporalConstruction.translateConstruction eval ctx construction
 
             // 5a'. new string(c, n): n characters c, null where .NET throws (n < 0). A pad of n placeholders, each replaced by c.
@@ -286,21 +293,8 @@ module internal ExprTranslator =
                     Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ pad; ScalarExpr.Literal(LiteralValue.String "x"); c; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
                 | _ -> None
 
-            // new string(text.Reverse().ToArray()): the text reversed.
-            | :? NewExpression as construction when
-                construction.Type = typeof<string>
-                && construction.Arguments.Count = 1
-                && (match construction.Arguments.[0] with
-                    | :? MethodCallExpression as toArray ->
-                        toArray.Method.Name = "ToArray" && toArray.Method.DeclaringType = typeof<System.Linq.Enumerable>
-                        && (match toArray.Arguments.[0] with
-                            | :? MethodCallExpression as reverse ->
-                                reverse.Method.Name = "Reverse" && reverse.Method.DeclaringType = typeof<System.Linq.Enumerable> && reverse.Arguments.[0].Type = typeof<string>
-                            | _ -> false)
-                    | _ -> false)
-                ->
-                let text = ((construction.Arguments.[0] :?> MethodCallExpression).Arguments.[0] :?> MethodCallExpression).Arguments.[0]
-                eval ctx text |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.Reverse, [ t ], LogicalTypes.String))
+            // 5a''. Another value made by a constructor: a text of characters, a decimal, a Guid
+            | :? NewExpression as construction when ScopeNavigation.isValueConstruction construction -> ValueConstruction.translate eval ctx construction
 
             // 5b. Delegate Invocations (e.g. myFunc(x.A, x.B))
             | :? InvocationExpression -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr

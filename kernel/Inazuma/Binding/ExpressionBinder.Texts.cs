@@ -5,6 +5,7 @@ using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Text;
+using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Binding;
 
@@ -48,6 +49,19 @@ internal sealed partial class ExpressionBinder
                 string[] exact = [.. formats];
                 CultureInfo culture = CultureInfo.GetCultureInfo(named);
                 return Mapped(e, text, time, node, (in block, scratch, memo, wanted) => TextBlocks.TimesParsed(block, time, exact, styles, culture, scratch, memo, wanted));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading: TextReading.Span { formats: var formats, styles: var styles, culture: var named } }, args: [var text] } when IsText(text):
+            {
+                string[] exact = [.. formats];
+                CultureInfo culture = CultureInfo.GetCultureInfo(named);
+                return Mapped(e, text, DurationType.Microsecond, node, (in block, scratch, memo, wanted) => TextBlocks.SpansParsed(block, exact, styles, culture, scratch, memo, wanted));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading: TextReading.Guid { format: var format } }, args: [var text] } when IsText(text):
+                return Mapped(e, text, BinaryViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.GuidsParsed(block, format, scratch, memo, wanted));
+            case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading: TextReading.Member { members: var members, ignoreCase: var ignoreCase } }, args: [var text], returnType: LogicalType.Arrow { arrowType: IntegerType number } } when IsText(text):
+            {
+                (string, long)[] named = [.. members.Select(static m => m.ToValueTuple())];
+                return Mapped(e, text, number, node, (in block, scratch, memo, wanted) => TextBlocks.MembersParsed(block, number, named, ignoreCase, scratch, memo, wanted));
             }
             case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading.IsDigits: true }, args: [var text, var numberBase], returnType: LogicalType.Arrow { arrowType: IntegerType whole } } when IsText(text) && TypeOf(numberBase) is IntegerType:
             {
@@ -108,6 +122,18 @@ internal sealed partial class ExpressionBinder
                 int texts = Bind(text, node), starts = Bind(Wide(start), node), counts = toEnd ? -1 : Bind(Wide(count), node);
                 if (texts == None || starts == None || counts == None && !toEnd) return None;
                 return Made(e, StringViewType.Default, toEnd ? [texts, starts] : [texts, starts, counts], target => new RangeStep(target, texts, starts, toEnd ? -1 : counts));
+            }
+            // The first characters, and the last: those from a place on.
+            case ScalarExpr.Function { func.IsHead: true, args: [var text, var count] } when IsText(text) && TypeOf(count) is IntegerType:
+                return Bind(ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([text, ScalarExpr.NewLiteral(LiteralValue.NewInt64(0)), count]), LogicalTypes.String), node);
+            case ScalarExpr.Function { func.IsTail: true, args: [var text, var count] } when IsText(text) && TypeOf(count) is IntegerType:
+            {
+                int texts = Bind(text, node);
+                if (texts == None) return None;
+                ScalarExpr length = ScalarExpr.NewFunction(ScalarFunction.LenChars, ListModule.OfArray([Name(texts)]), LogicalTypes.UInt32);
+                ScalarExpr before = ScalarExpr.NewBinary(BinaryOp.Subtract, Wide(length), Wide(count));
+                ScalarExpr start = ScalarExpr.NewFunction(ScalarFunction.NewExtremum(true, ExtremumRule.DotNet), ListModule.OfArray([before, ScalarExpr.NewLiteral(LiteralValue.NewInt64(0))]), LogicalTypes.Int64);
+                return Bind(ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([Name(texts), start, ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Int64))]), LogicalTypes.String), node);
             }
             case ScalarExpr.Function { func.IsReplaceAll: true, args: [var text, var search, var replacement, var plain] } when IsTrue(plain) && IsText(text) && IsText(search) && IsText(replacement):
                 return ByRow([text, search, replacement], static (inputs, scratch, room) => TextBlocks.Replaced(inputs[0], inputs[1], inputs[2], scratch, room));

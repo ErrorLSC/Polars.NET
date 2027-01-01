@@ -6,7 +6,7 @@ open System.Linq.Expressions
 open System.Reflection
 open Kaminari.Samidare.IR
 
-/// .NET's methods that read a text as a number, a date or a time (T.Parse, T.ParseExact, Convert.ToT), as ScalarFunction.ParsedText with the
+/// .NET's methods that read a text as a number, a date, a time or a Guid (T.Parse, T.ParseExact, Convert.ToT), as ScalarFunction.ParsedText with the
 /// styles, the formats and the culture each call has: for the engine that reads them by .NET's own methods.
 [<RequireQualifiedAccess>]
 module internal TextReadings =
@@ -39,14 +39,16 @@ module internal TextReadings =
         elif t = typeof<float> || t = typeof<float32> then Some(NumberStyles.Float ||| NumberStyles.AllowThousands)
         else None
 
-    let private isTime (t: Type) = t = typeof<DateTime> || t = typeof<DateOnly> || t = typeof<TimeOnly>
+    let private isTime (t: Type) = t = typeof<DateTime> || t = typeof<DateTimeOffset> || t = typeof<DateOnly> || t = typeof<TimeOnly>
+
+    let private isRead (t: Type) = isTime t || t = typeof<TimeSpan> || t = typeof<Guid> || (stylesOf t).IsSome
 
     /// The type a call reads a text as; None for a call that reads none.
     let private targetOf (m: MethodInfo) (args: Expression list) : Type option =
         let t = m.ReturnType
         match args with
         | text :: _ when
-            m.IsStatic && text.Type = typeof<string> && (isTime t || (stylesOf t).IsSome)
+            m.IsStatic && text.Type = typeof<string> && isRead t
             && (m.DeclaringType = typeof<Convert> || m.DeclaringType = t && (m.Name = "Parse" || m.Name = "ParseExact"))
             ->
             Some t
@@ -57,6 +59,7 @@ module internal TextReadings =
 
     /// What a call reads of its text. None where the engine is not told all of it: a format or styles of the row, a provider that is no culture, or
     /// a culture with settings of its own.
+    /// (A format no Guid has is .NET's to refuse.)
     let translate (eval: Expression -> ScalarExpr option) (m: MethodInfo) (args: Expression list) : ScalarExpr option =
         let parsed (reading: TextReading) (operands: ScalarExpr list) (t: Type) =
             LogicalTypes.tryOfClrType t
@@ -65,6 +68,16 @@ module internal TextReadings =
                 | TextReading.Number(styles, culture) when t = typeof<decimal> -> ScalarExpr.Function(ScalarFunction.ParsedDecimal(styles, culture), operands @ [ ScalarExprOps.unguarded ], target)
                 | _ -> ScalarExpr.Function(ScalarFunction.ParsedText reading, operands, target))
         match targetOf m args, args with
+        | Some t, text :: rest when t = typeof<Guid> ->
+            let format =
+                match m.Name, rest with
+                | "ParseExact", [ format ] ->
+                    match PartialEvaluator.tryEvaluate format with
+                    | Some(:? string as f) when f.Length = 1 && "DNBPXdnbpx".Contains f -> Some f
+                    | _ -> None
+                | "Parse", _ -> Some ""
+                | _ -> None
+            Option.map2 (fun format text -> parsed (TextReading.Guid format) [ text ] t) format (eval text) |> Option.flatten
         | Some t, [ text; numberBase ] when m.DeclaringType = typeof<Convert> && numberBase.Type = typeof<int> ->
             Option.map2 (fun text numberBase -> [ text; numberBase ]) (eval text) (eval numberBase) |> Option.bind (fun operands -> parsed TextReading.Digits operands t)
         | Some t, text :: rest ->
@@ -84,6 +97,8 @@ module internal TextReadings =
                 match culture |> Option.bind (nameOf (isTime t)) with
                 | Some culture when isTold && isTime t ->
                     Some(TextReading.Time(formats, given |> List.tryPick (function _, (:? DateTimeStyles as styles) -> Some styles | _ -> None) |> Option.defaultValue DateTimeStyles.None, culture))
+                | Some culture when isTold && t = typeof<TimeSpan> ->
+                    Some(TextReading.Span(formats, given |> List.tryPick (function _, (:? TimeSpanStyles as styles) -> Some styles | _ -> None) |> Option.defaultValue TimeSpanStyles.None, culture))
                 | Some culture when isTold ->
                     given |> List.tryPick (function _, (:? NumberStyles as styles) -> Some styles | _ -> None)
                     |> Option.orElse (stylesOf t)

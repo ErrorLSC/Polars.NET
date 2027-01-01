@@ -361,17 +361,35 @@ module internal TemporalConstruction =
                 let moved = ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ value; months ], resultType)
                 nullUnless [ n, int64 -greatestAmount, int64 greatestAmount; part ScalarFunction.DtYear moved, 1L, 9999L ] resultType moved)
 
+    /// Whether a constructor is given what the engine's value does not keep, a DateTimeKind or an offset: the managed engine makes the value
+    /// without it, and another one leaves these to .NET, as it always did (but for an offset of a DateTime or behind the parts to the second).
+    let internal losesPart (construction: NewExpression) : bool =
+        match Seq.tryLast construction.Arguments with
+        | None -> false
+        | Some last when last.Type = typeof<DateTimeKind> -> true
+        | Some last when construction.Type = typeof<DateTimeOffset> && last.Type = typeof<TimeSpan> -> construction.Arguments.[0].Type <> typeof<DateTime> && construction.Arguments.Count <> 7
+        | _ -> false
+
     /// `new DateOnly(...)`, `new DateTime(...)`, `new TimeOnly(...)`, `new TimeSpan(...)` and `new DateTimeOffset(...)` of
-    /// numbers, or of a date and a time. None for a constructor with another argument (a Calendar, a DateTimeKind).
+    /// numbers, or of a date and a time. A DateTimeKind written out is left out, as a time is stored without one. None for a
+    /// constructor with another argument (a Calendar).
     let rec internal translateConstruction (eval: ScalarExprEvaluator) (ctx: TranslationContext) (construction: NewExpression) : ScalarExpr option =
-        let arguments = List.ofSeq construction.Arguments
+        translateParts eval ctx construction.Type (List.ofSeq construction.Arguments)
+
+    and private translateParts (eval: ScalarExprEvaluator) (ctx: TranslationContext) (built: Type) (arguments: Expression list) : ScalarExpr option =
+        let arguments =
+            match List.tryLast arguments with
+            | Some last when built = typeof<DateTime> && last.Type = typeof<DateTimeKind> ->
+                match PartialEvaluator.tryEvaluate last with
+                // (Another number is none of its members: .NET throws.)
+                | Some(:? DateTimeKind as kind) when Enum.IsDefined kind -> List.take (arguments.Length - 1) arguments
+                | _ -> arguments
+            | _ -> arguments
         let all (t: Type) (expressions: Expression list) = expressions |> List.forall (fun e -> e.Type = t)
         let values (expressions: Expression list) =
             let translated = expressions |> List.choose (eval ctx)
             if translated.Length = expressions.Length then Some translated else None
         let integers expressions = values expressions |> Option.map (List.map asInt64)
-        let built = construction.Type
-
         match arguments with
         | _ when built = typeof<DateTimeOffset> -> translateInstant eval ctx arguments
 
@@ -428,29 +446,29 @@ module internal TemporalConstruction =
         | _ -> None
 
     /// `new DateTimeOffset(dateTime)`, the date-time taken as UTC as by a cast to DateTimeOffset, and
-    /// `new DateTimeOffset(dateTime, offset)` and `new DateTimeOffset(year, ..., second, offset)` with an offset
-    /// that .NET accepts: the instant.
+    /// `new DateTimeOffset(dateTime, offset)` and its kin of what a DateTime is made of (the parts to the second and below, ticks, a
+    /// date and a time) and an offset that .NET accepts: the instant.
     and private translateInstant (eval: ScalarExprEvaluator) (ctx: TranslationContext) (arguments: Expression list) : ScalarExpr option =
-        let utc (wallClock: Expression) =
-            eval ctx wallClock |> Option.map (fun t -> ScalarExpr.Cast(t, LogicalTypes.DatetimeUtc, true))
-        let at (wallClock: Expression) (offset: Expression) =
+        let utc (wallClock: ScalarExpr) = ScalarExpr.Cast(wallClock, LogicalTypes.DatetimeUtc, true)
+        let at (wallClock: ScalarExpr option) (offset: Expression) =
+            let before (offset: ScalarExpr) = wallClock |> Option.map (fun clock -> utc (ScalarExpr.Binary(BinaryOp.Subtract, clock, offset)))
             match PartialEvaluator.tryEvaluate offset with
             | Some(:? TimeSpan as o) when o.Ticks % TimeSpan.TicksPerMinute = 0L && o.Duration() <= TimeSpan.FromHours 14.0 ->
-                utc (Expression.Subtract(wallClock, Expression.Constant o))
+                before (ScalarExpr.Literal(LiteralValue.TimeSpan o))
             | Some _ -> None
             // A row's offset: null where .NET throws (not of whole minutes, or more than 14 hours).
             | None ->
-                Option.map2
-                    (fun instant offset ->
-                        let micros = asInt64 (ScalarExpr.Cast(offset, LogicalTypes.Duration, false))
-                        let most = TimeSpan.FromHours(14.0).Ticks / 10L
-                        nullUnless [ micros, -most, most; ScalarExpr.Binary(BinaryOp.Modulo, micros, number 60_000_000L), 0L, 0L ] LogicalTypes.DatetimeUtc instant)
-                    (utc (Expression.Subtract(wallClock, offset)))
-                    (eval ctx offset)
+                eval ctx offset
+                |> Option.bind (fun offset ->
+                    let micros = asInt64 (ScalarExpr.Cast(offset, LogicalTypes.Duration, false))
+                    let most = TimeSpan.FromHours(14.0).Ticks / 10L
+                    before offset
+                    |> Option.map (nullUnless [ micros, -most, most; ScalarExpr.Binary(BinaryOp.Modulo, micros, number 60_000_000L), 0L, 0L ] LogicalTypes.DatetimeUtc))
         match arguments with
-        | [ dateTime ] when dateTime.Type = typeof<DateTime> -> utc dateTime
-        | [ dateTime; offset ] when dateTime.Type = typeof<DateTime> -> at dateTime offset
-        | [ year; month; day; hour; minute; second; offset ] when year.Type = typeof<int> ->
-            let parts = [ year; month; day; hour; minute; second ]
-            at (Expression.New(typeof<DateTime>.GetConstructor(Array.create 6 typeof<int>), parts)) offset
+        | [ dateTime ] when dateTime.Type = typeof<DateTime> -> eval ctx dateTime |> Option.map utc
+        | [ dateTime; offset ] when dateTime.Type = typeof<DateTime> -> at (eval ctx dateTime) offset
+        | _ :: _ :: _ when (List.last arguments).Type = typeof<TimeSpan> ->
+            let parts = List.take (arguments.Length - 1) arguments
+            // (Of a DateTimeOffset's parts the seconds are always given.)
+            at (if parts.Length = 3 then None else translateParts eval ctx typeof<DateTime> parts) (List.last arguments)
         | _ -> None

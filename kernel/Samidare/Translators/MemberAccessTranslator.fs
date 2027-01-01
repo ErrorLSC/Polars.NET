@@ -138,6 +138,10 @@ module internal MemberAccessTranslator =
                             ScalarExpr.Unary(UnaryOp.IsNull, x),
                             ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Duration),
                             ScalarExpr.Literal(LiteralValue.TimeSpan TimeSpan.Zero)))
+                | "TotalOffsetMinutes" when target.Type = typeof<DateTimeOffset> ->
+                    t ()
+                    |> Option.map (fun x ->
+                        ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, x), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32), ScalarExpr.Literal(LiteralValue.Int32 0)))
                 | _ -> None
 
             | MemberAccess(target, m) when not (isNull target) && not (isNullableHasValue m) && target.Type = typeof<TimeSpan> ->

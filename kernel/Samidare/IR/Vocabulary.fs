@@ -116,6 +116,12 @@ type TextReading =
     | Time of formats: string list * styles: System.Globalization.DateTimeStyles * culture: string
     /// An integer in the digits of the base that stands behind the text: Convert.ToInt32(text, base) and its kin.
     | Digits
+    /// A length of time: TimeSpan.Parse(text, culture), or where there are formats TimeSpan.ParseExact(text, formats, culture, styles).
+    | Span of formats: string list * styles: System.Globalization.TimeSpanStyles * culture: string
+    /// A Guid's 16 bytes as .NET keeps them: Guid.ParseExact(text, format), or Guid.Parse(text) in any of its formats ("").
+    | Guid of format: string
+    /// An enum's number, one of its own integers: Enum.Parse(text, ignoreCase). Its members (the bits of each one's number), several of them behind commas, or a number.
+    | Member of members: (string * int64) list * ignoreCase: bool
 
 /// How ScalarFunction.FormattedText writes a value.
 [<RequireQualifiedAccess>]

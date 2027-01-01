@@ -64,20 +64,47 @@ module internal OperatorAndUdfTranslator =
             | _ -> false)
 
     /// Checked integer arithmetic (`checked(x + 1)`, `checked(-x)`) of type `resultType`: computed in a type that holds every
-    /// result (Int64 for int, DECIMAL(38,0) for uint and long, and ulong but for a product, which it does not hold: None),
-    /// then narrowed back by CheckedNarrow, which throws OverflowException where .NET does.
+    /// result (Int64 for int and narrower, DECIMAL(38,0) for uint, long and ulong), then narrowed back by CheckedNarrow, which throws
+    /// OverflowException where .NET does. A product of two ulongs may have 39 digits: that fails as an overflow too, which the managed
+    /// engine looks at on the rows of the narrowing's guard alone (another one may not: None).
     let private checkedIntegral (op: ExpressionType) (resultType: Type) (compute: (ScalarExpr -> ScalarExpr) -> ScalarExpr) : ScalarExpr option =
         let core = ClrTypeHelper.UnwrapCoreType resultType
         let wide =
             match Type.GetTypeCode core with
-            | TypeCode.Int32 -> Some LogicalTypes.Int64
+            | TypeCode.SByte | TypeCode.Byte | TypeCode.Int16 | TypeCode.UInt16 | TypeCode.Int32 -> Some LogicalTypes.Int64
             | TypeCode.UInt32 | TypeCode.Int64 -> Some(LogicalTypes.decimalOf 38 0)
-            | TypeCode.UInt64 when op <> ExpressionType.MultiplyChecked -> Some(LogicalTypes.decimalOf 38 0)
+            | TypeCode.UInt64 when op <> ExpressionType.MultiplyChecked || managedEngine () -> Some(LogicalTypes.decimalOf 38 0)
             | _ -> None
         Option.map2
             (fun wide target -> ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded (compute (fun e -> ScalarExpr.Cast(e, wide, false))))
             wide
             (LogicalTypes.tryOfClrType core)
+
+    /// The operator `checked` arithmetic is without it, for operands that are no integers: a floating number does not overflow, and a decimal, a
+    /// DateTime or a TimeSpan does so checked or not. (These another engine leaves to .NET, as it always did: it keeps fewer places.)
+    let private unchecked (op: ExpressionType) (left: Type) (right: Type) : ExpressionType =
+        if isIntegralClrType left && isIntegralClrType right then op
+        elif not (managedEngine () || NaNSemantics.isFloatingClrType left && NaNSemantics.isFloatingClrType right) then op
+        else
+            match op with
+            | ExpressionType.AddChecked -> ExpressionType.Add
+            | ExpressionType.SubtractChecked -> ExpressionType.Subtract
+            | ExpressionType.MultiplyChecked -> ExpressionType.Multiply
+            | _ -> op
+
+    /// `~x` of an integer of type `t`: its bits against ones in every place.
+    let private complement (t: Type) (x: ScalarExpr) : ScalarExpr =
+        let ones =
+            match Type.GetTypeCode(ClrTypeHelper.UnwrapCoreType t) with
+            | TypeCode.SByte -> LiteralValue.Int8 -1y
+            | TypeCode.Byte -> LiteralValue.UInt8 Byte.MaxValue
+            | TypeCode.Int16 -> LiteralValue.Int16 -1s
+            | TypeCode.UInt16 -> LiteralValue.UInt16 UInt16.MaxValue
+            | TypeCode.Int32 -> LiteralValue.Int32 -1
+            | TypeCode.UInt32 -> LiteralValue.UInt32 UInt32.MaxValue
+            | TypeCode.Int64 -> LiteralValue.Int64 -1L
+            | _ -> LiteralValue.UInt64 UInt64.MaxValue
+        ScalarExpr.Binary(BinaryOp.Xor, x, ScalarExpr.Literal ones)
 
     /// Translates with `guard` in effect: a UDF translated by `translate` in context `ctx` runs only on rows where
     /// the guard is true, as C# evaluates the right of `&&` / `||`, a `?:` branch and the right of `??` only when
@@ -111,6 +138,7 @@ module internal OperatorAndUdfTranslator =
         (rightType: Type, rightS: ScalarExpr option)
         (resultType: Type)
         : ScalarExpr option =
+        let op = unchecked op leftType rightType
         let isComparison =
             match op with
             | ExpressionType.Equal | ExpressionType.NotEqual
@@ -246,6 +274,7 @@ module internal OperatorAndUdfTranslator =
         (right: Expression)
         (resultType: Type)
         : ScalarExpr option =
+        let op = unchecked op left.Type right.Type
         let left, right = asCharacters op left right
         // Two C# arrays or Lists are equal where they are one object: no two rows' are, which the engine (comparing their
         // elements) does not know. A comparison with null is a null test.
@@ -457,6 +486,9 @@ module internal OperatorAndUdfTranslator =
         // checked(-x) of an integer throws for its least value, which has no opposite in the type.
         | ExpressionType.NegateChecked when isIntegralClrType operand.Type ->
             eval ctx operand |> Option.bind (fun x -> checkedIntegral op targetType (fun widen -> ScalarExpr.Unary(UnaryOp.Negate, widen x)))
+        // (C# writes `~x` of an integer as a Not.)
+        | ExpressionType.Not
+        | ExpressionType.OnesComplement when isIntegralClrType operand.Type -> eval ctx operand |> Option.map (complement operand.Type)
         | _ -> eval ctx operand |> Option.bind (translateUnary op)
 
     // =========================================================================
@@ -528,7 +560,7 @@ module internal OperatorAndUdfTranslator =
         if isNull m || isNull m.DeclaringType then false
         else
             m.DeclaringType = typeof<System.Linq.Queryable>
-            || isEngineMethod m
+            || isEngineMethod m && m.DeclaringType <> typeof<Kaminari.Sazanami.Data.Udf.NetValues>
 
     /// What a callback gives as a column takes it: a sequence (`IEnumerable<T>`, lazy and of any class) as an array, an F#
     /// option as its value or null, any other value as it is.
