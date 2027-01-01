@@ -77,20 +77,25 @@ internal static unsafe class ValueCounts
         }
     }
 
-    // (The counts in order: added up so, the last bits are the same whatever order they came in.)
-    private static double Entropy(Span<long> counts)
+    private static double Entropy(ReadOnlySpan<long> counts)
     {
         long total = 0;
-        foreach (long count in counts) total += count;
-        counts.Sort();
-        double entropy = 0;
+        Int128 weights = 0;
         foreach (long count in counts)
         {
-            double share = (double)count / total;
-            entropy -= share * Math.Log2(share);
+            total += count;
+            weights += Weight(count);
         }
-        return entropy + 0.0; // (one value: 0, not -0)
+        return Entropy(weights, total);
     }
+
+    private const double Unit = 1L << 60;
+
+    /// <summary>A count times its logarithm (log2), in whole 2^60ths: added up, and taken away again, such weights leave nothing behind and come to the same in any order.</summary>
+    public static Int128 Weight(long count) => count < 2 ? 0 : (Int128)(count * Math.Log2(count) * Unit);
+
+    /// <summary>The entropy of <paramref name="total"/> values (one at least) whose counts' weights come to <paramref name="weights"/>; of one value alone 0.</summary>
+    public static double Entropy(Int128 weights, long total) => (double)(Weight(total) - weights) / Unit / total;
 
     private readonly struct ByValue(ColumnBlock values, int* rows) : IComparer<int>
     {

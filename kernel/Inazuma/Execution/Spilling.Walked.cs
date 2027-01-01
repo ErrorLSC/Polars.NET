@@ -274,6 +274,7 @@ internal sealed partial class WindowSink
                         : function.Kind is WindowKind.Shift or WindowKind.ShiftNonNull ? work.Walked(function, all, null, null)
                         : work.Walked(function, own, null, _carried[f]));
                 }
+                work.Forget();
                 Give(result, _held + _done, end - _done);
                 _begun += own.Count - (goesOn ? 1 : 0);
                 _before = own.Behind();

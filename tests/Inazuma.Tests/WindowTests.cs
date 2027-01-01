@@ -669,8 +669,8 @@ public sealed class WindowTests
     {
         string[] Parts(ScalarExpr e) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Project(Scan(), ("x", e)), [SourceBinding.NewTable(NoRows)])).Parts];
         (ScalarExpr, bool, bool)[] order = [(Col("L"), false, false)];
-        Assert.Equal(["Project: Count(DISTINCT col(\"L\")) OVER ( PARTITION BY col(\"I\") ORDER BY col(\"L\") ASC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"], Parts(Bin(BinaryOp.Add, Over(Agg(AggKind.Count, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, -2, 0)), Col("L"))));
-        Assert.Contains("OVER", Assert.Single(Parts(Over(Agg(AggKind.Count, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, 0, null)))));
+        Assert.Equal(["Project: BitAnd(DISTINCT col(\"L\")) OVER ( PARTITION BY col(\"I\") ORDER BY col(\"L\") ASC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"], Parts(Bin(BinaryOp.Add, Over(Agg(AggKind.BitAnd, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, -2, 0)), Col("L"))));
+        Assert.Contains("OVER", Assert.Single(Parts(Over(Agg(AggKind.BitAnd, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, 0, null)))));
         Assert.Contains("rank", Assert.Single(Parts(Fn(ScalarFunction.NewRank(RankMethod.Random, null)))));
         Assert.Contains("cum_prod", Assert.Single(Parts(Over(Fn(ScalarFunction.CumProd, Col("L"), Flag(false)), []))));
         // Distances of a key without any, of several keys; a rolling aggregate by something else than the window's order.

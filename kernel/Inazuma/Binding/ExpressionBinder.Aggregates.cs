@@ -183,6 +183,9 @@ internal sealed partial class ExpressionBinder
     /// <summary>Whether an aggregate of values of <paramref name="type"/> is made of a list of them by a step of its own (<see cref="ListAggregateStep"/>).</summary>
     public static bool ByItems(AggKind kind, IArrowType type) => (kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile || kind.IsNumbers || kind.IsMedianDeviation || kind.IsCounts) && Aggregates(kind, type);
 
+    /// <summary>Whether an aggregate of each value of a frame once is the engine's: how many there are, their sum or mean, or what <see cref="ByItems"/> has.</summary>
+    public static bool ByValuesOnce(AggKind kind, IArrowType type) => ByItems(kind, type) || kind.IsCount && OrderedPrefix.CanImage(ValueTypes.ValueType(type)) || (kind.IsSum || kind.IsSumOrNull || kind.IsMean) && Aggregates(kind, type);
+
     /// <summary>The type of what is made of the counts of values of <paramref name="of"/>, as the blocks hold it.</summary>
     private static IArrowType CountedType(AggKind kind, IArrowType of) => Execution.Aggregate.RuleOf(kind).Statistic switch
     {

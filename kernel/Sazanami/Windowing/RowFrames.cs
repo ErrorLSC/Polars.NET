@@ -285,6 +285,9 @@ internal sealed unsafe class RowFrames : IDisposable
     /// <summary>Where the frame of the row at <paramref name="place"/> begins: no row behind it reads one before that.</summary>
     public int LowAt(int place) => EndsOf(UnitStarts == null ? place : RowPartitions.At(UnitStarts, Units, place)).Low;
 
+    /// <summary>The place behind the frame of the row at <paramref name="place"/>: no row before it reads that one or one behind it.</summary>
+    public int HighAt(int place) => EndsOf(UnitStarts == null ? place : RowPartitions.At(UnitStarts, Units, place)).High;
+
     private (int Low, int High) EndsOf(int unit)
     {
         int low, high;
@@ -358,6 +361,30 @@ internal sealed unsafe class RowFrames : IDisposable
                 count = Math.Min(Step, to - place);
                 PartsOf(place, count, parts);
                 for (int k = 0; k < count; k++) byRow[order[place + k]] = parts[k];
+            }
+        });
+    }
+
+    /// <summary>Each frame by row, one whole part where no rows are left out.</summary>
+    public void AllParts(FrameParts* byRow, int threads)
+    {
+        if (Excluded != ExcludedRows.None)
+        {
+            Parts(byRow, threads);
+            return;
+        }
+        int* order = _partitions.Order, units = UnitStarts;
+        RowPartitions.Each(_partitions.Rows, threads, (from, to) =>
+        {
+            int* own = stackalloc int[2 * Step]; // once for many rows: that it is zeroed does not matter
+            FrameParts* parts = stackalloc FrameParts[Step];
+            for (int unit = UnitFrom(from), end = UnitFrom(to), count; unit < end; unit += count) // never past the end: that may be the last number there is
+            {
+                int* lows = own, highs = own + Step;
+                count = Math.Min(Step, end - unit);
+                Ends(unit, count, ref lows, ref highs);
+                for (int k = 0; k < count; k++) parts[k] = new(lows[k], highs[k], -1, highs[k], highs[k]);
+                WindowFolds.Spread(order, unit, count, units, parts, byRow);
             }
         });
     }

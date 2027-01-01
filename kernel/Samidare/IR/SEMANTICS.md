@@ -725,8 +725,10 @@ peers but not itself (`Ties`), those of them that were in it.
 `First` and `Last` over a frame are the values of its first and last rows, whichever of several peers the backend puts there.
 
 `List` over a frame gives each row its frame's values in the window's order, nulls among them. A list, a first and a last value may be of the rows a condition is true for (`Filter`), the latter two in an order of
-their own (`SortBy`): of rows tied in it the first, or the last, in the window's. What is made of all the values of a group (`Median`, `Quantile`, `Mode`, `MedianDeviation`, `Counts`, and a distinct aggregate that does
-not begin with the partition) is made of that list, row by row: its time follows the frames' sizes, where that of every other aggregate follows the rows.
+their own (`SortBy`): of rows tied in it the first, or the last, in the window's. What is made of all the values of a group (`Median`, `Quantile`, `Mode`, `MedianDeviation`, `Counts`, and a distinct aggregate)
+comes to what the list of the frame's values would: of a distinct one each value counts once. A distinct sum or mean of floating values is added up in the order of the values.
+
+The engine's time follows the rows, not the frames' sizes, but for what is as large as the frames (a list, a histogram by the different values of each), the distinct values of such a list and the mode of structs.
 
 **Ranks.** `Rank` without arguments is the row's in the window's order, from 1: with `Min`, `Max` and `Average` by the number
 of rows before its peers, with `Dense` by the number of groups of peers, with `Ordinal` the row's number (without `orderBy`

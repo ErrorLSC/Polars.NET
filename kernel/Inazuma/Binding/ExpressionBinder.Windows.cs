@@ -19,9 +19,10 @@ internal sealed partial class ExpressionBinder
     /// <summary>
     /// An aggregate or a function of the rows of a window in the order <paramref name="orderBy"/>, whose keys but for literals are in <paramref name="keys"/>,
     /// without its window yet; null when it is not supported: <paramref name="whole"/>, or a part of it, is noted then.
+    /// With <paramref name="once"/> it is of each value of a frame once.
     /// A list and a first or a last value may be of the rows <paramref name="where"/> is true for alone, the latter two in an order of <paramref name="steps"/>.
     /// </summary>
-    public WindowFunction? Window(ScalarExpr function, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys, WindowFrame frame, ScalarExpr whole, Scope scope, string node, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default)
+    public WindowFunction? Window(ScalarExpr function, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys, WindowFrame frame, ScalarExpr whole, Scope scope, string node, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default, bool once = false)
     {
         if (SpanOf(frame, orderBy, keys) is not var (span, reversed, distances)) return Refused();
         if (function is ScalarExpr.Aggregation { expr: var over } aggregation)
@@ -29,11 +30,13 @@ internal sealed partial class ExpressionBinder
             // How many rows have a value that all have is how many there are.
             if (aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
             if (Aggregate(aggregation, scope, node, whole, where, steps) is not { } aggregate) return null;
-            // (A list's rows are told by where its frame begins and ends, in the window's own order.)
-            if (aggregate.Lists) return aggregate.Steps.Length > 0 ? Refused() : new(WindowKind.Aggregate, aggregate) { Frame = distances ?? DistancesOf(span, reversed) };
+            if (aggregate.Lists && aggregate.Steps.Length > 0) return Refused();
+            WindowFunction ofFrame = new(WindowKind.Aggregate, aggregate with { Distinct = aggregate.Distinct || once }) { Frame = distances ?? DistancesOf(span, reversed) };
+            // (A list's rows are told by where its frame begins and ends, in the window's own order; so is what goes by all the values of a frame, or by each once.)
+            if (aggregate.Lists || once) return ofFrame;
             WindowFunction reads = new(WindowKind.Aggregate, aggregate) { Span = span, Reversed = reversed, Frame = distances };
-            // All the values of a partition are counted once, or put in order, as a grouping's are: not those of a frame, row after row.
-            return (aggregate.Distinct || aggregate.Collects) && !reads.OfWhole ? Refused() : reads;
+            // (All those of a partition are a grouping's.)
+            return !aggregate.Distinct && !aggregate.Collects || reads.OfWhole ? reads : aggregate.Distinct ? Refused() : ofFrame;
         }
         if (function is ScalarExpr.Udf { invoker: UdfInvoker.Scan { Item: var call } } udf)
         {

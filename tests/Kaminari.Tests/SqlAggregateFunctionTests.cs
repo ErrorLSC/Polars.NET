@@ -61,7 +61,49 @@ public sealed class SqlAggregateFunctionTests
     [InlineData("entropy(x) OVER (ORDER BY x ROWS 1 PRECEDING)", "0/1/1/1")]
     [InlineData("map_values(histogram(x, [2, 3]) OVER (ORDER BY x))", "[1, 0]/[2, 0]/[2, 1]/[2, 1, 1]")]
     [InlineData("kurtosis_pop(x) OVER (PARTITION BY x % 2)", "-2/-2/-2/-2")]
+    [InlineData("count(DISTINCT x // 2) OVER (ORDER BY x ROWS 1 PRECEDING)", "1/2/1/2")]
+    [InlineData("sum(DISTINCT x // 2) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)", "3/3/3/2")]
+    [InlineData("avg(DISTINCT x // 2) OVER (ORDER BY x ROWS 2 PRECEDING)", "0/0.5/0.5/1.5")]
+    [InlineData("quantile_disc(x, 0.7) OVER (ORDER BY x ROWS 2 PRECEDING EXCLUDE CURRENT ROW)", "NULL/1/2/3")]
+    [InlineData("approx_top_k(x % 2, 1) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)", "[1]/[1]/[0]/[1]")]
     public void Over_a_frame(string window, string expected) => Assert.Equal(expected, SqlAnswers.Of($"SELECT {window} FROM range(1, 5) t(x) ORDER BY x"));
+
+    // d: numbers with both zeros, NaN and nulls; b: few values, and nulls.
+    private const string Mixed = """
+        (SELECT i, h, CASE WHEN h % 11 = 0 THEN NULL ELSE h % 9 END b, CASE h % 13 WHEN 0 THEN NULL WHEN 1 THEN 'nan'::DOUBLE WHEN 2 THEN '-0.0'::DOUBLE WHEN 3 THEN 0 ELSE h % 97 / 4.0 END d
+         FROM (SELECT i, (i * 7919 + i * i % 31) % 40009 h FROM range(
+        """;
+
+    /// <summary>What is kept of a frame from row to row comes to what is made of the list of its values: no row differs.</summary>
+    [Theory]
+    [InlineData("ORDER BY i ROWS BETWEEN 20 PRECEDING AND 3 PRECEDING")]
+    [InlineData("ORDER BY i DESC ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING")]
+    [InlineData("PARTITION BY i % 5 ORDER BY i // 15 RANGE UNBOUNDED PRECEDING EXCLUDE TIES")]
+    [InlineData("PARTITION BY i % 2 ORDER BY i // 6 GROUPS BETWEEN 3 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP")]
+    public void A_frame_as_its_list(string window) => Assert.Equal("0|0|0|0|0|0|0|0", SqlAnswers.Of($"""
+        SELECT count_if(a), count_if(c), count_if(e), count_if(f), count_if(g), count_if(n), count_if(o), count_if(p)
+        FROM (SELECT a IS DISTINCT FROM list_median(l) a,
+            c IS DISTINCT FROM list_mad(l) c,
+            e IS DISTINCT FROM list_mode(m) e,
+            f IS DISTINCT FROM coalesce(list_entropy(m), 0) f,
+            g IS DISTINCT FROM list_histogram(m) g,
+            n IS DISTINCT FROM list_sum(list_distinct(m)) n,
+            o IS DISTINCT FROM list_median(list_distinct(l)) o,
+            p IS DISTINCT FROM list_reverse_sort(k)[1:3] p
+        FROM (SELECT median(d) OVER w a, mad(d) OVER w c, mode(b) OVER w e, entropy(b) OVER w f, histogram(b) OVER w g, sum(DISTINCT b) OVER w n, median(DISTINCT d) OVER w o, max(d, 3) OVER w p,
+            list(d) OVER w l, list(b) OVER w m, list(d) FILTER (WHERE d IS NOT NULL) OVER w k FROM {Mixed}300) t(i))) WINDOW w AS ({window})))
+        """));
+
+    /// <summary>The same where several threads have a piece of one partition each, and its values are many.</summary>
+    [Fact]
+    public void A_frame_as_its_list_over_many_rows() => Assert.Equal("0|0|0|0", SqlAnswers.Of($"""
+        SELECT count_if(a), count_if(c), count_if(e), count_if(p)
+        FROM (SELECT a IS DISTINCT FROM list_median(l) a,
+            c IS DISTINCT FROM list_mad(l) c,
+            e IS DISTINCT FROM list_mode(l) e,
+            p IS DISTINCT FROM list_reverse_sort(l)[1:2] p
+        FROM (SELECT median(h) OVER w a, mad(h) OVER w c, mode(h) OVER w e, max(h, 2) OVER w p, list(h) OVER w l FROM {Mixed}40000) t(i))) WINDOW w AS (ORDER BY i ROWS 99 PRECEDING)))
+        """));
 
     [Theory]
     [InlineData("(1, 1), (2, NULL), (3, 4), (4, NULL)", "1/2/4/5")]

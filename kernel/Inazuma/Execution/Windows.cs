@@ -40,6 +40,9 @@ internal enum WindowKind
 /// </summary>
 internal sealed record FrameDistances(FrameUnit Unit, long? Start, long? Finish, ExcludedRows Excluded = ExcludedRows.None);
 
+/// <summary>The least (<paramref name="Greatest"/>: the greatest) values that are not null, <paramref name="Most"/> at most, or with <paramref name="Once"/> as many different ones.</summary>
+internal sealed record FrameEnd(bool Greatest, int Most, bool Once);
+
 /// <summary>A function of the rows around each row, in the order <paramref name="Order"/> (by number) of a <see cref="WindowSink"/>.</summary>
 /// <param name="Kind">What it does.</param>
 /// <param name="Of">The aggregate, or at least the input and the type of the values.</param>
@@ -62,6 +65,9 @@ internal sealed record WindowFunction(WindowKind Kind, Aggregate Of, int Order =
     public long Offset { get; init; }
 
     public TiedRanks Tied { get; init; }
+
+    /// <summary>Of a list over a frame: its least or greatest values alone, in order, so many at most; null where there are none.</summary>
+    public FrameEnd? Ends { get; init; }
 
     /// <summary>The method of a scan, and what it is given.</summary>
     public ScannedBy? Scan { get; init; }
@@ -216,6 +222,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                 finally
                 {
                     reversed?.Dispose();
+                    Forget();
                     foreach (RowFrames frames in known.Values) frames.Dispose();
                 }
             }
@@ -517,7 +524,9 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                     return Rows(input, rows => WindowRanks.ShiftedAmong(partitions, new(valid), function.Offset, rows, threads));
             }
             AggKind kind = of.Kind;
-            if (of.Lists) return new FrameLists(input, _rows, partitions, around.Frames!, of.Keep < 0 ? null : True(of.Keep), ExactExpressions.Text(of.Shown), threads);
+            if (function.Ends is { } ends) return Ends(function, ends, around, input, valid);
+            if (of.Lists) return Lists(of, around, input, of.Keep < 0 ? null : True(of.Keep));
+            if (of.Collects || of.Distinct && kind.IsCount) return OfAllValues(function, around, input, valid);
             if (of.Picks && (of.Keep >= 0 || of.Steps.Length > 0))
             {
                 bool isLast = kind.IsLast || kind.IsLastNonNull;
@@ -601,7 +610,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
             }
 
             WindowColumn Folded<TFold, TState, TValue>(TFold fold, bool nullable, bool bits = false) where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged =>
-                this.Folded<TFold, TState, TValue>(function, around, fold, nullable, valid, bits);
+                of.Distinct ? FoldedOnce<TFold, TState, TValue>(function, around, fold) : this.Folded<TFold, TState, TValue>(function, around, fold, nullable, valid, bits);
         }
 
         private readonly struct Numbers(WindowWork work, WindowFunction function, Around around, ColumnBlock input, ulong* valid) : INumericVisitor<WindowColumn>
@@ -631,7 +640,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
             }
 
             private WindowColumn Folded<TFold, TState, TValue>(TFold fold, bool nullable) where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged =>
-                work.Folded<TFold, TState, TValue>(function, around, fold, nullable, valid, bits: false);
+                function.Of.Distinct ? work.FoldedOnce<TFold, TState, TValue>(function, around, fold) : work.Folded<TFold, TState, TValue>(function, around, fold, nullable, valid, bits: false);
         }
 
         // The least or the greatest of numbers, or of booleans as the bytes 0 and 1 (`bits`: read as bits again).
