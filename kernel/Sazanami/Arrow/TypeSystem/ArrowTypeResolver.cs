@@ -241,19 +241,28 @@ public static class ArrowTypeResolver
     // =================================================================================
     // 4. Reverse Mapping (Arrow -> .NET) - Keep this for ArrowToDbStream
     // =================================================================================
-    public static Type GetNetTypeFromArrowType(IArrowType arrowType)
+    public static Type GetNetTypeFromArrowType(IArrowType arrowType) => GetNetTypeFromArrowType(arrowType, nullableItems: false);
+
+    /// <param name="arrowType">The Arrow type.</param>
+    /// <param name="nullableItems">Whether the values within lists and maps are of types that hold a null: <c>int?[]</c>, not <c>int[]</c>.</param>
+    internal static Type GetNetTypeFromArrowType(IArrowType arrowType, bool nullableItems)
     {
+        Type Item(IArrowType item)
+        {
+            Type type = GetNetTypeFromArrowType(item, nullableItems);
+            return nullableItems && type.IsValueType ? typeof(Nullable<>).MakeGenericType(type) : type;
+        }
         return arrowType switch
         {
-            ListType list => GetNetTypeFromArrowType(list.ValueDataType).MakeArrayType(),
-            LargeListType largeList => GetNetTypeFromArrowType(largeList.ValueDataType).MakeArrayType(),
-            FixedSizeListType fixedSizeList => GetNetTypeFromArrowType(fixedSizeList.ValueDataType).MakeArrayType(),
-            DictionaryType dict => GetNetTypeFromArrowType(dict.ValueType),
+            ListType list => Item(list.ValueDataType).MakeArrayType(),
+            LargeListType largeList => Item(largeList.ValueDataType).MakeArrayType(),
+            FixedSizeListType fixedSizeList => Item(fixedSizeList.ValueDataType).MakeArrayType(),
+            DictionaryType dict => GetNetTypeFromArrowType(dict.ValueType, nullableItems),
 
             // A map is read as a dictionary (a key repeated in a map keeps its first value).
             MapType map => typeof(Dictionary<,>).MakeGenericType(
-                                GetNetTypeFromArrowType(map.KeyField.DataType),
-                                GetNetTypeFromArrowType(map.ValueField.DataType)),
+                                GetNetTypeFromArrowType(map.KeyField.DataType, nullableItems: false),
+                                Item(map.ValueField.DataType)),
 
             // Structs have heterogeneous fields. Without runtime code generation,
             // mapping to an array of objects or a dynamic expando is the safest fallback.

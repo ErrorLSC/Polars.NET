@@ -20,6 +20,31 @@ internal static class NullItems<T>
         || typeof(T).IsGenericType && typeof(T).GetGenericTypeDefinition() == typeof(FSharpValueOption<>);
 }
 
+/// <summary>A list or map column read as the nullable type of its items, opened at the first row that holds a null.</summary>
+internal sealed class NullableReading(IArrowType type)
+{
+    private ColumnAccessor? _accessor;
+    private IArrowArray? _array;
+    private bool _isBound;
+
+    public void SetBatch(IArrowArray array) => (_array, _isBound) = (array, false);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Arrays and dictionaries of numbers, texts, dates and the like, none of whose members is looked for.")]
+    public object? GetValue(int index)
+    {
+        _accessor ??= ColumnAccessorFactory.Create(new Field("", type, true), ArrowTypeResolver.GetNetTypeFromArrowType(type, nullableItems: true));
+        if (!_isBound) _accessor.SetBatch(_array!);
+        _isBound = true;
+        return _accessor.GetAnyValue(index);
+    }
+
+    public void Dispose()
+    {
+        _accessor?.Dispose();
+        _array = null;
+    }
+}
+
 internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement> : TypedColumnAccessor<TElement[]>,
     ITypedAccessor<TElement[]>,
     ITypedAccessor<List<TElement>>,
@@ -37,6 +62,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     private readonly TypedColumnAccessor<TElement> _items;
     private readonly int _fixedListSize;
     private bool _looksForNulls;
+    private readonly NullableReading _nullable;
     // Where the items of each row start: one of them, by the list's type; neither for lists of a fixed size.
     private int* _offsets;
     private long* _largeOffsets;
@@ -45,6 +71,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     public ListAccessor(Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
     {
         TargetType = targetType;
+        _nullable = new(arrowType);
 
         IArrowType innerArrowType = arrowType switch
         {
@@ -77,6 +104,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     {
         _offsets = null;
         _largeOffsets = null;
+        _nullable.SetBatch(array);
         switch (array)
         {
             case ListArray list:
@@ -115,6 +143,22 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
         if (_offsets != null) return (_offsets[index], _offsets[index + 1] - _offsets[index]);
         if (_largeOffsets != null) return (checked((int)_largeOffsets[index]), (int)(_largeOffsets[index + 1] - _largeOffsets[index]));
         return ((index + _offset) * _fixedListSize, _fixedListSize);
+    }
+
+    internal override object? GetAnyValue(int index) => !IsNullFast(index) && HoldsUnreadableNull(index) ? _nullable.GetValue(index) : GetValue(index);
+
+    internal override bool HoldsUnreadableNull(int index)
+    {
+        var (start, length) = Items(index);
+        for (int i = start; i < start + length; i++)
+        {
+            if (_childAccessor.IsNull(i))
+            {
+                if (_looksForNulls) return true;
+            }
+            else if (_childAccessor.HoldsUnreadableNull(i)) return true;
+        }
+        return false;
     }
 
     public override TElement[] GetTypedValue(int index)
@@ -199,6 +243,7 @@ internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(Dynamicall
     public override void Dispose()
     {
         _childAccessor.Dispose();
+        _nullable.Dispose();
         _offsets = null;
         _largeOffsets = null;
         base.Dispose();
@@ -307,7 +352,7 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         var dict = new Dictionary<string, object?>(_childAccessors.Length);
         for (int i = 0; i < _childAccessors.Length; i++)
         {
-            dict[_dictFieldNames![i]] = _childAccessors[i].IsNull(index) ? null : _childAccessors[i].GetValue(index);
+            dict[_dictFieldNames![i]] = _childAccessors[i].IsNull(index) ? null : _childAccessors[i].GetAnyValue(index);
         }
         return (T)(object)dict;
     }
@@ -408,7 +453,7 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
             ColumnAccessor field = _childAccessors[i];
             items[i] = field.IsNull(index) ? NullItems<TElement>.AreTaken ? default! : throw RowNull.OfItem<TElement>("fields", Column, index)
                 : _typedChildAccessors[i] is { } typed ? typed.GetTypedValue(index)
-                : (TElement)field.GetValue(index)!;
+                : (TElement)(typeof(TElement) == typeof(object) ? field.GetAnyValue(index) : field.GetValue(index))!;
         }
     }
 
@@ -626,12 +671,14 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
     private readonly ColumnAccessor _keys, _values;
     private readonly ITypedAccessor<TKey>? _typedKeys;
     private readonly ITypedAccessor<TValue>? _typedValues;
+    private readonly NullableReading _nullable;
 
     // openKey and openValue make the accessors of the keys' and values' fields; without them, they are found by reflection.
     public MapAccessor(Type targetType, IArrowType arrowType, bool foldNulls = false,
         Func<Field, bool, ColumnAccessor>? openKey = null, Func<Field, bool, ColumnAccessor>? openValue = null)
     {
         TargetType = targetType;
+        _nullable = new(arrowType);
         StructType entries = MapAccessorTypes.Entries(arrowType) ?? throw new InvalidOperationException($"{arrowType} holds no map.");
         static int Find(IReadOnlyList<Field> fields, string name, int fallback)
         {
@@ -659,6 +706,7 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
     public override void SetBatch(IArrowArray array)
     {
         _array = array;
+        _nullable.SetBatch(array);
         BindNullBitmap(array);
         var entries = (StructArray)(array switch
         {
@@ -680,18 +728,37 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
         set => base.Column = _values.Column = value;
     }
 
+    internal override object? GetAnyValue(int index) => !IsNullFast(index) && HoldsUnreadableNull(index) ? _nullable.GetValue(index) : GetValue(index);
+
+    internal override bool HoldsUnreadableNull(int index)
+    {
+        var (start, end) = Entries(index);
+        for (int i = start; i < end; i++)
+        {
+            if (_values.IsNull(i))
+            {
+                if (!NullItems<TValue>.AreTaken) return true;
+            }
+            else if (_values.HoldsUnreadableNull(i)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Where the entries of a row lie among those of all.</summary>
+    private (int Start, int End) Entries(int index) => _array switch
+    {
+        ListArray list => (list.ValueOffsets[index], list.ValueOffsets[index + 1]),
+        LargeListArray largeList => (checked((int)largeList.ValueOffsets[index]), checked((int)largeList.ValueOffsets[index + 1])),
+        _ => throw new InvalidDataException("Invalid map array."),
+    };
+
     public override Dictionary<TKey, TValue> GetTypedValue(int index)
     {
-        var (start, end) = _array switch
-        {
-            ListArray list => (list.ValueOffsets[index], list.ValueOffsets[index + 1]),
-            LargeListArray largeList => (largeList.ValueOffsets[index], largeList.ValueOffsets[index + 1]),
-            _ => throw new InvalidDataException("Invalid map array."),
-        };
-        var result = new Dictionary<TKey, TValue>(checked((int)(end - start)));
+        var (start, end) = Entries(index);
+        var result = new Dictionary<TKey, TValue>(end - start);
         try
         {
-            Read(result, checked((int)start), checked((int)end), index);
+            Read(result, start, end, index);
         }
         catch (InvalidOperationException e) when (RowNull.In(e, index) is { } failure)
         {

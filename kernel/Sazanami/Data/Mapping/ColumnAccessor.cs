@@ -60,6 +60,15 @@ public abstract unsafe class ColumnAccessor : IDisposable
     public abstract bool IsNull(int index);
     public abstract object? GetValue(int index);
 
+    /// <summary>
+    /// The value for a reader that says no type of its own: as <see cref="GetValue"/>, but a list or a map that holds a null, which its items' type
+    /// has no place for, as one of the nullable type (<c>int?[]</c> for <c>int[]</c>).
+    /// </summary>
+    internal virtual object? GetAnyValue(int index) => GetValue(index);
+
+    /// <summary>Whether a list or a map at a row holds a null, at any depth, that <see cref="TargetType"/> has no place for.</summary>
+    internal virtual bool HoldsUnreadableNull(int index) => false;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     protected static byte* GetBufferPointer(ReadOnlyMemory<byte> memory, ref MemoryHandle handle)
     {

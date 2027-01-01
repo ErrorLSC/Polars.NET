@@ -264,7 +264,7 @@ public sealed class ArrowToDbStream : DbDataReader
     public override object GetValue(int ordinal)
     {
         if (IsDBNull(ordinal)) return DBNull.Value;
-        return _accessors[ordinal].GetValue(_currentRowIndex)!;
+        return _accessors[ordinal].GetAnyValue(_currentRowIndex)!;
     }
 
     public override int GetValues(object[] values)

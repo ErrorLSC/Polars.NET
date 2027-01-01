@@ -244,6 +244,20 @@ public sealed class SqlTypeTests
         Assert.Equal([Uuid(1)], Assert.IsAssignableFrom<System.Collections.IEnumerable>(reader.GetValue(0)).Cast<object>());
     }
 
+    /// <summary>A list or a map with a NULL in it, read without a type, is one of a nullable type; one without keeps the type the column says.</summary>
+    [Fact]
+    public void NullsWithinAValueReadWithoutAType_AreNulls()
+    {
+        using System.Data.Common.DbDataReader reader = Catalog().Query("SELECT [1, NULL], [[1, NULL], NULL], MAP {'a': NULL, 'b': 1.5::DOUBLE}, {'l': [true, NULL]}, [1, 2]").ToDataReader();
+        Assert.True(reader.Read());
+        Assert.Equal([1, null], Assert.IsType<int?[]>(reader.GetValue(0)));
+        int?[]?[] nested = [[1, null], null];
+        Assert.Equal(nested, Assert.IsType<int?[][]>(reader.GetValue(1)));
+        Assert.Equal(new Dictionary<string, double?> { ["a"] = null, ["b"] = 1.5 }, Assert.IsType<Dictionary<string, double?>>(reader.GetValue(2)));
+        Assert.Equal([true, null], Assert.IsType<bool?[]>(Assert.Single(Assert.IsType<object[]>(reader.GetValue(3)))));
+        Assert.Equal([1, 2], Assert.IsType<int[]>(reader.GetValue(4)));
+    }
+
     public sealed record Stored(int Id, Guid User, Guid? Parent);
 
     /// <summary>UUIDs as other writers have them in files, their bytes big end first: read as the Guids they are, compared by the reader too, in LINQ and in SQL.</summary>
