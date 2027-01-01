@@ -273,14 +273,37 @@ internal static unsafe partial class BlockKernels
         return flat;
     }
 
+    /// <summary>For two bits the masks of two values of 16 bytes.</summary>
+    internal static readonly ulong[] PairMasks = [0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue];
+
+    /// <summary>
+    /// For each row the value of 16 bytes of <paramref name="x"/> where <paramref name="take"/> has its bit, else that of <paramref name="y"/>, one for every row where
+    /// <paramref name="step"/> is 0. Two at a time, by a mask looked up: a choice by <c>?:</c> is a branch here, which rows in no pattern mislead.
+    /// </summary>
+    internal static void Pick(ReadOnlySpan<ulong> take, Int128* x, Int128* y, int step, Int128* target, int length)
+    {
+        if (length == 0) return;
+        int row = 0;
+        // (One value for all rows is put side by side with itself.)
+        Int128* pair = stackalloc Int128[2] { *y, *y };
+        fixed (ulong* masks = PairMasks)
+        fixed (ulong* bits = take)
+        {
+            for (; row + 2 <= length; row += 2)
+            {
+                Vector256<ulong> mask = Vector256.Load(masks + 4 * (bits[row >> 6] >> (row & 63) & 3));
+                Vector256.ConditionalSelect(mask, Vector256.Load((ulong*)(x + row)), Vector256.Load((ulong*)(step == 0 ? pair : y + row))).Store((ulong*)(target + row));
+            }
+        }
+        if (row < length) target[row] = (take[row >> 6] >> (row & 63) & 1) != 0 ? x[row] : y[row * step];
+    }
+
     private static T* Pick<T>(ReadOnlySpan<ulong> take, in ColumnBlock a, in ColumnBlock b, BlockScratch scratch) where T : unmanaged
     {
         T* target = scratch.RentPointer<T>(a.Length), x = (T*)a.Values, y = (T*)b.Values;
         if (sizeof(T) == 16)
         {
-            // (Of 16 bytes a choice by ?: is a branch, which rows in no pattern mislead.)
-            for (int row = 0; row < a.Length; row++)
-                Vector128.ConditionalSelect(Vector128.Create(-(long)(take[row >> 6] >> (row & 63) & 1)), Vector128.Load((long*)(x + row)), Vector128.Load((long*)(y + row))).Store((long*)(target + row));
+            Pick(take, (Int128*)x, (Int128*)y, 1, (Int128*)target, a.Length);
             return target;
         }
         for (int row = 0; row < a.Length; row++) target[row] = (take[row >> 6] >> (row & 63) & 1) != 0 ? x[row] : y[row];

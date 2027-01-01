@@ -156,11 +156,8 @@ internal static unsafe class AggregateKernels
         T* target = scratch.RentPointer<T>(length);
         if (typeof(TFrom) == typeof(T) && sizeof(T) == 16)
         {
-            // (Chosen without a branch, which nulls in no pattern mislead.)
-            Vector128<long> none = Vector128.Load((long*)&missing);
-            T* values = (T*)flat.Values;
-            for (int row = 0; row < length; row++)
-                Vector128.ConditionalSelect(Vector128.Create(-(long)(flat.Valid[row >> 6] >> (row & 63) & 1)), Vector128.Load((long*)(values + row)), none).Store((long*)(target + row));
+            Int128 none = Unsafe.As<T, Int128>(ref missing);
+            BlockKernels.Pick(new(flat.Valid, Masks.Words(length)), (Int128*)flat.Values, &none, 0, (Int128*)target, length);
             return target;
         }
         if (typeof(TFrom) == typeof(T)) flat.As<T>().CopyTo(new Span<T>(target, length));
@@ -212,7 +209,7 @@ internal static unsafe class AggregateKernels
     {
         Vector256<ulong> low = Vector256.Create(0xFFFF_FFFFUL), lows = default, highs = default;
         int row = 0;
-        fixed (ulong* masks = s_pairs)
+        fixed (ulong* masks = BlockKernels.PairMasks)
         {
             for (; row + 2 <= rows; row += 2)
             {
@@ -228,9 +225,6 @@ internal static unsafe class AggregateKernels
         if (row < rows && (valid == null || (valid[row >> 6] >> (row & 63) & 1) != 0)) sum += (UInt128)values[row];
         return (Int128)sum;
     }
-
-    /// <summary>For two bits the masks of two values of 128 bits.</summary>
-    private static readonly ulong[] s_pairs = [0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, 0, 0, 0, 0, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue, ulong.MaxValue];
 
     /// <summary>
     /// Adds <paramref name="count"/> columns to the states of the groups of their rows: column <c>c</c> of row <c>i</c>
