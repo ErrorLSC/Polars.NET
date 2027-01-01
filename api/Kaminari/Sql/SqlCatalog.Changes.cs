@@ -162,7 +162,7 @@ public sealed partial class SqlCatalog
         using SqlCatalog steps = new();
         steps.Add("made", query);
         // (Of a condition the statement has, or of a mark, it is no column's.)
-        if (await FailsAsync("count(*)").ConfigureAwait(false) || change.Counted == SqlCounted.Marked && await FailsAsync(Quoted(SqlChanges.Mark)).ConfigureAwait(false)) return;
+        if (await FailsAsync("count(*)").ConfigureAwait(false) || change is { Counted: SqlCounted.Marked, Outside: null } && await FailsAsync(Quoted(SqlChanges.Mark)).ConfigureAwait(false)) return;
         foreach (SqlTableColumn column in change.Columns)
         {
             if (!await FailsAsync(Quoted(column.Name)).ConfigureAwait(false)) continue;

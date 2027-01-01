@@ -84,13 +84,7 @@ public sealed class LakehouseWriteTests : IDisposable
         _catalog.Execute("""
             CREATE TABLE lake.t (id BIGINT NOT NULL, qty INTEGER DEFAULT 5, day DATE DEFAULT current_date, name VARCHAR DEFAULT 'it''s \ one') TBLPROPERTIES ('delta.minWriterVersion' = '4')
             """);
-        // (A constraint and a generated column as another engine declares them.)
-        string log = Path.Combine(_directory, "t", "_delta_log", $"{0:D20}.json");
-        string made = File.ReadAllText(log);
-        string changed = made.Replace("\"configuration\":{", "\"configuration\":{\"delta.constraints.small\":\"qty < 100\"" + (made.Contains("\"configuration\":{}", StringComparison.Ordinal) ? "" : ","), StringComparison.Ordinal)
-            .Replace("]}\",\"partitionColumns\"", ",{\\\"name\\\":\\\"twice\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":true,\\\"metadata\\\":{\\\"delta.generationExpression\\\":\\\"qty * 2\\\"}}]}\",\"partitionColumns\"", StringComparison.Ordinal);
-        Assert.NotEqual(made.Length, changed.Length);
-        File.WriteAllText(log, changed);
+        Constrain("t");
 
         Assert.Equal(2, _catalog.Execute("INSERT INTO lake.t (id) VALUES (1), ('2')"));
         Assert.Equal(1, _catalog.Execute("INSERT INTO lake.t (id, qty, twice, day) VALUES (3, 7, 14, NULL)"));
@@ -106,6 +100,104 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Contains("has no DEFAULT", Refused("INSERT INTO lake.t (id, twice) VALUES (4, DEFAULT)").Reason);
         Assert.Equal(files, Files("t").Length);
         Assert.Equal([3L], _catalog.Query("SELECT count(*) FROM lake.t").ToList<long>());
+
+        // An UPDATE is asked the same of the rows as they will be, and works out again what follows from them.
+        Assert.Equal(1, _catalog.Execute("UPDATE lake.t SET qty = 9, name = DEFAULT WHERE id = 3"));
+        Assert.Equal([(9, 18)], _catalog.Query("SELECT qty, twice FROM lake.t WHERE id = 3").ToList<(int, int)>());
+        files = Files("t").Length;
+        Assert.Contains("The column id of lake.t is NOT NULL", Refused("UPDATE lake.t SET id = NULL WHERE qty = 5").Reason);
+        Assert.Contains("the column qty of lake.t", Refused("UPDATE lake.t SET qty = name").Reason);
+        Assert.Throws<DeltaConstraintViolationException>(() => _catalog.Execute("UPDATE lake.t SET qty = qty * 20"));
+        Assert.Throws<DeltaConstraintViolationException>(() => _catalog.Execute("UPDATE lake.t SET twice = 1"));
+        Assert.Equal(files, Files("t").Length);
+    }
+
+    // A constraint (qty < 100) and a generated column (twice) as another engine declares them, in the first version.
+    private void Constrain(string table)
+    {
+        string log = Path.Combine(_directory, table, "_delta_log", $"{0:D20}.json");
+        string made = File.ReadAllText(log);
+        string changed = made.Replace("\"configuration\":{", "\"configuration\":{\"delta.constraints.small\":\"qty < 100\"" + (made.Contains("\"configuration\":{}", StringComparison.Ordinal) ? "" : ","), StringComparison.Ordinal)
+            .Replace("]}\",\"partitionColumns\"", ",{\\\"name\\\":\\\"twice\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":true,\\\"metadata\\\":{\\\"delta.generationExpression\\\":\\\"qty * 2\\\"}}]}\",\"partitionColumns\"", StringComparison.Ordinal);
+        Assert.NotEqual(made.Length, changed.Length);
+        File.WriteAllText(log, changed);
+    }
+
+    private List<(int, int?, string?)> Rows(string table) => _catalog.Query("SELECT id, n, p FROM " + table + " ORDER BY id").ToList<(int, int?, string?)>();
+
+    // Six rows in three files: two of partition a, by a statement each, and one of b.
+    private void Six(string properties)
+    {
+        _catalog.Execute("CREATE TABLE lake.t (id INTEGER, n INTEGER, p VARCHAR) PARTITIONED BY (p)" + (properties.Length > 0 ? " TBLPROPERTIES (" + properties + ")" : ""));
+        _catalog.Execute("INSERT INTO lake.t VALUES (1, 10, 'a'), (2, NULL, 'a'), (3, 30, 'a'), (5, 50, 'b')");
+        _catalog.Execute("INSERT INTO lake.t VALUES (4, 40, 'a'), (6, 60, 'a')");
+    }
+
+    /// <summary>Rows are taken out of files that are written again, or marked in deletion vectors; either way the statement is one version, and the ones before stay.</summary>
+    [Theory]
+    [InlineData("", 1)]
+    [InlineData("'delta.enableDeletionVectors' = 'true'", 0)]
+    public void RowsAreDeletedAndUpdated(string properties, int written)
+    {
+        Six(properties);
+        // (No row is taken where the condition is null; the second DELETE finds its row behind one that is gone.)
+        Assert.Equal(1, _catalog.Execute("DELETE FROM lake.t WHERE n = 10"));
+        Assert.Equal(3 + written, Files("t").Length);
+        Assert.Equal(1, _catalog.Execute("DELETE FROM lake.T AS x WHERE x.id = (SELECT min(id) + 1 FROM lake.t WHERE p = 'a' AND n IS NOT NULL) - 1"));
+        Assert.Equal([(2, null, "a"), (4, 40, "a"), (5, 50, "b"), (6, 60, "a")], Rows("lake.t"));
+        // (Each value is of the row as it was; a row may go to another partition.)
+        Assert.Equal(2, _catalog.Execute("WITH big AS (SELECT 40 AS least) UPDATE lake.t SET id = n, n = id, p = CASE p WHEN 'b' THEN 'c' ELSE p END WHERE n >= (SELECT least FROM big) AND id < 6"));
+        Assert.Equal([(2, null, "a"), (6, 60, "a"), (40, 4, "a"), (50, 5, "c")], Rows("lake.t"));
+        Assert.Contains("\"operation\":\"UPDATE\"", Log("t", 5));
+        Assert.Equal(6, Query.ScanDelta(Path.Combine(_directory, "t"), new() { Version = 2 }).ToList<(int, int?, string?)>().Count);
+
+        Assert.Equal(0, _catalog.Execute("DELETE FROM lake.t WHERE id = 1"));
+        Assert.Equal(0, _catalog.Execute("UPDATE lake.t SET id = 1 WHERE false"));
+        int files = Files("t").Length;
+        Assert.Equal(4, _catalog.Execute("TRUNCATE lake.t"));
+        Assert.Equal(0, _catalog.Execute("DELETE FROM lake.t"));
+        Assert.Empty(Rows("lake.t"));
+        Assert.Equal(files, Files("t").Length);
+        Assert.DoesNotContain("\"add\"", Log("t", 6));
+        Assert.False(File.Exists(Path.Combine(_directory, "t", "_delta_log", $"{7:D20}.json")));
+    }
+
+    /// <summary>A table with a change data feed has the rows an UPDATE or a DELETE changed in files of their own, and none of those that were only written again.</summary>
+    [Fact]
+    public void ChangedRows_AreInTheFeed()
+    {
+        Six("'delta.enableChangeDataFeed' = 'true'");
+        _catalog.Execute("UPDATE lake.t SET n = n + 1 WHERE id IN (3, 5)");
+        _catalog.Execute("DELETE FROM lake.t WHERE id = 1");
+        string feed = Path.Combine(_directory, "t", "_change_data");
+        Assert.Equal([(1, 10, "delete", "a"), (3, 30, "update_preimage", "a"), (3, 31, "update_postimage", "a"), (5, 50, "update_preimage", "b"), (5, 51, "update_postimage", "b")],
+            Query.ScanParquet(feed).ToList<(int, int, string, string)>().Order());
+        Assert.Equal([(2, null, "a"), (3, 31, "a"), (4, 40, "a"), (5, 51, "b"), (6, 60, "a")], Rows("lake.t"));
+    }
+
+    /// <summary>Columns under other names in the files, whose types a value of an UPDATE comes in otherwise (a list of texts), and rows of files without a column that was added later.</summary>
+    [Fact]
+    public void RowsOfMappedColumns_AreWrittenAgain()
+    {
+        _catalog.Execute("CREATE TABLE lake.t TBLPROPERTIES ('delta.columnMapping.mode' = 'name') AS SELECT i AS \"an id\", ['x', NULL] AS l, {'x y': i, 'z': 'z'} AS s, 1.5::DECIMAL(9, 2) AS d FROM range(3) t(i)");
+        Assert.Equal(1, _catalog.Execute("UPDATE lake.t SET l = ['y'], s = {'x y': 7, 'z': NULL}, d = 2 WHERE \"an id\" = 1"));
+        Assert.Equal([(0L, "x", 0L, "z", 1.5m), (1L, "y", 7L, null, 2m), (2L, "x", 2L, "z", 1.5m)], _catalog.Query("SELECT \"an id\", l[1], s.\"x y\", s.z, d FROM lake.t ORDER BY 1").ToList<(long, string, long, string?, decimal)>());
+    }
+
+    /// <summary>Files whose statistics do not tell their rows are counted.</summary>
+    [Fact]
+    public void WithoutStatistics_RowsAreCounted()
+    {
+        Six("");
+        foreach (int version in (int[])[1, 2])
+        {
+            string log = Path.Combine(_directory, "t", "_delta_log", $"{version:D20}.json");
+            File.WriteAllText(log, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(log), ",\"stats\":\"(\\\\.|[^\"])*\"", ""));
+            Assert.DoesNotContain("numRecords", Log("t", version));
+        }
+        Assert.Equal(1, _catalog.Execute("DELETE FROM lake.t WHERE p = 'b'"));
+        Assert.Equal(3, Files("t").Length);
+        Assert.Equal(5, _catalog.Execute("TRUNCATE TABLE lake.t"));
     }
 
     /// <summary>Statements at the same time come one after another: each that counts the rows there are finds those of all before it.</summary>
@@ -122,6 +214,13 @@ public sealed class LakehouseWriteTests : IDisposable
         });
         Assert.Equal([0L, 1L, 2L, 3L], _catalog.Query("SELECT n FROM lake.t WHERE kind = 1 ORDER BY n").ToList<long>());
         Assert.Equal([4L], _catalog.Query("SELECT count(*) FROM lake.t WHERE kind = 0").ToList<long>());
+        await Parallel.ForAsync(0, 4, async (writer, ct) =>
+        {
+            using SqlCatalog own = new();
+            own.Add("lake", Lakehouse.Delta(_directory, canWrite: true));
+            await own.ExecuteAsync("UPDATE lake.t SET n = n + 1 WHERE kind = 0", ct);
+        });
+        Assert.Equal([3L], _catalog.Query("SELECT DISTINCT n FROM lake.t WHERE kind = 0").ToList<long>());
     }
 
     /// <summary>Under column mapping the files have other names than the table, within structs too, and names may have any characters.</summary>
@@ -132,6 +231,39 @@ public sealed class LakehouseWriteTests : IDisposable
         _catalog.Execute("INSERT INTO lake.t VALUES (4, {'x y': 5, 'z': NULL})");
         Assert.Equal([(1, 2, 3), (4, 5, (int?)null)], _catalog.Query("SELECT \"an id\", s.\"x y\", s.z[1].w FROM lake.t ORDER BY 1").ToList<(int, int, int?)>());
         Assert.DoesNotContain("an id", string.Join(",", Query.ScanParquet(Path.Combine(_directory, "t", Files("t")[0])).Schema.Select(static c => c.Name)));
+    }
+
+    /// <summary>What a statement would do is told without doing it, and what a table asks that is not done here is refused.</summary>
+    [Fact]
+    public void WhatWouldBeChanged_IsExplainedOrRefused()
+    {
+        _catalog.Execute("CREATE TABLE lake.t AS SELECT 1 AS a, 2 AS b");
+        // (A table of this catalog's own has the same name.)
+        _catalog.Execute("CREATE TABLE t AS SELECT 1 AS other");
+        Assert.StartsWith("Update lake.t", Explained("UPDATE lake.t SET b = 3 WHERE a = 1"));
+        Assert.StartsWith("Delete from lake.t", Explained("DELETE FROM lake.t WHERE a = 1"));
+        Assert.Equal([(1, 2)], _catalog.Query("SELECT * FROM lake.t").ToList<(int, int)>());
+        Assert.Contains("has no column c", Refused("UPDATE lake.t SET c = 1").Reason);
+        // (What a statement reads besides is told to nobody.)
+        Assert.DoesNotContain('\u0002', Refused("DELETE FROM lake.t WHERE c = 1").Message);
+        Assert.Equal(0, _catalog.Execute("DELETE FROM lake.t WHERE lake.t.a = 5"));
+
+        _catalog.Execute("CREATE TABLE lake.tracked TBLPROPERTIES ('delta.enableRowTracking' = 'true') AS SELECT 1 AS a");
+        Assert.Contains("tracks its rows", Assert.Throws<NotSupportedException>(() => _catalog.Execute("DELETE FROM lake.tracked WHERE a = 1")).Message);
+        _catalog.Execute("CREATE TABLE lake.kept TBLPROPERTIES ('delta.appendOnly' = 'true') AS SELECT 1 AS a");
+        Assert.Contains("append-only", Assert.ThrowsAny<DeltaException>(() => _catalog.Execute("DELETE FROM lake.kept")).Message);
+
+        // (An identity column, as another engine declares it.)
+        _catalog.Execute("CREATE TABLE lake.numbered AS SELECT 1::BIGINT AS id, 2 AS a");
+        string log = Path.Combine(_directory, "numbered", "_delta_log", $"{0:D20}.json"), made = File.ReadAllText(log), plain = "\\\"metadata\\\":{}";
+        int at = made.IndexOf(plain, StringComparison.Ordinal);
+        File.WriteAllText(log, made[..at] + "\\\"metadata\\\":{\\\"delta.identity.start\\\":1,\\\"delta.identity.step\\\":1,\\\"delta.identity.allowExplicitInsert\\\":false}" + made[(at + plain.Length)..]);
+        Assert.Equal(1, _catalog.Execute("UPDATE lake.numbered SET a = 3"));
+        Assert.Equal([(1L, 3)], _catalog.Query("SELECT * FROM lake.numbered").ToList<(long, int)>());
+        foreach (string sql in (string[])["UPDATE lake.numbered SET id = 3", "INSERT INTO lake.numbered (a) VALUES (1)"])
+            Assert.Contains("identity column", Assert.Throws<NotSupportedException>(() => _catalog.Execute(sql)).Message);
+
+        string Explained(string sql) => string.Join("\n", _catalog.Query("EXPLAIN " + sql).ToList<string>());
     }
 
     [Theory]
@@ -160,7 +292,10 @@ public sealed class LakehouseWriteTests : IDisposable
     [InlineData("CREATE TABLE lake.n (a INTEGER DEFAULT 'x')", "")]
     [InlineData("CREATE TABLE n (a INTEGER) PARTITIONED BY (a)", "of tables in a lakehouse")]
     [InlineData("DROP TABLE lake.n", "would delete the files")]
-    [InlineData("UPDATE lake.n SET a = 1", "has 2 parts")]
+    [InlineData("UPDATE lake.n SET a = 1", "Unknown table lake.n")]
+    [InlineData("TRUNCATE other.t", "other is another catalog")]
+    [InlineData("MERGE INTO lake.n USING (SELECT 1 AS a) s ON true WHEN MATCHED THEN DELETE", "has 2 parts")]
+    [InlineData("ALTER TABLE lake.n ADD COLUMN b INTEGER", "has 2 parts")]
     public void WhatIsNotWritten_IsToldAtItsPlace(string sql, string reason)
     {
         Directory.CreateDirectory(Path.Combine(_directory, "files"));

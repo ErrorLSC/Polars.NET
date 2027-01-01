@@ -1184,7 +1184,9 @@ module internal SqlQueries =
                 | :? IQualifiedTables as tables -> (try tables.Find name with SqlTableUnreadable(reason, hint) -> fail t place reason hint)
                 | _ -> fail t place "Table names of several parts are not supported here" None
             let within, last = List.splitAt (name.Length - 1) name
-            scanOf t source (if alias.IsSome then [] else within) (Some(alias |> Option.map _.Name |> Option.defaultValue last.Head)) alias span
+            // (The table a statement changes is read under a name no text can write, and known by the one the text has.)
+            let isNamed = alias.IsSome && not (last.Head.Text.StartsWith '\002')
+            scanOf t source (if isNamed then [] else within) (Some(alias |> Option.map _.Name |> Option.defaultValue last.Head)) alias span
         | SqlTableRef.Table(name, alias, span) ->
             let part = name.Head
             let relationName = alias |> Option.map (fun a -> a.Name) |> Option.defaultValue part

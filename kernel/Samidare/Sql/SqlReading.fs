@@ -100,6 +100,9 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
             catalog.Listed |> Array.tryPick (fun (struct (registered, known)) -> match known with SqlTable.Catalog other when other.Knows table -> Some $"{registered}.{table}" | _ -> None)
 
         member this.Find name =
+            match tables.TryGetValue (List.last name).Text with
+            | true, own -> own
+            | _ ->
             let head = name.Head
             match catalog.Find head with
             | [ registered, (SqlTable.Catalog _ as table) ] ->

@@ -131,6 +131,7 @@ public sealed partial class SqlCatalog : ITableCatalog
         DeltaDefinition? definition = !outside.Creates ? null
             : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
         DeltaWrite write = new(target.Directory, target.Snapshot, definition);
+        if (change.Counted is SqlCounted.Marked or SqlCounted.Removed) return await ChangeAsync(statement, change, target, write, async, cancellationToken).ConfigureAwait(false);
         if (change.Rows?.Value is not { } rows) return await write.RunAsync(null, static _ => { }, false, async, cancellationToken).ConfigureAwait(false);
         Query query = new(write.Plan(rows, [.. outside.Left]));
         try
@@ -140,6 +141,23 @@ public sealed partial class SqlCatalog : ITableCatalog
         catch (Exception e) when (IsOfValue(e))
         {
             await ExplainAsync(statement, change, query, e, async, cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    // An UPDATE or a DELETE: its query gives the rows it takes alone, those of the files that are written again are read as they are.
+    private static async ValueTask<long> ChangeAsync(SqlStatementText statement, SqlChange change, DeltaTarget target, DeltaWrite write, bool async, CancellationToken cancellationToken)
+    {
+        SqlOutsideChange outside = change.Outside.Value;
+        bool updates = change.Counted == SqlCounted.Marked;
+        Query? query = change.Rows?.Value is { } rows ? new(updates ? write.Plan(rows, [.. outside.Left]) : rows) : null;
+        try
+        {
+            return await write.ChangeAsync(target.Scan, query?.Execution, updates, outside.Condition, static rows => new Query(rows).Execution, batch => CheckNotNull(statement, change, [batch]), async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (updates && IsOfValue(e))
+        {
+            await ExplainAsync(statement, change, query!, e, async, cancellationToken).ConfigureAwait(false);
             throw;
         }
     }

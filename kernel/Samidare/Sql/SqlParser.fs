@@ -2018,7 +2018,7 @@ module internal SqlParser =
             | [ name ] -> name
             | parts ->
                 let shown = parts |> List.map _.Text |> String.concat "."
-                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. Of a table in a lakehouse CREATE TABLE, INSERT INTO and queries are understood.")
+                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. Of a table in a lakehouse CREATE TABLE, INSERT INTO, UPDATE, DELETE, TRUNCATE and queries are understood.")
 
         /// A table's name that may be one in an added catalog.
         member this.OwnedOrOutside(where: string) : SqlName = this.Name where
@@ -2150,7 +2150,7 @@ module internal SqlParser =
                 match this.Name what with
                 | _ :: _ :: _ as name ->
                     let shown = SqlNameText.shown name
-                    this.Fail($"DROP TABLE {shown} would delete the files of all who read it, for good", SqlNameText.span name, "To be rid of the table delete its directory, in the program.")
+                    this.Fail($"DROP TABLE {shown} would delete the files of all who read it, for good", SqlNameText.span name, $"DELETE FROM {shown} takes its rows away, and its versions before stay readable. To be rid of the table delete its directory, in the program.")
                 | _ -> this.Rewind start
             let name = this.Owned what
             // (Nothing hangs on a table that would go with it: a view that reads it says so when it is read.)
@@ -2159,10 +2159,10 @@ module internal SqlParser =
             made (name, ifExists)
 
         /// `table [[AS] alias]`.
-        member this.Target(ctes: SqlCommonTable list, recursive: bool) : SqlTarget =
-            let table = this.Owned "of the table"
+        member this.Target(ctes: SqlCommonTable list, recursive: bool, mayBeOutside: bool) : SqlTarget =
+            let name = if mayBeOutside then this.OwnedOrOutside "of the table" else [ this.Owned "of the table" ]
             let alias = if this.AcceptWord "AS" || this.AtName() && not (this.IsWord "SET" || this.IsWord "RETURNING") then Some(this.Identifier "for the table") else None
-            { Table = table; Within = []; Alias = alias; With = ctes; Recursive = recursive }
+            { Table = List.last name; Within = List.take (name.Length - 1) name; Alias = alias; With = ctes; Recursive = recursive }
 
         /// `a = expression, ...`, behind SET.
         member this.Assignments() : SqlAssignments =
@@ -2212,7 +2212,7 @@ module internal SqlParser =
 
         member this.Update(ctes: SqlCommonTable list, recursive: bool) : SqlStatement =
             this.ExpectWord("UPDATE", "")
-            let target = this.Target(ctes, recursive)
+            let target = this.Target(ctes, recursive, true)
             this.ExpectWord("SET", "after UPDATE and the table")
             let set = this.Assignments()
             if this.IsWord "FROM" then
@@ -2222,7 +2222,7 @@ module internal SqlParser =
         member this.Delete(ctes: SqlCommonTable list, recursive: bool) : SqlStatement =
             this.ExpectWord("DELETE", "")
             this.ExpectWord("FROM", "after DELETE")
-            let target = this.Target(ctes, recursive)
+            let target = this.Target(ctes, recursive, true)
             if this.IsWord "USING" then this.Fail("DELETE ... USING is not supported", this.Peek.Span, $"Write DELETE FROM {target.Table.Text} WHERE EXISTS (SELECT 1 FROM s WHERE s.id = {target.Name.Text}.id).")
             SqlStatement.Delete(target, this.WhereOf())
 
@@ -2269,7 +2269,7 @@ module internal SqlParser =
         member this.Merge(ctes: SqlCommonTable list, recursive: bool) : SqlStatement =
             this.ExpectWord("MERGE", "")
             this.ExpectWord("INTO", "after MERGE")
-            let target = this.Target(ctes, recursive)
+            let target = this.Target(ctes, recursive, false)
             this.ExpectWord("USING", "and the source, after MERGE INTO and the table")
             let source = this.TableAlone()
             let name =
@@ -2359,7 +2359,8 @@ module internal SqlParser =
                 elif this.IsWord "ALTER" then this.Alter()
                 elif this.AcceptWord "TRUNCATE" then
                     this.AcceptWord "TABLE" |> ignore
-                    SqlStatement.Delete({ Table = this.Owned "of the table"; Within = []; Alias = None; With = []; Recursive = false }, None)
+                    let name = this.OwnedOrOutside "of the table"
+                    SqlStatement.Delete({ Table = List.last name; Within = List.take (name.Length - 1) name; Alias = None; With = []; Recursive = false }, None)
                 elif [ "BEGIN"; "START"; "COMMIT"; "ROLLBACK"; "END" ] |> List.exists (fun word -> this.IsWord word) then
                     this.Fail("There are no transactions of several statements", this.Peek.Span, "Each statement is done whole or not at all: leave it out.")
                 else

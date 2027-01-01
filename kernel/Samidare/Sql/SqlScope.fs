@@ -72,6 +72,8 @@ type internal SqlOutsideTarget =
       Name: string
       /// None: there is no such table.
       Columns: SqlTableColumn list option
+      /// Its rows, for a statement that changes some of them: behind the columns the file each is in, and its number there (SqlChanges.File, SqlChanges.Row).
+      Rows: System.Func<ILogicalTableSource>
       /// What the catalog knows it by.
       Handle: obj }
 

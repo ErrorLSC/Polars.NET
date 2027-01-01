@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Seseragi.Files;
@@ -22,7 +23,7 @@ namespace Kaminari.Inazuma.Lakehouse;
 /// <param name="directory">The table's directory.</param>
 /// <param name="read">The version the rows were worked out over; null: there is no table.</param>
 /// <param name="definition">The table to be, in the place of the one there is; null: rows are added to that.</param>
-internal sealed class DeltaWrite(string directory, Snapshot? read, DeltaDefinition? definition)
+internal sealed partial class DeltaWrite(string directory, Snapshot? read, DeltaDefinition? definition)
 {
     private const string Check = "\u0002check";
 
@@ -40,17 +41,29 @@ internal sealed class DeltaWrite(string directory, Snapshot? read, DeltaDefiniti
     /// <param name="rows">The rows, with the table's columns under their names.</param>
     /// <param name="left">The columns no value is given for.</param>
     /// <exception cref="DeltaProtocolException">The table has an expression that is not understood here.</exception>
+    /// <exception cref="NotSupportedException">The rows have values for an identity column, or need some.</exception>
     public PlannedTable Plan(PlannedTable rows, IReadOnlyCollection<string> left)
+    {
+        bool isUpdate = rows.Schema.ColumnNames.Contains(SqlChanges.File);
+        // (A row that is there keeps its value.)
+        if (IdentityColumns.Of(_schema).FirstOrDefault(c => !isUpdate || !left.Contains(c.Name)) is { } identity)
+            throw new NotSupportedException($"The column '{identity.Name}' of the Delta table at '{directory}' is an identity column, whose values the table gives: {(isUpdate ? "it is not set by an UPDATE" : "rows are not added to such tables by SQL yet")}.");
+        return Checked(rows, left);
+    }
+
+    // The same, and behind it all the places of rows that are there already, where they come with some.
+    private PlannedTable Checked(PlannedTable rows, IReadOnlyCollection<string> left)
     {
         Dictionary<string, ScalarExpr> generated = TableExpressions.Generated(_schema).Where(g => left.Contains(g.Column)).ToDictionary(static g => g.Column, static g => g.Value, StringComparer.Ordinal);
         Dictionary<string, LogicalType> given = rows.Schema.Fields.ToDictionary(static f => f.Name, static f => f.DataType, StringComparer.Ordinal);
-        LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), ListModule.OfSeq(_schema.Fields.Select(field =>
+        Tuple<string, ScalarExpr>[] places = [.. ((string[])[SqlChanges.File, SqlChanges.Row]).Where(given.ContainsKey).Select(static c => Tuple.Create(c, ScalarExpr.NewColumn(c)))];
+        LogicalPlan plan = LogicalPlan.NewProject(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), ListModule.OfSeq([.. _schema.Fields.Select(field =>
         {
             LogicalType type = TableExpressions.LogicalTypeOf(field.Type);
             bool isMade = generated.TryGetValue(field.Name, out ScalarExpr? value);
             value ??= ScalarExpr.NewColumn(field.Name);
             return Tuple.Create(field.Name, !isMade && given[field.Name].Display == type.Display ? value : ScalarExpr.NewCast(value, type, true));
-        })));
+        }), .. places]));
         _checks = [.. Constraints.Of(_schema, _properties)];
         if (_checks.Length > 0)
         {
@@ -64,6 +77,7 @@ internal sealed class DeltaWrite(string directory, Snapshot? read, DeltaDefiniti
                 .. _schema.Fields.Select(static f => Tuple.Create(f.Name, ScalarExpr.NewColumn(f.Name))),
                 // (Null breaks a check too.)
                 .. bound.Select((b, i) => Tuple.Create(Check + i, ScalarExpr.NewUnary(UnaryOp.Not, ScalarExpr.NewCoalesce(ListModule.OfArray([b.Expr, no]))))),
+                .. places,
             ]));
         }
         return SqlFrontend.Table(rows.Name, plan, [SourceBinding.NewTable(rows)]);
@@ -110,16 +124,7 @@ internal sealed class DeltaWrite(string directory, Snapshot? read, DeltaDefiniti
 
     private async ValueTask<(List<WrittenFile> Files, long Rows)> WriteAsync(TrackingFileSystem files, CompiledQuery query, Action<RecordBatch> inspect, bool async, CancellationToken cancellationToken)
     {
-        StructField[] inFiles = [.. _schema.Fields.Where(f => !_partitions.Contains(f.Name))];
-        // (For Iceberg's readers the partition columns are in the files too.)
-        if (IcebergCompat.WritesIcebergFiles(_properties)) inFiles = [.. inFiles, .. _partitions.Select(p => _schema.Field(p)!)];
-        int[] data = [.. inFiles.Select(f => IndexOf(f.Name))], keys = [.. _partitions.Select(IndexOf)];
-        Schema schema = new([.. _schema.Fields.Select((f, i) => DataFiles.InFile(query.Schema.FieldsList[i], f))], null);
-        bool isMapped = TableFeatures.ColumnMappingModeOf(_properties) != ColumnMappingMode.None;
-        int prefix = FilePrefixes.ForDataFiles(_properties);
-        List<(string Path, Dictionary<string, string?> Values)> named = [];
-        DatasetSink<Dictionary<string, string?>>? sink = null;
-        long rows = 0;
+        using DeltaFiles written = new(files, _schema, _partitions, _properties, isChangeData: false);
         try
         {
             using (IBatchStream run = query.Execute())
@@ -131,47 +136,17 @@ internal sealed class DeltaWrite(string directory, Snapshot? read, DeltaDefiniti
                         if (batch.Length == 0) continue;
                         inspect(batch);
                         Verify(batch);
-                        sink ??= new(new DatasetSinkSettings(new TableFileStore(files), new TableFiles(inFiles), keys, [.. keys.Select(static _ => true)], data, MaxRowsPerFile: 0,
-                            (long)Math.Min(DataFiles.TargetFileSize(_properties), long.MaxValue), DatasetSink<object>.DefaultBudget, Environment.ProcessorCount, SyncOnCommit: false), Describe, PathFor);
-                        // (The batch's arrays, under the names the files have: not to be disposed apart.)
-                        sink.Write([new RecordBatch(schema, [.. schema.FieldsList.Select((f, i) => isMapped ? ArrowRelabel.Of(batch.Column(i), f.DataType) : batch.Column(i))], batch.Length)]);
-                        rows += batch.Length;
+                        written.Write(batch);
                     }
-                    await sink.HoldMemoryAsync(async).ConfigureAwait(false);
+                    await written.HoldMemoryAsync(async).ConfigureAwait(false);
                 }
             }
-            if (sink is null) return ([], 0);
-            Dictionary<string, Dictionary<string, string?>> valuesOf = named.ToDictionary(static n => n.Path, static n => n.Values, StringComparer.Ordinal);
-            return ([.. (await sink.FinishAsync(async).ConfigureAwait(false)).Select(f => new WrittenFile(f.Path, valuesOf[f.Path], f.Bytes, (ParquetFooter)f.Footer!))], rows);
+            return (await written.FinishAsync(async).ConfigureAwait(false), written.Rows);
         }
         catch
         {
-            // (The files that were completed are deleted with all others of the write.)
-            if (sink is not null) await sink.GiveUpAsync(async).ConfigureAwait(false);
+            await written.GiveUpAsync(async).ConfigureAwait(false);
             throw;
-        }
-        finally
-        {
-            sink?.Dispose();
-        }
-
-        int IndexOf(string column) => _schema.Fields.Select(static f => f.Name).ToList().IndexOf(column);
-
-        Dictionary<string, string?> Describe(PartitionRow? row)
-        {
-            Dictionary<string, string?> values = new(StringComparer.Ordinal);
-            for (int p = 0; p < _partitions.Length; p++) values[_partitions[p]] = DataFiles.PartitionText(row!.Value.Keys[p], row.Value.Row, _schema.Field(_partitions[p])!.Type);
-            // (An empty text is none for a partition.)
-            string[] missing = [.. _partitions.Where(p => values[p] is null && !_schema.Field(p)!.Nullable)];
-            return missing.Length == 0 ? values : throw new DeltaNotNullViolationException(missing);
-        }
-
-        string PathFor(Dictionary<string, string?> values, long index)
-        {
-            string path = DataFiles.PathOf(_schema, _partitions, values, index, changeData: false, prefix, ".snappy.parquet");
-            files.Track(path);
-            named.Add((path, values));
-            return path;
         }
     }
 
@@ -205,22 +180,5 @@ internal sealed class DeltaWrite(string directory, Snapshot? read, DeltaDefiniti
             array = record.Fields[((Apache.Arrow.Types.StructType)record.Data.DataType).GetFieldIndex(part)];
         }
         return TableExpressions.SparkText(array, row);
-    }
-
-    // Parquet files as Spark writes them: field ids where the table maps its columns, whole bounds, for the log to cut.
-    private sealed class TableFiles(StructField[] columns) : DatasetFileFormat
-    {
-        private ParquetFileFormat? _files;
-
-        public override string Extension => ".parquet";
-
-        public override void Prepare(Schema schema, bool sideBySide, int threads, bool measured)
-        {
-            var (written, maps) = DataFiles.WriterSchema(schema, columns);
-            _files = new(new ParquetWriteOptions { Compression = Compression.Snappy, StatisticsTruncateLength = null, StoreArrowSchema = false, MapColumns = maps }, takeBatches: false);
-            _files.Prepare(written, sideBySide, threads, measured);
-        }
-
-        public override DatasetFileWriter Open(Stream stream) => _files!.Open(stream);
     }
 }

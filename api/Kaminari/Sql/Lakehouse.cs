@@ -26,7 +26,7 @@ public sealed class Lakehouse : ITableCatalog
     /// <summary>The Delta tables in a directory of this machine: <c>lake.sales</c> is the one in <c>sales</c>, <c>lake.gold.sales</c> the one in <c>gold/sales</c>; no deeper. Names are found in any case, where only one is meant.</summary>
     /// <param name="directory">The directory. Nothing in it is read before a table is asked for.</param>
     /// <param name="canWrite">
-    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>.
+    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>, <c>UPDATE</c>, <c>DELETE</c> and <c>TRUNCATE</c>.
     /// Each statement is one version of the table, there whole or not at all, for all who read the directory. False unless said: whoever writes the text then only reads.
     /// </param>
     /// <exception cref="NotSupportedException">It is the address of an object store.</exception>
@@ -92,13 +92,13 @@ public sealed class Lakehouse : ITableCatalog
         if (known is DeltaBatchSource found)
         {
             DeltaTarget target = new(directory, found.Snapshot);
-            return new(shown, FSharpOption<FSharpList<SqlTableColumn>>.Some(creates ? ListModule.Empty<SqlTableColumn>() : ListModule.OfArray(target.Columns())), target);
+            return new(shown, FSharpOption<FSharpList<SqlTableColumn>>.Some(creates ? ListModule.Empty<SqlTableColumn>() : ListModule.OfArray(target.Columns())), () => target.Rows(shown), target);
         }
         if (!creates) throw Unknown(name);
         if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
             throw Unreadable($"There is a directory {shown} with files in it, and no Delta table", "A table is made in a directory of its own: give it another name, or move the files away.");
         if (name.Length == 3 && DeltaDirectory.IsTable(Path.GetDirectoryName(directory)!)) throw Unreadable($"{name.Head.Text}.{name.Tail.Head.Text} is a table, no folder of tables", "Give the folder another name.");
-        return new(shown, null, new DeltaTarget(directory, null));
+        return new(shown, null, null, new DeltaTarget(directory, null));
     }
 
     // (Within a run the tables it reads are looked up by it, but one not known of is looked for here: what asks for the columns alone looks nothing up.)

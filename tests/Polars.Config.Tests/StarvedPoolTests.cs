@@ -1189,6 +1189,15 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     catalog.Add("root", Kaminari.Sql.Lakehouse.Delta(Path.GetDirectoryName(lake)!, canWrite: true));
                     Assert.Equal([Rows - 1L], catalog.Query("SELECT count(*) FROM root.lake WHERE Id >= 0").ToList<long>());
                     Assert.Equal(Rows - 1L, catalog.Execute("CREATE OR REPLACE TABLE root.copied PARTITIONED BY (Part) AS SELECT * FROM root.lake"));
+                    // (Files written again, then rows marked in them: Polars reads the same.)
+                    Assert.Equal(1L, catalog.Execute("UPDATE root.copied SET Id = -1 WHERE Id = 2"));
+                    Assert.Equal(1L, catalog.Execute("DELETE FROM root.copied WHERE Id = 3"));
+                    Assert.Equal(1L, catalog.Execute("DELETE FROM root.lake WHERE Id = 3"));
+                    foreach (string changed in (string[])["lake", "copied"])
+                    {
+                        using DataFrame left = LazyFrame.ScanDelta(Path.Combine(Path.GetDirectoryName(lake)!, changed)).Collect();
+                        Assert.Equal(Rows - 2L, left.Height);
+                    }
                 };
             }
             case "managed engine, a frame of a data reader's rows":

@@ -602,6 +602,8 @@ type internal SqlStatement =
         | CreateTable(_ :: _ :: _ as name, _, _, _) -> Some name
         | CreateTableAs({ Within = _ :: _ } as q, _) -> Some(q.Within @ [ q.Name ])
         | Insert({ Within = _ :: _ } as target, _, _) -> Some(target.Within @ [ target.Table ])
+        | Update({ Within = _ :: _ } as target, _, _)
+        | Delete({ Within = _ :: _ } as target, _) -> Some(target.Within @ [ target.Table ])
         | Explain(explained, _) -> explained.Outside
         | _ -> None
 

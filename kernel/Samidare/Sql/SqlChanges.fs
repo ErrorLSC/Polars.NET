@@ -8,9 +8,9 @@ type internal SqlCounted =
     | Nothing = 0
     /// The rows written.
     | Written = 1
-    /// The rows with a value in the last column, SqlChanges.Mark, which is none of the table's.
+    /// The rows with a value in the last column, SqlChanges.Mark, which is none of the table's. Of a table in an added catalog: all there are, each updated.
     | Marked = 2
-    /// The rows that are no longer there.
+    /// The rows that are no longer there. Of a table in an added catalog: all there are, each taken away.
     | Removed = 3
 
 /// What a statement does to a table of an added catalog, which writes it.
@@ -22,15 +22,17 @@ type internal SqlOutsideChange =
       /// Whether the statement says so: OR REPLACE.
       Replaces: bool
       Options: SqlTableOptions
-      /// The table's columns that the statement gives no value for.
-      Left: string list }
+      /// The table's columns that the statement gives no value for; of an UPDATE those alone that follow from the others.
+      Left: string list
+      /// What an UPDATE or a DELETE says of the rows it takes, as it is written.
+      Condition: string }
 
 /// A table as a statement leaves it.
 [<NoEquality; NoComparison>]
 type internal SqlChange =
     { Name: string
       Columns: SqlTableColumn list
-      /// Its rows; None: it has none.
+      /// Its rows; None: it has none. Of a table in an added catalog that an UPDATE or a DELETE changes: the rows taken alone, each with its place (SqlChanges.File, SqlChanges.Row), behind the values an UPDATE gives it.
       Rows: PlannedTable option
       /// Whether they come behind those there are.
       Appends: bool
@@ -61,6 +63,11 @@ module internal SqlChanges =
     let Mark = "\002mark"
     [<Literal>]
     let Number = "\002number"
+    /// The place of a row of a table in an added catalog: the index of its file, and its number there.
+    [<Literal>]
+    let File = "\002file"
+    [<Literal>]
+    let Row = "\002row"
 
     /// What the mark of a merged row says.
     [<Literal>]
@@ -188,7 +195,7 @@ module internal SqlChanges =
         match e.Kind with
         | SqlExprKind.Column [ { Text = word; Quoted = false } ] when same word "DEFAULT" ->
             if c.Generated then
-                raise (SqlException($"The column {c.Name} is worked out of the row's others, and has no DEFAULT", text, e.Span, Some "Name the other columns, and leave it out: INSERT INTO t (a, b)."))
+                raise (SqlException($"The column {c.Name} is worked out of the row's others, and has no DEFAULT", text, e.Span, Some "Leave it out, and it is: INSERT INTO t (a, b) names the others."))
             defaultOf reading e.Span c
         | _ -> toColumn e.Span c e
 
@@ -220,20 +227,26 @@ module internal SqlChanges =
     // Statements
     // ----------------------------------------------------------------------------------------------------------
 
+    /// The table in an added catalog that a statement changes, and its columns.
+    let private lookedUp (reading: SqlReading) : SqlOutsideTarget * SqlTableColumn list =
+        match reading.Target with
+        | Some({ Columns = Some columns } as target) -> target, columns
+        | _ -> failwith "[Samidare Bug] The table of another catalog was not looked up."
+
     let private insert (reading: SqlReading) text reads (target: SqlTarget) (names: SqlInsertColumns) (query: SqlQuery) : SqlChange =
         let table, columns =
-            match target.Within, reading.Target with
-            | [], _ ->
+            if target.Within.IsEmpty then
                 let table, columns, _ = made reading.Catalog text target.Table
                 table, columns
-            | _, Some { Name = name; Columns = Some columns } -> name, columns
-            | _ -> failwith "[Samidare Bug] The table of another catalog was not looked up."
+            else
+                let outside, columns = lookedUp reading
+                outside.Name, columns
         let change (taken: SqlTableColumn list) rows =
             let outside =
                 if target.Within.IsEmpty then None
                 else
                     let left = columns |> List.filter (fun c -> taken |> List.forall (fun given -> given.Name <> c.Name)) |> List.map _.Name
-                    Some { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = left }
+                    Some { Target = reading.Target.Value; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = left; Condition = "" }
             { Name = table; Columns = columns; Rows = Some rows; Appends = true; Counted = SqlCounted.Written; Span = target.Table.Span; Outside = outside }
         let columnNames (span: SqlSpan) = columns |> List.map (fun c -> quoted span c.Name)
         let query = behind target query
@@ -289,7 +302,7 @@ module internal SqlChanges =
     /// An UPDATE in two steps, or None where it is one query (`change`): of every row, or with common table expressions, whose rows both steps might read, and not the same ones.
     let tryUpdate (numbered: ILogicalTableSource -> ILogicalTableSource) (reading: SqlReading) (text: string) (reads: SqlReads) (statement: SqlStatement) : SqlUpdate option =
         match statement with
-        | SqlStatement.Update(target, set, Some condition) when target.With.IsEmpty ->
+        | SqlStatement.Update(target, set, Some condition) when target.With.IsEmpty && target.Within.IsEmpty ->
             let table, _, source = made reading.Catalog text target.Table
             let span = target.Table.Span
             let from = tableAs span Target target.Name
@@ -313,6 +326,27 @@ module internal SqlChanges =
                 let stays = node condition.Span (SqlExprKind.IsDistinctFrom(condition, literal condition.Span (SqlLiteral.Boolean true), false))
                 reading.Plan(text, behind target (select span [ every span ] (tableAs span Target target.Name) (Some stays)), reads))
         { Name = table; Columns = columns; Rows = rows; Appends = false; Counted = SqlCounted.Removed; Span = span; Outside = None }
+
+    /// An UPDATE, or without `set` a DELETE, of a table in an added catalog: the rows it takes, and nothing of the others.
+    let private changeOutside (reading: SqlReading) text reads (target: SqlTarget) (set: SqlAssignments option) (where: SqlExpr option) : SqlChange =
+        let table, columns = lookedUp reading
+        let span = target.Table.Span
+        let values = match set with Some set -> assigned reading text table.Name columns set | None -> Map.empty
+        let given = if set.IsSome then columns |> List.map (fun c -> named span c.Name (values |> Map.tryFind c.Name |> Option.defaultValue (column span [ c.Name ]))) else []
+        let rows =
+            // (That all rows go is known without reading any.)
+            if set.IsNone && where.IsNone then None
+            else
+                reading.Add(Target, table.Rows.Invoke())
+                // (Without an alias its columns are lake.t.a too.)
+                let from = SqlTableRef.Table((if target.Alias.IsNone then target.Within else []) @ [ quoted span Target ], Some { Name = target.Name; Columns = [] }, span)
+                let places = [ File; Row ] |> List.map (fun place -> named span place (column span [ place ]))
+                Some(reading.Plan(text, behind target (select span (given @ places) from where), reads))
+        let outside =
+            { Target = table; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }
+              Left = (if set.IsSome then columns |> List.filter (fun c -> c.Generated && not (values.ContainsKey c.Name)) |> List.map _.Name else [])
+              Condition = (match where with Some condition -> writtenIn text condition | None -> "true") }
+        { Name = table.Name; Columns = columns; Rows = rows; Appends = false; Counted = (if set.IsSome then SqlCounted.Marked else SqlCounted.Removed); Span = span; Outside = Some outside }
 
     let private alter (reading: SqlReading) text reads (name: SqlIdentifier) (alteration: SqlAlteration) : SqlChange option =
         let catalog = reading.Catalog
@@ -502,14 +536,14 @@ module internal SqlChanges =
             if not (canMakeOutside text span target existing) then None
             else
                 let columns = written |> List.map (fun c -> { defined reading text c with DefaultText = c.Default |> Option.map (sparkText text) })
-                let outside = { Target = target; Creates = true; Replaces = (existing = SqlExisting.Replaced); Options = options; Left = [] }
+                let outside = { Target = target; Creates = true; Replaces = (existing = SqlExisting.Replaced); Options = options; Left = []; Condition = "" }
                 Some { Name = target.Name; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = span; Outside = Some outside }
         | SqlStatement.CreateTableAs({ Within = _ :: _ } as q, withData) ->
             let target = reading.Target.Value
             let span = SqlNameText.span (q.Within @ [ q.Name ])
             if not (canMakeOutside text span target q.Existing) then None
             else
-                let outside = { Target = target; Creates = true; Replaces = (q.Existing = SqlExisting.Replaced); Options = q.Options; Left = [] }
+                let outside = { Target = target; Creates = true; Replaces = (q.Existing = SqlExisting.Replaced); Options = q.Options; Left = []; Condition = "" }
                 Some { createAs reading text reads q withData with Name = target.Name; Span = span; Outside = Some outside }
         | SqlStatement.CreateTable(name, existing, written, _) ->
             let name = name.Head
@@ -527,6 +561,8 @@ module internal SqlChanges =
         | SqlStatement.DropTable(name, ifExists) -> drop name ifExists false
         | SqlStatement.DropView(name, ifExists) -> drop name ifExists true
         | SqlStatement.Insert(target, names, query) -> Some(insert reading text reads target names query)
+        | SqlStatement.Update({ Within = _ :: _ } as target, set, where) -> Some(changeOutside reading text reads target (Some set) where)
+        | SqlStatement.Delete({ Within = _ :: _ } as target, where) -> Some(changeOutside reading text reads target None where)
         | SqlStatement.Update(target, set, where) -> Some(update reading text reads target set where)
         | SqlStatement.Delete(target, where) -> Some(delete reading text reads target where)
         | SqlStatement.Alter(name, ifExists, _) when ifExists && (catalog.Find name).IsEmpty -> None
