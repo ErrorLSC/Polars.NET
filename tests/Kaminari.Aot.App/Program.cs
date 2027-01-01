@@ -206,6 +206,15 @@ static void SqlParameters()
     string[] texts = ["2", .. Enumerable.Range(10, 3000).Select(static i => $"{i}")];
     Same(1L, catalog.Query($"SELECT count(*) FROM (SELECT CAST(value AS VARCHAR) AS v FROM t) WHERE v IN {texts}").ToList<long>()[0]);
     using (var tables = catalog.Query("SHOW TABLES").ToDataReader()) Same((true, "t", "ADDED"), (tables.Read(), tables.GetString(0), tables.GetString(1)));
+    // Values read without a type: a list and a map with a NULL in them are of types nothing names.
+    using (var nulls = catalog.Query("SELECT [value, NULL], MAP {'a': NULL, 'b': value * 0.5e0}, to_json({'a': [value], 'b': strip_accents('é')}) FROM t WHERE value = 1").ToDataReader())
+    {
+        Same(true, nulls.Read());
+        // (Of boxed values where there is no code for their own types.)
+        Same("1, ", string.Join(", ", ((System.Collections.IEnumerable)nulls.GetValue(0)).Cast<object?>()));
+        Same((null, 0.5), nulls.GetValue(1) is System.Collections.IDictionary map ? (map["a"], map["b"]) : default((object?, object?)));
+        Same("""{"a":[1],"b":"e"}""", nulls.GetString(2));
+    }
     Same("Limit 2\n└── Sort by value DESC\n    └── Filter: value IN (1, 3)\n        └── Scan Int32 (memory, ~3 rows): value", string.Join('\n', catalog.Query("EXPLAIN SELECT value FROM t WHERE value IN (1, 3) ORDER BY value DESC LIMIT 2").ToList<string>()));
     Same(1L, catalog.QueryInterpolated($"SELECT count(*) FROM t WHERE value = {3} AND {"a"} = 'a'").ToList<long>()[0]);
 

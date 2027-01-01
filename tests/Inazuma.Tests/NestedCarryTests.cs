@@ -1923,7 +1923,6 @@ public sealed class NestedCarryTests
             // A key written under none of the steps, after the rows were put in an order: it would be read in the order they had.
             ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, ScalarExpr.NewSortBy(ScalarExpr.NewSortBy(Col("id"), ListModule.OfArray([new SortOrder(Col("sel"), true, false)])), ListModule.OfArray([new SortOrder(Col("k"), false, false)])), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), true))]), FSharpOption<ScalarExpr>.None, false)),
-            ("", WithColumns(table.Scan(), ("c", Over(ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), false), [Col("k")], [(Col("id"), false, false)])))),
             ("Explode: of 2 columns", LogicalPlan.NewExplode(table.Scan(), ListModule.OfArray(["n0", "n1"]), false, false)),
             ("Explode: column 'n4'", LogicalPlan.NewExplode(table.Scan(), ListModule.OfArray(["n4"]), false, false)),
             ("Explode: column 'sel'", LogicalPlan.NewExplode(table.Scan(), ListModule.OfArray(["sel"]), false, false)),

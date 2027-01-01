@@ -29,13 +29,26 @@ internal sealed class NullableReading(IArrowType type)
 
     public void SetBatch(IArrowArray array) => (_array, _isBound) = (array, false);
 
-    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Arrays and dictionaries of numbers, texts, dates and the like, none of whose members is looked for.")]
     public object? GetValue(int index)
     {
-        _accessor ??= ColumnAccessorFactory.Create(new Field("", type, true), ArrowTypeResolver.GetNetTypeFromArrowType(type, nullableItems: true));
+        _accessor ??= Open();
         if (!_isBound) _accessor.SetBatch(_array!);
         _isBound = true;
         return _accessor.GetAnyValue(index);
+    }
+
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Arrays and dictionaries of numbers, texts, dates and the like, none of whose members is looked for.")]
+    private ColumnAccessor Open()
+    {
+        try
+        {
+            return ColumnAccessorFactory.Create(new Field("", type, true), ArrowTypeResolver.GetNetTypeFromArrowType(type, nullableItems: true));
+        }
+        catch (NotSupportedException) when (!RuntimeFeature.IsDynamicCodeSupported)
+        {
+            // Native AOT has no code for lists and dictionaries of types the program names nowhere: those of boxed values hold them all.
+            return type is MapType ? new MapAccessor<object, object?>(typeof(Dictionary<object, object?>), type) : new ListAccessor<object?>(typeof(object?[]), type);
+        }
     }
 
     public void Dispose()

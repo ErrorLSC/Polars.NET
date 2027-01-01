@@ -197,7 +197,7 @@ internal sealed class ConvertingAccessor<T>(ColumnAccessor source) : TypedColumn
 
     public override bool IsNull(int index) => source.IsNull(index);
 
-    public override T GetTypedValue(int index) => _typed is { } typed ? typed.GetTypedValue(index) : (T)source.GetValue(index)!;
+    public override T GetTypedValue(int index) => _typed is { } typed ? typed.GetTypedValue(index) : (T)(typeof(T) == typeof(object) ? source.GetAnyValue(index) : source.GetValue(index))!;
 
     internal override void ReadRange(int start, Span<T> values)
     {

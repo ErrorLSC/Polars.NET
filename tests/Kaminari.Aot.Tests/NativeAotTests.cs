@@ -113,9 +113,7 @@ public sealed partial class NativeAotTests(PublishedApp app) : IClassFixture<Pub
         Assert.True(exit == 0, rows);
         string expected = EngineQueries.Run(app.NewDirectory());
         Assert.Equal(expected, rows);
-        // All queries run but one, which is refused, its part named.
-        Assert.Equal(1, expected.Split("does not run this plan").Length - 1);
-        Assert.Contains("Std 1(DISTINCT ", expected);
+        Assert.DoesNotContain("does not run this plan", expected);
         Assert.Contains("\nNOTE 1\tüber\tnote: note 1 of note 1\tnote 1!\t", expected);
         Assert.Contains("\n2994\ttrue\tconstant text beyond a view\n", expected);
     }

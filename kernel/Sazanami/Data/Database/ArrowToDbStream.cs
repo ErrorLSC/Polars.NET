@@ -155,7 +155,15 @@ public sealed class ArrowToDbStream : DbDataReader
                 };
             }
 
-            _accessors[i] = ColumnAccessorFactory.Create(field, targetType);
+            try
+            {
+                _accessors[i] = ColumnAccessorFactory.Create(field, targetType);
+            }
+            catch (NotSupportedException) when (!RuntimeFeature.IsDynamicCodeSupported && field.DataType is MapType)
+            {
+                // Native AOT has no code for dictionaries of types the program names nowhere: one of boxed keys and values holds them all.
+                _accessors[i] = new MapAccessor<object, object?>(typeof(Dictionary<object, object?>), field.DataType) { Column = field.Name };
+            }
         }
     }
 
