@@ -131,6 +131,42 @@ module internal StringTemporalTranslator =
         if isNotNegative width then width
         else ScalarExpr.Conditional(atLeastZero width, width, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32))
 
+    /// A piece of a composite format (string.Format's): text, or the place of an item, the width it is filled up to (below 0: from behind) and its format.
+    type private FormatPiece =
+        | FormatText of string
+        | FormatItem of index: int * width: int * specifier: string option
+
+    /// The pieces of a composite format, its escaped braces read; None for one .NET refuses, or with a brace in an item's format.
+    let private formatPieces (format: string) : FormatPiece list option =
+        let item (inner: string) =
+            let place, specifier =
+                match inner.IndexOf ':' with
+                | -1 -> inner, None
+                | colon -> inner.Substring(0, colon), (if colon + 1 = inner.Length then None else Some(inner.Substring(colon + 1)))
+            let index, width =
+                match place.IndexOf ',' with
+                | -1 -> place, "0"
+                | comma -> place.Substring(0, comma), place.Substring(comma + 1)
+            match
+                Int32.TryParse(index, NumberStyles.AllowTrailingWhite, CultureInfo.InvariantCulture),
+                Int32.TryParse(width, NumberStyles.AllowLeadingWhite ||| NumberStyles.AllowLeadingSign ||| NumberStyles.AllowTrailingWhite, CultureInfo.InvariantCulture)
+            with
+            | (true, index), (true, width) when not (inner.Contains '{') && abs (int64 width) < 1_000_000L -> Some(FormatItem(index, width, specifier))
+            | _ -> None
+        let rec read (at: int) (text: string) (pieces: FormatPiece list) =
+            let ended () = if text = "" then pieces else FormatText text :: pieces
+            if at = format.Length then Some(List.rev (ended ()))
+            else
+                match format.[at] with
+                | '{' | '}' as brace when at + 1 < format.Length && format.[at + 1] = brace -> read (at + 2) (text + string brace) pieces
+                | '{' ->
+                    match format.IndexOf('}', at) with
+                    | -1 -> None
+                    | close -> item (format.Substring(at + 1, close - at - 1)) |> Option.bind (fun piece -> read (close + 1) "" (piece :: ended ()))
+                | '}' -> None
+                | other -> read (at + 1) (text + string other) pieces
+        read 0 "" []
+
     let internal translateStringMethod
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -220,6 +256,12 @@ module internal StringTemporalTranslator =
                     Some(ScalarExpr.Function(ScalarFunction.ConcatString, ScalarExpr.Literal(LiteralValue.String sep) :: itemExprs, LogicalTypes.String))
                 else
                     None
+            // A separator of the row: for the managed engine the items with it between them, a null one as "".
+            | None when managedEngine () && flatItems |> List.forall (fun item -> let t = operandTextType item in t = typeof<string> || not (typeof<Collections.IEnumerable>.IsAssignableFrom t)) ->
+                match eval ctx sepExpr, flatItems |> List.choose text with
+                | Some separator, first :: others when others.Length = flatItems.Length - 1 ->
+                    Some(ScalarExpr.Function(ScalarFunction.ConcatString, ScalarExpr.Literal(LiteralValue.String "") :: first :: List.collect (fun item -> [ separator; item ]) others, LogicalTypes.String))
+                | _ -> None
             | None -> None
 
         // --- 2. String.Format ---
@@ -247,10 +289,44 @@ module internal StringTemporalTranslator =
                     Some formatExpr, items
                 | [] -> None, []
 
+            let itemText (culture: CultureInfo) (item: Expression, specifier: string option) =
+                match specifier with
+                | None -> textIn culture item
+                | Some specifier ->
+                    // A boxed operand is its value's own type (a constant may come boxed whole).
+                    let operand =
+                        match item with
+                        | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert && u.Type = typeof<obj> -> u.Operand
+                        | :? ConstantExpression as c when c.Type = typeof<obj> && not (isNull c.Value) -> Expression.Constant(c.Value, c.Value.GetType())
+                        | e -> e
+                    let value = if isNull (Nullable.GetUnderlyingType operand.Type) then operand else Expression.Property(operand, "Value") :> Expression
+                    match value.Type.GetMethod("ToString", [| typeof<string>; typeof<IFormatProvider> |]) with
+                    | null -> None
+                    | toString ->
+                        eval ctx (Expression.Call(value, toString, Expression.Constant specifier, Expression.Constant(culture, typeof<IFormatProvider>)))
+
             match formatExprOpt with
             | Some formatExpr ->
                 match PartialEvaluator.tryEvaluate formatExpr with
-                // An alignment or an escaped brace has no native form: the call runs as a UDF.
+                // An alignment or an escaped brace is a piece of its own for the managed engine, and has no native form elsewhere: the call runs as a UDF.
+                | Some(:? string as netFormat) when managedEngine () && (netFormat.Contains "{{" || netFormat.Contains "}}" || Regex.IsMatch(netFormat, @"\{\d+\s*,")) ->
+                    match culture, formatPieces netFormat with
+                    | Some culture, Some pieces ->
+                        let literal (text: string) = ScalarExpr.Literal(LiteralValue.String text)
+                        let written =
+                            pieces
+                            |> List.choose (function
+                                | FormatText text -> Some(literal text)
+                                | FormatItem(index, _, _) when index >= rawItems.Length -> None
+                                | FormatItem(index, width, specifier) ->
+                                    itemText culture (rawItems.[index], specifier)
+                                    |> Option.map (fun text ->
+                                        if width = 0 then text
+                                        else
+                                            let pad = if width > 0 then ScalarFunction.PadStart else ScalarFunction.PadEnd
+                                            ScalarExpr.Function(pad, [ ScalarExpr.Coalesce [ text; literal "" ]; ScalarExpr.Literal(LiteralValue.Int32(abs width)); literal " " ], LogicalTypes.String)))
+                        if written.Length = pieces.Length then Some(ScalarExpr.Function(ScalarFunction.ConcatString, literal "" :: written, LogicalTypes.String)) else None
+                    | _ -> None
                 | Some(:? string as netFormat) when
                     netFormat.Contains "{{" || netFormat.Contains "}}" || Regex.IsMatch(netFormat, @"\{\d+\s*,")
                     ->
@@ -263,21 +339,6 @@ module internal StringTemporalTranslator =
                         |> Seq.map (fun m -> Int32.Parse(m.Groups.[1].Value), (if m.Groups.[2].Success && m.Groups.[2].Value <> "" then Some m.Groups.[2].Value else None))
                         |> Seq.toList
                     let referencedIndices = referenced |> List.map fst
-                    let itemText (culture: CultureInfo) (item: Expression, specifier: string option) =
-                        match specifier with
-                        | None -> textIn culture item
-                        | Some specifier ->
-                            // A boxed operand is its value's own type (a constant may come boxed whole).
-                            let operand =
-                                match item with
-                                | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert && u.Type = typeof<obj> -> u.Operand
-                                | :? ConstantExpression as c when c.Type = typeof<obj> && not (isNull c.Value) -> Expression.Constant(c.Value, c.Value.GetType())
-                                | e -> e
-                            let value = if isNull (Nullable.GetUnderlyingType operand.Type) then operand else Expression.Property(operand, "Value") :> Expression
-                            match value.Type.GetMethod("ToString", [| typeof<string>; typeof<IFormatProvider> |]) with
-                            | null -> None
-                            | toString ->
-                                eval ctx (Expression.Call(value, toString, Expression.Constant specifier, Expression.Constant(culture, typeof<IFormatProvider>)))
 
                     if referencedIndices.IsEmpty then
                         Some(ScalarExpr.Literal(LiteralValue.String netFormat))
@@ -471,6 +532,8 @@ module internal StringTemporalTranslator =
                 match PartialEvaluator.tryEvaluate padCharExpr with
                 | Some(:? char as c) -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String(string c)) ], LogicalTypes.String))
                 | Some(:? string as s) -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String s) ], LogicalTypes.String))
+                // The row's own character: the managed engine pads by it.
+                | None when managedEngine () -> eval ctx padCharExpr |> Option.map (fun pad -> ScalarExpr.Function(ScalarFunction.PadStart, [ t; paddedWidth w; pad ], LogicalTypes.String))
                 | _ -> None
             | _ -> None
 
@@ -485,6 +548,8 @@ module internal StringTemporalTranslator =
                 match PartialEvaluator.tryEvaluate padCharExpr with
                 | Some(:? char as c) -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String(string c)) ], LogicalTypes.String))
                 | Some(:? string as s) -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String s) ], LogicalTypes.String))
+                // The row's own character: the managed engine pads by it.
+                | None when managedEngine () -> eval ctx padCharExpr |> Option.map (fun pad -> ScalarExpr.Function(ScalarFunction.PadEnd, [ t; paddedWidth w; pad ], LogicalTypes.String))
                 | _ -> None
             | _ -> None
 
@@ -562,6 +627,8 @@ module internal StringTemporalTranslator =
                 | other ->
                     let charsOpt =
                         match PartialEvaluator.tryEvaluate other with
+                        // No characters are all white space.
+                        | Some(:? (char array) as chars) when chars.Length = 0 && managedEngine () -> Some(ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String))
                         | Some(:? (char array) as chars) -> Some(ScalarExpr.Literal(LiteralValue.String(String(chars))))
                         | Some(:? char as c) -> Some(ScalarExpr.Literal(LiteralValue.String(string c)))
                         | Some(:? string as s) -> Some(ScalarExpr.Literal(LiteralValue.String s))

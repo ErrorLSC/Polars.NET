@@ -83,6 +83,7 @@
     <Compile Include="Translators/NumericTranslator.fs" />
     <Compile Include="Translators/RegexTranslator.fs" />
     <Compile Include="Translators/BclAliases.fs" />
+    <Compile Include="Translators/TextReadings.fs" />
     <Compile Include="Translators/ValueWindows.fs" />
     <Compile Include="Translators/WindowAndMethodTranslator.fs" />
     <Compile Include="Translators/ListTranslator.fs" />

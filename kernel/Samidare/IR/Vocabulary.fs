@@ -107,6 +107,16 @@ type JsonReading =
     /// Whether there is one at all, a JSON null among them: never null but for a null text.
     | Exists
 
+/// What of .NET's reads a text as a value in ScalarFunction.ParsedText. A culture is named ("": the invariant one).
+[<RequireQualifiedAccess>]
+type TextReading =
+    /// A number: T.Parse(text, styles, culture).
+    | Number of styles: System.Globalization.NumberStyles * culture: string
+    /// A date, a time of day or a date-time: T.Parse(text, culture, styles), or where there are formats T.ParseExact(text, formats, culture, styles).
+    | Time of formats: string list * styles: System.Globalization.DateTimeStyles * culture: string
+    /// An integer in the digits of the base that stands behind the text: Convert.ToInt32(text, base) and its kin.
+    | Digits
+
 /// How ScalarFunction.FormattedText writes a value.
 [<RequireQualifiedAccess>]
 type ValueNotation =

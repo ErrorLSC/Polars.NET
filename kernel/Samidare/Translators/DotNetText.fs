@@ -13,10 +13,15 @@ open Kaminari.Sazanami.Data.Udf
 [<AutoOpen>]
 module internal DotNetText =
 
+    /// Whether the query is for an engine that gives .NET's own results to the last bit (the managed one: it calls nothing back).
+    /// Another keeps its own functions where those differ in rare values alone.
+    let managedEngine () = CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack)
+
     /// The type whose ToString a string concatenation or string.Format calls: a boxed operand's own type.
     let operandTextType (e: Expression) : Type =
         match e with
         | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert && u.Type = typeof<obj> -> u.Operand.Type
+        | :? ConstantExpression as c when c.Type = typeof<obj> && not (isNull c.Value) && managedEngine () -> c.Value.GetType()
         | _ -> e.Type
 
     let private core (t: Type) = match Nullable.GetUnderlyingType t with null -> t | u -> u

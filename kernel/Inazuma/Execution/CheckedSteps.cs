@@ -177,6 +177,16 @@ internal sealed unsafe class DigitsStep(int target, int source, IntegerType type
     }
 }
 
+/// <summary>The strings of a register read as integers in the digits of another's base (<see cref="TextBlocks.OfBase"/>), null where one is none.</summary>
+internal sealed class OfBaseStep(int target, int texts, int bases, IntegerType type) : Step
+{
+    public override IEnumerable<int> Reads => [texts, bases];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.OfBase(worker.Registers[texts], worker.Registers[bases], type, worker.Scratch);
+}
+
 /// <summary>
 /// The values of a register, given on: one that is null on a row of <paramref name="active"/> where none of <paramref name="shown"/> is fails the query with
 /// <paramref name="message"/>, each "{}" in it the next one of those.

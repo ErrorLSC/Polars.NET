@@ -55,6 +55,9 @@ internal sealed class NumberFormat
     /// <summary>What stands before a number not below 0.</summary>
     public byte[] PositivePrefix { get; init; } = [];
 
+    /// <summary>What stands behind it.</summary>
+    public byte[] PositiveSuffix { get; init; } = [];
+
     public byte[] NegativePrefix { get; init; } = [(byte)'-'];
 
     public byte[] NegativeSuffix { get; init; } = [];
@@ -88,7 +91,7 @@ internal sealed class NumberFormat
     public int Most(int whole)
     {
         int digits = Math.Max(MostDigits(whole), FloatText.MaxShortestBytes);
-        int around = Math.Max(PositivePrefix.Length, NegativePrefix.Length + NegativeSuffix.Length) + Point.Length + Math.Max(NaN.Length, Math.Max(PositiveInfinity.Length, NegativeInfinity.Length));
+        int around = Math.Max(PositivePrefix.Length + PositiveSuffix.Length, NegativePrefix.Length + NegativeSuffix.Length) + Point.Length + Math.Max(NaN.Length, Math.Max(PositiveInfinity.Length, NegativeInfinity.Length));
         return digits + (whole + 1) * Separator.Length + around + Width * Fill.Length;
     }
 
@@ -246,7 +249,7 @@ internal sealed class NumberFormat
     // The digits of a number's size (with a point and an exponent) between what stands around them.
     private int Lay(scoped ReadOnlySpan<byte> digits, bool negative, Span<byte> to)
     {
-        ReadOnlySpan<byte> prefix = negative ? NegativePrefix : PositivePrefix, suffix = negative ? NegativeSuffix : [];
+        ReadOnlySpan<byte> prefix = negative ? NegativePrefix : PositivePrefix, suffix = negative ? NegativeSuffix : PositiveSuffix;
         int whole = digits.IndexOfAnyExceptInRange((byte)'0', (byte)'9');
         if (whole < 0 || Notation == NumberNotation.Hexadecimal) whole = digits.Length;
         bool hasPoint = whole < digits.Length && digits[whole] == '.';

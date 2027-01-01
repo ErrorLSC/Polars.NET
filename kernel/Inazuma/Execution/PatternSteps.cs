@@ -16,6 +16,9 @@ internal enum PatternUse : byte
     /// <summary>The first match, or what a group captured of it; null where there is none.</summary>
     First,
 
+    /// <summary>Where the first starts, in characters from 0, as Int64; null where there is none.</summary>
+    Place,
+
     /// <summary>All of them, as a list.</summary>
     All,
 
@@ -26,7 +29,7 @@ internal enum PatternUse : byte
 /// <summary>Strings read by a pattern, those of the rows someone reads alone.</summary>
 internal sealed class PatternStep(int target, int input, TextPattern pattern, PatternUse use, int group = 0) : Step
 {
-    public override bool TakesEntries => use is PatternUse.Test or PatternUse.Count or PatternUse.First;
+    public override bool TakesEntries => use is PatternUse.Test or PatternUse.Count or PatternUse.First or PatternUse.Place;
 
     private TextPattern Pattern => pattern;
 
@@ -57,6 +60,7 @@ internal sealed class PatternStep(int target, int input, TextPattern pattern, Pa
             PatternUse.Test => TextBlocks.Matched(block, work, worker.Wanted, worker.Scratch),
             PatternUse.Count => TextBlocks.CountMatches(block, work, worker.Wanted, worker.Scratch),
             PatternUse.First => TextBlocks.Extracted(block, work, group, worker.Wanted, worker.Scratch),
+            PatternUse.Place => TextBlocks.PlacesOf(block, work, worker.Wanted, worker.Scratch),
             PatternUse.All => TextBlocks.AllExtracted(block, work.Reader, group, worker.Wanted, worker.Scratch),
             _ => TextBlocks.Split(block, work.Reader, worker.Wanted, worker.Scratch),
         };
@@ -96,8 +100,8 @@ internal sealed class LikeStep(int target, int input, LikePattern pattern) : Nes
     protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => TextBlocks.Like(block, pattern, wanted, scratch);
 }
 
-/// <summary>The parts of strings between separators, those of the row or one for all, as lists.</summary>
-internal sealed class SplitStep(int target, int texts, int separators) : NestedStep2(target, texts, separators)
+/// <summary>The parts of strings between separators, those of the row or one for all, as lists: no more than <paramref name="most"/>, the last with all that is left.</summary>
+internal sealed class SplitStep(int target, int texts, int separators, int most = int.MaxValue) : NestedStep2(target, texts, separators)
 {
-    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => TextBlocks.Split(first, second, wanted, scratch);
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => TextBlocks.Split(first, second, wanted, scratch, most);
 }

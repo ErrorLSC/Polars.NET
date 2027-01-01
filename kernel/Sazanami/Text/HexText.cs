@@ -41,13 +41,14 @@ internal static class HexText
             to[at / 2] = (byte)(high << 4 | low);
         }
         return true;
-
-        static int Value(byte digit) => digit switch
-        {
-            >= (byte)'0' and <= (byte)'9' => digit - '0',
-            >= (byte)'a' and <= (byte)'f' => digit - 'a' + 10,
-            >= (byte)'A' and <= (byte)'F' => digit - 'A' + 10,
-            _ => -1,
-        };
     }
+
+    /// <summary>What a hexadecimal digit of either case stands for; -1 for another byte.</summary>
+    public static int Value(byte digit) => digit switch
+    {
+        >= (byte)'0' and <= (byte)'9' => digit - '0',
+        >= (byte)'a' and <= (byte)'f' => digit - 'a' + 10,
+        >= (byte)'A' and <= (byte)'F' => digit - 'A' + 10,
+        _ => -1,
+    };
 }

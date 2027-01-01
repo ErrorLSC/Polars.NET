@@ -36,10 +36,6 @@ module internal NumericTranslator =
             with ConversionFailure -> None
         | None -> None
 
-    /// Whether the query is for an engine that gives .NET's own results to the last bit (the managed one: it calls nothing back).
-    /// Another keeps its own functions where those differ in rare values alone.
-    let internal managedEngine () = CompilationScope.TryCurrent |> Option.exists (fun scope -> not scope.Backend.CallsBack)
-
     let internal isNumericDeclaringType (t: Type) =
         not (isNull t)
         && (t = typeof<Math>

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
@@ -30,10 +31,32 @@ internal sealed partial class ExpressionBinder
                 return Read(e, text, read, strict: true, node);
             case ScalarExpr.Function { func.IsStrToInteger: true, args: [var text, ScalarExpr.Literal ten], returnType: LogicalType.Arrow { arrowType: IntegerType whole } } when IsText(text) && Whole(ten) is 10:
                 return Mapped(e, text, whole, node, (target, input) => new DigitsStep(target, input, whole));
+            // What .NET's own methods read of a text.
+            case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading: TextReading.Number { styles: var styles, culture: var culture } }, args: [var text], returnType: LogicalType.Arrow { arrowType: var number } } when IsText(text):
+            {
+                NumberFormatInfo symbols = CultureInfo.GetCultureInfo(culture).NumberFormat;
+                return Mapped(e, text, number, node, (in block, scratch, memo, wanted) => TextBlocks.NumbersParsed(block, number, styles, symbols, scratch, memo, wanted), OwnDigits(number));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading: TextReading.Time { formats: var formats, styles: var styles, culture: var named } }, args: [var text], returnType: LogicalType.Arrow { arrowType: var time } } when IsText(text):
+            {
+                string[] exact = [.. formats];
+                CultureInfo culture = CultureInfo.GetCultureInfo(named);
+                return Mapped(e, text, time, node, (in block, scratch, memo, wanted) => TextBlocks.TimesParsed(block, time, exact, styles, culture, scratch, memo, wanted));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.ParsedText { reading.IsDigits: true }, args: [var text, var numberBase], returnType: LogicalType.Arrow { arrowType: IntegerType whole } } when IsText(text) && TypeOf(numberBase) is IntegerType:
+            {
+                int texts = Bind(text, node), bases = Bind(Wide(numberBase), node);
+                return texts == None || bases == None ? None : Made(e, whole, [texts, bases], target => new OfBaseStep(target, texts, bases, whole));
+            }
             case ScalarExpr.Function { func: { IsToUpper: true } or { IsToLower: true } } f when f.args is [var text] && IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, (in block, scratch, memo, wanted) => TextBlocks.Cased(block, f.func.IsToLower ? TextCase.Lower : TextCase.Upper, scratch, memo, wanted));
             case ScalarExpr.Function { func: { IsStrip: true } or { IsStripStart: true } or { IsStripEnd: true }, args: [var text, ScalarExpr.Literal { value: (LiteralValue.String or LiteralValue.Null) and var set }] } f when IsText(text):
                 return Mapped(e, text, TypeOf(text)!, node, (target, input) => new StripStep(target, input, (set as LiteralValue.String)?.Item, !f.func.IsStripEnd, !f.func.IsStripStart));
+            case ScalarExpr.Function { func: { IsStrip: true } or { IsStripStart: true } or { IsStripEnd: true }, args: [var text, var set] } f when IsText(text) && IsText(set):
+            {
+                bool atStart = !f.func.IsStripEnd, atEnd = !f.func.IsStripStart;
+                return ByRow([text, set], (inputs, scratch, _) => TextBlocks.StrippedByRow(inputs[0], inputs[1], atStart, atEnd, scratch));
+            }
             case ScalarExpr.Function { func: { IsLenChars: true } or { IsLenBytes: true } } f when f.args is [var text] && (IsText(text) || f.func.IsLenBytes && IsBinary(text)) && TypeOf(e) is UInt32Type:
                 return Mapped(e, text, UInt32Type.Default, node, (in block, scratch, memo) => TextBlocks.Lengths(block, f.func.IsLenBytes, scratch, memo), asksEntries: false);
             case ScalarExpr.Function { func.IsReverse: true, args: [var text] } when IsText(text):
@@ -50,6 +73,11 @@ internal sealed partial class ExpressionBinder
             {
                 byte[] filled = Encoding.UTF8.GetBytes(pad);
                 return Mapped(e, text, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.Filled(block, -1, (int)length, f.func.IsPadStart ? TextAlign.End : TextAlign.Start, filled, scratch, memo, wanted));
+            }
+            case ScalarExpr.Function { func: { IsPadStart: true } or { IsPadEnd: true }, args: [var text, var count, var pad] } f when IsText(text) && TypeOf(count) is IntegerType && IsText(pad):
+            {
+                TextAlign align = f.func.IsPadStart ? TextAlign.End : TextAlign.Start;
+                return ByRow([text, Wide(count), pad], (inputs, scratch, room) => TextBlocks.Filled(inputs[0], inputs[1], inputs[2], align, scratch, room));
             }
             case ScalarExpr.Function { func.IsStrPosition: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var search } }] } when IsText(text) && TypeOf(e) is Int64Type:
             {
@@ -113,6 +141,16 @@ internal sealed partial class ExpressionBinder
                 NumberFormat written = NumberFormats.Of(@fixed);
                 return Mapped(e, number, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.NumbersFormed(block, numbers, written, scratch, memo, wanted));
             }
+            case ScalarExpr.Function { func: ScalarFunction.PercentText percent, args: [var number] } when TypeOf(number) is Decimal128Type and var numbers && TextBlocks.Formats(numbers) && percent.digits <= NumberFormat.MaxPrecision:
+            {
+                NumberFormat written = NumberFormats.Of(percent);
+                return Mapped(e, number, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.NumbersFormed(block, numbers, written, scratch, memo, wanted));
+            }
+            // .NET's other formats, by .NET.
+            case ScalarExpr.Function { func: var shown, args: [var number] } when NumberFormats.DotNetOf(shown) is { } written && TypeOf(number) is { } numbers && TextBlocks.Formats(numbers):
+                return Mapped(e, number, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.NumbersWritten(block, numbers, written, scratch, memo, wanted));
+            case ScalarExpr.Function { func.IsRegexEscape: true, args: [var text] } when IsText(text):
+                return Mapped(e, text, StringViewType.Default, node, TextBlocks.Escaped);
             case ScalarExpr.Function { func.IsToTitlecase: true, args: [var text] } when IsText(text):
                 return Mapped(e, text, StringViewType.Default, node, TextBlocks.Titled);
             case ScalarExpr.Function { func.IsEditDistance: true, args: [ScalarExpr.Literal { value: LiteralValue.String { Item: var other } }, var text] } when IsText(text):
@@ -182,6 +220,11 @@ internal sealed partial class ExpressionBinder
                 int texts = Bind(text, node), separators = Bind(separator, node);
                 return texts == None || separators == None ? None : Made(e, s_texts, [texts, separators], target => new SplitStep(target, texts, separators));
             }
+            case ScalarExpr.Function { func.IsStrSplitN: true, args: [var text, var separator, ScalarExpr.Literal count] } when IsText(text) && IsText(separator) && Whole(count) is >= 1 and <= int.MaxValue and var most:
+            {
+                int texts = Bind(text, node), separators = Bind(separator, node);
+                return texts == None || separators == None ? None : Made(e, s_texts, [texts, separators], target => new SplitStep(target, texts, separators, (int)most));
+            }
             case ScalarExpr.Function { func.IsConcatString: true, args: { IsEmpty: false, Head: ScalarExpr.Literal separator, Tail: var items } } when TextOf(separator) is { } between:
                 return Joined(e, [.. items.SelectMany((item, i) => i == 0 || between.Length == 0 ? (ScalarExpr[])[item] : [Text(between), item])], node);
             case ScalarExpr.Function { func.IsFormatString: true, args: { IsEmpty: false, Head: ScalarExpr.Literal { value: LiteralValue.String { Item: var format } }, Tail: var items } }:
@@ -227,6 +270,8 @@ internal sealed partial class ExpressionBinder
             // Patterns, those of .NET.
             case ScalarExpr.Function { func.IsStrContains: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: false } }] }:
                 return Matched(text, pattern, PatternUse.Test, BooleanType.Default);
+            case ScalarExpr.Function { func.IsStrFind: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: false } }] } when TypeOf(e) is Int64Type:
+                return Matched(text, pattern, PatternUse.Place, Int64Type.Default);
             case ScalarExpr.Function { func.IsStrCountMatches: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: var isPlain } }] }:
                 return Matched(text, isPlain ? System.Text.RegularExpressions.Regex.Escape(pattern) : pattern, PatternUse.Count, UInt32Type.Default);
             case ScalarExpr.Function { func.IsStrExtract: true, args: [var text, ScalarExpr.Literal { value: LiteralValue.String { Item: var pattern } }, ScalarExpr.Literal { value: LiteralValue.Int32 { Item: var group } }] }:

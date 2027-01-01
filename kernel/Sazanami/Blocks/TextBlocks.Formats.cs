@@ -60,25 +60,24 @@ internal static unsafe partial class TextBlocks
         public int Write(in ColumnBlock flat, int row, Span<byte> to) => format.WriteDecimal(((Int128*)flat.Values)[row], scale, to);
     }
 
+    // A double has up to 309 digits before its point, most have few: as many as the largest has (20 at least).
+    private static int WholeDigits<T>(in ColumnBlock flat, ulong* rows) where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        int length = flat.Length;
+        T* values = (T*)flat.Values;
+        T largest = T.Zero;
+        for (int row = 0; row < length; row++)
+        {
+            T size = T.Abs(values[row]);
+            if (size > largest && T.IsFinite(size) && IsSet(rows, row)) largest = size;
+        }
+        return Math.Max(20, (int)Math.Log10(Math.Max(double.CreateChecked(largest), 1)) + 2);
+    }
+
     private readonly struct FloatingForm<T>(NumberFormat format) : IMaker where T : unmanaged, IFloatingPointIeee754<T>, IUtf8SpanFormattable
     {
-        // A double has up to 309 digits before its point, most have few: room for as many as the largest has.
-        public long Most(in ColumnBlock flat, ulong* rows)
-        {
-            int length = flat.Length, whole = 20;
-            if (format.Notation == NumberNotation.Fixed)
-            {
-                T* values = (T*)flat.Values;
-                T largest = T.Zero;
-                for (int row = 0; row < length; row++)
-                {
-                    T size = T.Abs(values[row]);
-                    if (size > largest && T.IsFinite(size) && IsSet(rows, row)) largest = size;
-                }
-                whole = Math.Max(whole, (int)Math.Log10(Math.Max(double.CreateChecked(largest), 1)) + 2);
-            }
-            return Rows(flat, rows) * format.Most(whole);
-        }
+        public long Most(in ColumnBlock flat, ulong* rows) =>
+            Rows(flat, rows) * format.Most(format.Notation == NumberNotation.Fixed ? WholeDigits<T>(flat, rows) : 20);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryShort(in ColumnBlock flat, int row, UInt128* view) => false;
@@ -108,6 +107,34 @@ internal static unsafe partial class TextBlocks
             int at = NumberFormat.Filled(to, 0, before, filled);
             text.CopyTo(to[at..]);
             return NumberFormat.Filled(to, at + text.Length, missing - before, filled);
+        }
+    }
+
+    /// <summary>
+    /// Each string filled up to the width of its row (<paramref name="widths"/>, an Int64) with the character of its row (<paramref name="fills"/>), behind it or, with
+    /// <paramref name="align"/> <see cref="TextAlign.End"/>, before it.
+    /// </summary>
+    public static ColumnBlock Filled(in ColumnBlock texts, in ColumnBlock widths, in ColumnBlock fills, TextAlign align, BlockScratch scratch, TextRoom? room = null)
+    {
+        ColumnBlock flat = Flattened(texts, widths.Length, scratch), wide = BlockKernels.Flatten(widths, StorageType.Int64, scratch), put = Flattened(fills, texts.Length, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, wide, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, put, scratch);
+        return RewrittenByRow(flat, new FilledByRow((long*)wide.Values, put, align), flat.Valid, scratch, room);
+    }
+
+    private readonly struct FilledByRow(long* widths, ColumnBlock fills, TextAlign align) : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text, int row) => checked(text.Length + Missing(text, row) * fills.Bytes(row).Length);
+
+        private int Missing(ReadOnlySpan<byte> text, int row) => text.Length >= 4 * widths[row] ? 0 : checked((int)Math.Max(0, widths[row] - Utf8Text.CodePoints(text)));
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to, int row)
+        {
+            int missing = Missing(text, row), before = align == TextAlign.End ? missing : 0;
+            ReadOnlySpan<byte> fill = fills.Bytes(row);
+            int at = NumberFormat.Filled(to, 0, before, fill);
+            text.CopyTo(to[at..]);
+            return NumberFormat.Filled(to, at + text.Length, missing - before, fill);
         }
     }
 }

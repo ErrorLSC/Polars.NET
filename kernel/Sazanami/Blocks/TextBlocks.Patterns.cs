@@ -57,6 +57,20 @@ internal static unsafe partial class TextBlocks
         }
     }
 
+    /// <summary>Where the first match of each string starts, in characters (code points) from 0, as Int64: null where there is none.</summary>
+    public static ColumnBlock PlacesOf(in ColumnBlock texts, PatternWork work, ReadOnlySpan<ulong> wanted, BlockScratch scratch) =>
+        MapKernel.OrNull(texts, StorageType.Views, new EachRead<long, FirstPlace>(new(work.Reader)), scratch, work.Memo, wanted);
+
+    private readonly struct FirstPlace(TextPattern.Reader reader) : IRead<long>
+    {
+        public bool TryRead(ReadOnlySpan<byte> text, out long value)
+        {
+            bool isThere = reader.Find(text).Next(out int from, out _);
+            value = isThere ? Utf8Text.CodePoints(text[..from]) : 0;
+            return isThere;
+        }
+    }
+
     /// <summary>The first match of each string, or what group <paramref name="group"/> captured of it (0: the whole); null where there is none, or the group took no part. Views of the same buffers.</summary>
     public static ColumnBlock Extracted(in ColumnBlock texts, PatternWork work, int group, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => Parts(texts, new FirstMatch(work.Reader, group), scratch, work.Memo, wanted);
 
@@ -283,9 +297,9 @@ internal static unsafe partial class TextBlocks
 
     /// <summary>
     /// The parts of each string between the separators of its row as a list: the string alone where it has none, each of its characters where the
-    /// separator is the empty text. Null where the string or the separator is.
+    /// separator is the empty text. No more than <paramref name="most"/>: the last of them is all that is left. Null where the string or the separator is.
     /// </summary>
-    public static ColumnBlock Split(in ColumnBlock texts, in ColumnBlock separators, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
+    public static ColumnBlock Split(in ColumnBlock texts, in ColumnBlock separators, ReadOnlySpan<ulong> wanted, BlockScratch scratch, int most = int.MaxValue)
     {
         ColumnBlock flat = Flattened(texts, separators.Length, scratch), between = Flattened(separators, texts.Length, scratch);
         flat.Valid = BlockKernels.ValidInBoth(flat, between, scratch);
@@ -294,14 +308,24 @@ internal static unsafe partial class TextBlocks
         {
             lists.Begin(row);
             if (!IsValid(flat, row) || !NestedBlocks.Has(wanted, row)) continue;
-            Parted parts = new(flat.Bytes(row), between.Bytes(row));
-            while (parts.Next(out int from, out int length)) lists.Add(from, length);
+            ReadOnlySpan<byte> text = flat.Bytes(row);
+            Parted parts = new(text, between.Bytes(row));
+            for (int left = most; parts.Next(out int from, out int length);)
+            {
+                if (--left > 0)
+                {
+                    lists.Add(from, length);
+                    continue;
+                }
+                lists.Add(from, text.Length - from);
+                break;
+            }
         }
         return lists.End();
     }
 
     /// <summary>
-    /// Of the parts of each string between the separators of its row (<see cref="Split(in ColumnBlock, in ColumnBlock, ReadOnlySpan{ulong}, BlockScratch)"/>)
+    /// Of the parts of each string between the separators of its row (<see cref="Split(in ColumnBlock, in ColumnBlock, ReadOnlySpan{ulong}, BlockScratch, int)"/>)
     /// the one with the number <paramref name="numbers"/> (Int64) says, from 1, below 0 from the last; the empty text where there is none. With
     /// <paramref name="upTo"/> the string up to the end of that part, below 0 from its start on: the whole one where it has fewer. Views of the same buffers.
     /// </summary>

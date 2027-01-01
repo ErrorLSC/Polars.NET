@@ -930,6 +930,10 @@ module internal WindowAndMethodTranslator =
         then
             translateEnumConvertCall eval ctx m args
 
+        // (What is not told in full is .NET's own call.)
+        elif managedEngine () && TextReadings.isReading m args then
+            TextReadings.translate (eval ctx) m args |> Option.map (convertNullDefault eval ctx m args)
+
         elif
             m.DeclaringType = typeof<Convert>
             || (isNull target && (m.Name = "Parse" || m.Name = "TryParse"))

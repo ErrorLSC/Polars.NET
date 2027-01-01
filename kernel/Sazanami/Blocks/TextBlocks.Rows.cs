@@ -109,6 +109,27 @@ internal static unsafe partial class TextBlocks
         }
     }
 
+    /// <summary>Each string without the characters of its row's <paramref name="characters"/> at its start, its end or both. Views of the same buffers.</summary>
+    public static ColumnBlock StrippedByRow(in ColumnBlock texts, in ColumnBlock characters, bool atStart, bool atEnd, BlockScratch scratch)
+    {
+        ColumnBlock flat = Flattened(texts, characters.Length, scratch), sets = Flattened(characters, texts.Length, scratch);
+        flat.Valid = BlockKernels.ValidInBoth(flat, sets, scratch);
+        return PartsByRow(flat, new StripByRow(sets, atStart, atEnd), scratch);
+    }
+
+    private readonly struct StripByRow(ColumnBlock sets, bool atStart, bool atEnd) : IPart
+    {
+        // (No character's bytes begin within another's: one is in the set where its bytes are.)
+        public (int From, int Length) Of(ReadOnlySpan<byte> text, int row)
+        {
+            ReadOnlySpan<byte> set = sets.Bytes(row);
+            int from = 0, end = text.Length;
+            while (atStart && from < end && Rune.DecodeFromUtf8(text[from..end], out _, out int read) == OperationStatus.Done && set.IndexOf(text.Slice(from, read)) >= 0) from += read;
+            while (atEnd && from < end && Rune.DecodeLastFromUtf8(text[from..end], out _, out int read) == OperationStatus.Done && set.IndexOf(text[(end - read)..end]) >= 0) end -= read;
+            return (from, end - from);
+        }
+    }
+
     /// <summary>As <see cref="Replaced(in ColumnBlock, ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, BlockScratch, MapMemo, ReadOnlySpan{ulong})"/> with what is searched for and what comes in its place of each row; nothing searched for: the string as it is.</summary>
     public static ColumnBlock Replaced(in ColumnBlock texts, in ColumnBlock search, in ColumnBlock replacement, BlockScratch scratch, TextRoom? room = null)
     {

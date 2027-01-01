@@ -603,6 +603,10 @@ type ScalarFunction =
     | HashValues
     | StrToInteger of targetType: LogicalType
     | StrToDecimal
+    /// `[text]`, or `[text; base]` (an integer) for TextReading.Digits: the value of the return type (an integer, a Float32, a Float64, a decimal, a
+    /// date, a time of day, a date-time without a zone) .NET's own method reads of it; null where that throws, where the value is beyond what
+    /// the type holds (a decimal of more than its digits and places), and for null. Of the managed engine's plans alone.
+    | ParsedText of reading: TextReading
 
     // --- Temporal ---
     | DtYear
@@ -1049,6 +1053,7 @@ type ScalarFunction =
         | ScalarFunction.HashValues -> "hash_values"
         | ScalarFunction.StrToInteger _ -> "str_to_integer"
         | ScalarFunction.StrToDecimal -> "str_to_decimal"
+        | ScalarFunction.ParsedText _ -> "parsed_text"
         | ScalarFunction.DtYear -> "dt_year"
         | ScalarFunction.DtMonth -> "dt_month"
         | ScalarFunction.DtDay -> "dt_day"

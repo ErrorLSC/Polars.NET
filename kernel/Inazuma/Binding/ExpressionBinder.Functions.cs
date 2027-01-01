@@ -212,15 +212,15 @@ internal sealed partial class ExpressionBinder
     private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, MemoMapping function, bool asksEntries = true) =>
         Mapped(e, operand, type, node, (target, input) => new MemoMappedStep(target, input, function, asksEntries));
 
-    private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, WantedMapping function) =>
-        Mapped(e, operand, type, node, (target, input) => new WantedMappedStep(target, input, function));
+    private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, WantedMapping function, int digits = 0) =>
+        Mapped(e, operand, type, node, (target, input) => new WantedMappedStep(target, input, function), digits);
 
     /// <summary>The same by a step of its own.</summary>
-    private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, Func<int, int, Step> step)
+    private int Mapped(ScalarExpr e, ScalarExpr operand, IArrowType type, string node, Func<int, int, Step> step, int digits = 0)
     {
         int input = Bind(operand, node);
         if (input == None) return None;
-        return Made(e, type, [input], target => step(target, input));
+        return Made(e, type, [input], target => step(target, input), digits);
     }
 
     /// <summary>A new register of <paramref name="type"/> for <paramref name="e"/>, made of <paramref name="inputs"/> by the step that <paramref name="step"/> gives for it.</summary>
