@@ -121,7 +121,7 @@ module internal SqlChanges =
                 { Distinct = false; DistinctOn = []; Items = items; From = [ from ]; Where = where; GroupBy = []; Having = None; Windows = []; Qualify = None; Span = span })
 
     let private every (span: SqlSpan) = SqlSelectItem.Wildcard(None, SqlStarChanges.None, span)
-    let private tableAs (span: SqlSpan) (name: string) (alias: SqlIdentifier) = SqlTableRef.Table([ quoted span name ], Some { Name = alias; Columns = [] }, span)
+    let private tableAs (span: SqlSpan) (name: string) (alias: SqlIdentifier) = SqlTableRef.Table([ quoted span name ], None, Some { Name = alias; Columns = [] }, span)
 
     /// A query behind the common table expressions of its statement.
     let private behind (target: SqlTarget) (query: SqlQuery) : SqlQuery =
@@ -375,7 +375,7 @@ module internal SqlChanges =
             else
                 reading.Add(Target, table.Rows.Invoke())
                 // (Without an alias its columns are lake.t.a too.)
-                let from = SqlTableRef.Table((if target.Alias.IsNone then target.Within else []) @ [ quoted span Target ], Some { Name = target.Name; Columns = [] }, span)
+                let from = SqlTableRef.Table((if target.Alias.IsNone then target.Within else []) @ [ quoted span Target ], None, Some { Name = target.Name; Columns = [] }, span)
                 let places = [ File; Row ] |> List.map (fun place -> named span place (column span [ place ]))
                 Some(reading.Plan(text, behind target (select span (given @ places) from where), reads))
         let outside =
@@ -654,7 +654,7 @@ module internal SqlChanges =
                     let isMarked = node span (SqlExprKind.IsNull(column span [ Mark ], true))
                     (select span [ every span ] (SqlTableRef.Derived(all, Some { Name = quoted span Source; Columns = [] }, span)) (Some isMarked)).Body
         let table' =
-            if isOutside && merge.Target.Alias.IsNone then SqlTableRef.Table(merge.Target.Within @ [ quoted span Target ], Some { Name = target; Columns = [] }, span)
+            if isOutside && merge.Target.Alias.IsNone then SqlTableRef.Table(merge.Target.Within @ [ quoted span Target ], None, Some { Name = target; Columns = [] }, span)
             else tableAs span Target target
         let source = tableAs span Source merge.SourceName
         let join left right kind = SqlTableRef.Join(left, right, kind, SqlJoinCondition.On merge.On, span)
@@ -751,10 +751,19 @@ module internal SqlChanges =
                 catalog.Put(after.Text, SqlTable.Made(columns, source))
                 None
         | SqlStatement.Alter(name, _, alteration) -> alter reading text reads name.Head alteration
+        // (The files it is of are those whose rows a DELETE of the same condition would take.)
+        | SqlStatement.Upkeep(name, SqlUpkeep.Optimize(Some _ as where)) ->
+            let target = { Table = List.last name; Within = List.take (name.Length - 1) name; Alias = None; With = []; Recursive = false }
+            Some(changeOutside reading text reads target None where)
+        | SqlStatement.Upkeep(name, _) ->
+            let target, columns = lookedUp reading
+            let outside = { Target = target; Creates = false; Replaces = false; Options = { PartitionedBy = []; Properties = [] }; Left = []; Condition = ""; Alteration = None }
+            Some { Name = target.Name; Columns = columns; Rows = None; Appends = false; Counted = SqlCounted.Nothing; Span = SqlNameText.span name; Outside = Some outside }
         | SqlStatement.Copy _
         | SqlStatement.Merge _
         | SqlStatement.Query _
         | SqlStatement.ShowTables _
         | SqlStatement.Describe _
         | SqlStatement.ShowProperties _
+        | SqlStatement.Tell _
         | SqlStatement.Explain _ -> failwith "[Samidare Bug] The statement is not one of a table alone."

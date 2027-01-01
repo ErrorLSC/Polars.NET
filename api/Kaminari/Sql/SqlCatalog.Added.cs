@@ -68,11 +68,11 @@ public sealed partial class SqlCatalog : ITableCatalog
     bool ITableCatalog.Knows(string table) => _tables.Has(table);
 
     // A table of this catalog is a query of this catalog, which follows what becomes of it.
-    async ValueTask<ILogicalTableSource> ITableCatalog.FindAsync(FSharpList<SqlIdentifier> name, bool async, CancellationToken cancellationToken)
+    async ValueTask<ILogicalTableSource> ITableCatalog.FindAsync(SqlTableRead table, bool async, CancellationToken cancellationToken)
     {
         try
         {
-            return (await QueryAsync(Read("SELECT * FROM " + SqlNameText.written(name.Tail), false, [], []), async, cancellationToken).ConfigureAwait(false)).Statement;
+            return (await QueryAsync(Read("SELECT * FROM " + new SqlTableRead(table.Name.Tail, table.Version).Written, false, [], []), async, cancellationToken).ConfigureAwait(false)).Statement;
         }
         catch (SqlException e)
         {
@@ -80,19 +80,23 @@ public sealed partial class SqlCatalog : ITableCatalog
         }
     }
 
+    ValueTask<ILogicalTableSource> ITableCatalog.TellAsync(FSharpList<SqlIdentifier> name, SqlTold told, bool async, CancellationToken cancellationToken) =>
+        name.Length > 2 && _tables.CatalogOf(name.Tail.Head)?.Value is { } inner ? inner.TellAsync(name.Tail, told, async, cancellationToken)
+        : throw new SqlTableUnreadable($"{SqlNameText.shown(name)} is no table of a lakehouse, and has no versions", null);
+
     ValueTask<(string, string)[]> ITableCatalog.ListAsync(FSharpList<SqlIdentifier> name, bool async, CancellationToken cancellationToken) => name.Length == 1
         ? new([.. SqlFrontend.Listed(_tables)])
         : _tables.CatalogOf(name.Tail.Head)?.Value is { } inner ? inner.ListAsync(name.Tail, async, cancellationToken)
         : throw new SqlTableUnreadable($"There is no catalog {name.Tail.Head.Text} in {name.Head.Text}", null);
 
     // What a name of several parts is, if its first is a catalog that was added. (What a run finds taken away is looked for once more: there may be another of the name, and what is told of it is of now.)
-    private async ValueTask<SqlOutside?> OutsideAsync(FSharpList<SqlIdentifier> name, FoundTables found, bool async, CancellationToken cancellationToken)
+    private async ValueTask<SqlOutside?> OutsideAsync(SqlTableRead read, FoundTables found, bool async, CancellationToken cancellationToken)
     {
-        if (_tables.CatalogOf(name.Head)?.Value is not { } catalog) return null;
-        (object, string) key = (catalog, SqlNameText.written(name));
+        if (_tables.CatalogOf(read.Name.Head)?.Value is not { } catalog) return null;
+        (object, string) key = (catalog, read.Written);
         try
         {
-            if (!found.TryGetValue(key, out ILogicalTableSource? table) || TableAsk.Latest(table) is MissingTable) found[key] = table = await catalog.FindAsync(name, async, cancellationToken).ConfigureAwait(false);
+            if (!found.TryGetValue(key, out ILogicalTableSource? table) || TableAsk.Latest(table) is MissingTable) found[key] = table = await catalog.FindAsync(read, async, cancellationToken).ConfigureAwait(false);
             return SqlOutside.NewFound(table);
         }
         catch (SqlTableUnreadable e)
@@ -146,6 +150,7 @@ public sealed partial class SqlCatalog : ITableCatalog
                 throw statement.Error(change.Span, e.reason, e.hint?.Value!);
             }
         }
+        if (statement.Upkeep?.Value is { } upkeep) return await KeepAsync(statement, upkeep, change, target, async, cancellationToken).ConfigureAwait(false);
         DeltaDefinition? definition = !outside.Creates ? null
             : DeltaDefinition.Of(change.Columns, [.. outside.Options.PartitionedBy.Select(static p => p.Text)], Properties(statement, outside.Options), target.Snapshot, outside.Replaces);
         DeltaWrite write = new(target.Directory, target.Snapshot, definition);
@@ -176,6 +181,31 @@ public sealed partial class SqlCatalog : ITableCatalog
             source = SqlFrontend.MergeSource(reading, statement);
             return SqlFrontend.Merge(reading, statement, awaited = new(source.Schema));
         }
+    }
+
+    // OPTIMIZE, VACUUM, RESTORE: gives how many files were replaced or deleted.
+    private static async ValueTask<long> KeepAsync(SqlStatementText statement, SqlUpkeep upkeep, SqlChange change, DeltaTarget target, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            switch (upkeep)
+            {
+                case SqlUpkeep.Vacuum vacuum:
+                    return (await DeltaUpkeep.VacuumAsync(target.Directory, target.Snapshot!, change.Name, vacuum.hours?.Value, tells: false, async, cancellationToken).ConfigureAwait(false)).Count;
+                case SqlUpkeep.Restore restored:
+                    await DeltaUpkeep.RestoreAsync(target, change.Name, restored.Item, async, cancellationToken).ConfigureAwait(false);
+                    return 0;
+            }
+        }
+        catch (SqlTableUnreadable e)
+        {
+            throw statement.Error(change.Span, e.reason, e.hint?.Value!);
+        }
+        DeltaWrite write = new(target.Directory, target.Snapshot, null);
+        if (await write.OptimizeAsync(target.Scan, change.Rows?.Value, change.Outside.Value.Condition, static rows => new Query(rows).Execution, async, cancellationToken).ConfigureAwait(false) is { } replaced) return replaced;
+        string[] partitions = [.. target.Snapshot!.PartitionColumns];
+        throw statement.Error(((SqlUpkeep.Optimize)upkeep).where.Value.Span, $"OPTIMIZE takes whole partitions of {change.Name}, and this condition asks its rows",
+            partitions.Length == 0 ? "The table has no partitions: leave the condition out." : $"It is made of the columns the table is partitioned by alone: {string.Join(", ", partitions)}.");
     }
 
     // Stands for rows that are read once the statement is planned.
@@ -254,6 +284,19 @@ public sealed partial class SqlCatalog : ITableCatalog
         if (_tables.CatalogOf(name.Head)?.Value is not { } catalog) throw statement.Error(SqlNameText.span(name), $"Unknown catalog {name.Head.Text}", "SHOW TABLES names what there is: a CATALOG has tables of its own.");
         return (CatalogListing)found.GetOrAdd((catalog, ""), _ => new CatalogListing(catalog, name, statement));
     }
+
+    // What a statement tells of a table in a catalog that was added.
+    private CatalogTelling Telling(SqlStatementText statement, FSharpList<SqlIdentifier> name, SqlTold told, FoundTables found)
+    {
+        if (_tables.CatalogOf(name.Head)?.Value is not { } catalog) throw statement.Error(SqlNameText.span(name), $"Unknown catalog {name.Head.Text}", "SHOW TABLES names what there is: a CATALOG has tables of its own.");
+        return (CatalogTelling)found.GetOrAdd((catalog, ""), _ => new CatalogTelling(catalog, name, told, statement));
+    }
+
+    // What is looked up for the statement itself, whose rows are of no query; null for any other.
+    private OutsideTable? Asked(SqlStatementText statement, FoundTables found) =>
+        statement.ShownFrom?.Value is { } shown ? Listing(statement, shown, found)
+        : statement.Told?.Value is var (name, told) ? Telling(statement, name, told, found)
+        : null;
 
     internal static PlannedTable Shown((string, string)[] tables) => Told(["name", "kind"], [.. tables.Select(static t => (string?[])[t.Item1, t.Item2])]);
 }

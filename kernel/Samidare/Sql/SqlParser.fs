@@ -1,10 +1,18 @@
 namespace Kaminari.Samidare.Sql
 
 open System
+open Kaminari.Samidare.IR
 
 module internal SqlOptionValues =
     /// A value given beside the text, as the text an option takes.
-    let textOf (value: Kaminari.Samidare.IR.LiteralValue) = Convert.ToString(value.BoxedValue, Globalization.CultureInfo.InvariantCulture)
+    let textOf (value: LiteralValue) : string =
+        let invariant = Globalization.CultureInfo.InvariantCulture
+        match value with
+        | LiteralValue.Date d -> d.ToString("yyyy-MM-dd", invariant)
+        | LiteralValue.TimeOnly t -> t.ToString("HH:mm:ss.FFFFFFF", invariant)
+        | LiteralValue.DateTime t -> t.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", invariant)
+        | LiteralValue.DateTimeOffset t -> t.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFFzzz", invariant)
+        | other -> Convert.ToString(other.BoxedValue, invariant)
 
 /// Reads SQL text into the syntax tree (SqlAst.fs): recursive descent for queries, precedence climbing for
 /// expressions. It checks the grammar only; names, types and meaning are the binder's.
@@ -49,7 +57,7 @@ module internal SqlParser =
         d.[a.Length, b.Length]
 
     /// The words a statement begins with.
-    let private statements = [ "COPY"; "CREATE"; "DROP"; "INSERT"; "UPDATE"; "DELETE"; "MERGE"; "TRUNCATE"; "ALTER" ]
+    let private statements = [ "COPY"; "CREATE"; "DROP"; "INSERT"; "UPDATE"; "DELETE"; "MERGE"; "TRUNCATE"; "ALTER"; "OPTIMIZE"; "VACUUM"; "RESTORE" ]
 
     /// The one of `words` a word is a likely misspelling of.
     let private near (words: string list) (word: string) =
@@ -81,7 +89,7 @@ module internal SqlParser =
         let files = System.Collections.Generic.SortedDictionary<int, SqlFiles>()
 
         /// The tables named in a FROM: a table, a view or a common table expression.
-        let tables = System.Collections.Generic.Dictionary<string, SqlName>()
+        let tables = System.Collections.Generic.Dictionary<string, SqlTableRead>()
 
         /// The files the text reads as tables, in order, and the tables it names.
         member _.Reads : SqlReads = { Files = List.ofSeq files.Values; Tables = List.ofSeq tables.Values }
@@ -91,7 +99,8 @@ module internal SqlParser =
             files.Clear()
             tables.Clear()
 
-        member _.ReadsTable(name: SqlName) = tables.TryAdd(SqlNameText.written name, name) |> ignore
+        member _.ReadsTable(table: SqlTableRead) = tables.TryAdd(table.Written, table) |> ignore
+        member this.ReadsTable(name: SqlName) = this.ReadsTable { Name = name; Version = None }
 
         member _.Peek = tokens.[pos]
         member _.PeekAt(k: int) = tokens.[min (pos + k) (tokens.Length - 1)]
@@ -404,7 +413,7 @@ module internal SqlParser =
                 this.Advance() |> ignore
                 let name = this.Name "of a table after TABLE"
                 this.ReadsTable name
-                this.EveryColumnOf(SqlTableRef.Table(name, None, { name.Head.Span with Length = (List.last name).Span.End - name.Head.Span.Start }))
+                this.EveryColumnOf(SqlTableRef.Table(name, None, None, { name.Head.Span with Length = (List.last name).Span.End - name.Head.Span.Start }))
             else this.Expected("SELECT", "to start a query")
 
         /// Whether `TABLE t` comes `ahead`: SELECT * FROM t (the word alone is a name).
@@ -848,9 +857,35 @@ module internal SqlParser =
                         SqlTableRef.Call(call, ordinality, alias, this.SpanFrom start)
                     | _ -> invalidOp "no call"
                 else
+                let version = this.VersionOf name
                 let alias = this.Alias "for a table"
-                this.ReadsTable name
-                SqlTableRef.Table(name, alias, this.SpanFrom start)
+                this.ReadsTable { Name = name; Version = version }
+                SqlTableRef.Table(name, version, alias, this.SpanFrom start)
+
+        /// Whether `VERSION AS OF` or `TIMESTAMP AS OF` comes next (the words alone are names).
+        member this.AtVersion() = (this.IsWord "VERSION" || this.IsWord "TIMESTAMP") && this.IsWord("AS", 1) && this.IsWord("OF", 2)
+
+        /// `VERSION AS OF 3`, `TIMESTAMP AS OF '2026-12-31 18:00:00'`.
+        member this.Version() : SqlTableVersion =
+            let isNumber = this.IsWord "VERSION"
+            for _ in 1 .. 3 do this.Advance() |> ignore
+            if isNumber then
+                let number = this.CopyValue "A version"
+                match Int64.TryParse(number.Text, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+                | true, n -> SqlTableVersion.Number n
+                | _ -> this.Fail($"A version is a number from 0, not {number.Text}", number.Span, "DESCRIBE HISTORY lake.t lists those there are.")
+            else
+                let time = this.CopyValue "A time"
+                // (As delta_scan reads its as_of.)
+                match Kaminari.Sazanami.Text.SparkDates.TryParseTimestamp(time.Text) with
+                | true, micros -> SqlTableVersion.Time(DateTimeOffset.UnixEpoch.AddTicks(micros * TimeSpan.TicksPerMicrosecond))
+                | _ -> this.Fail($"'{time.Text}' is no time", time.Span, "TIMESTAMP AS OF '2026-12-31 18:00:00+09:00'. Without an offset it is one in UTC.")
+
+        /// The version of a table that is read, where one is written.
+        member this.VersionOf(name: SqlName) : SqlTableVersion option =
+            if not (this.AtVersion()) then None
+            elif name.Tail.IsEmpty then this.Fail($"{name.Head.Text} has no earlier versions to read", this.Peek.Span, "They are kept of the tables of a lakehouse: FROM lake.sales VERSION AS OF 3.")
+            else Some(this.Version())
 
         member this.FilesAs(read: SqlFiles, start: int) : SqlTableRef =
             files.[read.Span.Start] <- read
@@ -2019,10 +2054,20 @@ module internal SqlParser =
             | [ name ] -> name
             | parts ->
                 let shown = parts |> List.map _.Text |> String.concat "."
-                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. Of a table in a lakehouse CREATE TABLE, ALTER TABLE, INSERT INTO, UPDATE, DELETE, MERGE INTO, TRUNCATE and queries are understood.")
+                this.Fail($"The name {shown} has {parts.Length} parts, and a table of this catalog has one", { parts.Head.Span with Length = (List.last parts).Span.End - parts.Head.Span.Start }, $"Write {(List.last parts).Text}, or another name without a dot. Of a table in a lakehouse CREATE TABLE, ALTER TABLE, INSERT INTO, UPDATE, DELETE, MERGE INTO, TRUNCATE, OPTIMIZE, VACUUM, RESTORE and queries are understood.")
 
         /// A table's name that may be one in an added catalog.
-        member this.OwnedOrOutside(where: string) : SqlName = this.Name where
+        member this.OwnedOrOutside(where: string) : SqlName =
+            let name = this.Name where
+            if this.AtVersion() then
+                this.Fail("An earlier version of a table is read, not changed", this.Peek.Span, $"RESTORE TABLE {SqlNameText.shown name} TO VERSION AS OF n brings one back.")
+            name
+
+        /// The name of a table in an added catalog, of which `what` is.
+        member this.Outside(what: string) : SqlName =
+            match this.OwnedOrOutside "of the table" with
+            | [ name ] -> this.Fail($"{what} is of the tables of a lakehouse", name.Span, $"Their files are on disk, and {name.Text} has none: a table of a lakehouse that was added is named lake.{name.Text}.")
+            | name -> name
 
         /// `'delta.appendOnly'`.
         member this.PropertyName() : SqlIdentifier =
@@ -2312,10 +2357,10 @@ module internal SqlParser =
             let source = this.TableAlone()
             let name =
                 match source with
-                | SqlTableRef.Table(_, Some alias, _)
+                | SqlTableRef.Table(_, _, Some alias, _)
                 | SqlTableRef.Files(_, Some alias, _)
                 | SqlTableRef.Derived(_, Some alias, _) -> alias.Name
-                | SqlTableRef.Table(name, None, _) -> List.last name
+                | SqlTableRef.Table(name, _, None, _) -> List.last name
                 | _ -> this.Fail("The source of MERGE needs a name", source.Span, "Write USING (SELECT ...) AS s.")
             if String.Equals(name.Text, target.Name.Text, StringComparison.OrdinalIgnoreCase) then
                 this.Fail($"The table and the source of MERGE are both named {name.Text}", name.Span, $"Name one otherwise: MERGE INTO {target.Table.Text} AS x USING ... AS s.")
@@ -2398,6 +2443,43 @@ module internal SqlParser =
             if this.IsSymbol "," then this.Fail("ALTER TABLE makes one change", this.Peek.Span, "Run one ALTER TABLE for each.")
             SqlStatement.Alter(table, ifExists, change)
 
+        /// `OPTIMIZE table [WHERE condition]`.
+        member this.Optimize() : SqlStatement =
+            this.ExpectWord("OPTIMIZE", "")
+            let name = this.Outside "OPTIMIZE"
+            let where = this.WhereOf()
+            if this.IsWord "ZORDER" then this.Fail("ZORDER BY is not supported yet", this.Peek.Span, $"OPTIMIZE {SqlNameText.shown name} puts small files together, and leaves the order of the rows open.")
+            if this.IsWord "FULL" then this.Fail("OPTIMIZE ... FULL is not supported yet", this.Peek.Span, "It is of clustered tables, which are not optimized here yet.")
+            SqlStatement.Upkeep(name, SqlUpkeep.Optimize where)
+
+        /// `VACUUM table [RETAIN n HOURS] [DRY RUN]`.
+        member this.Vacuum() : SqlStatement =
+            this.ExpectWord("VACUUM", "")
+            let name = this.Outside "VACUUM"
+            let hours =
+                if not (this.AcceptWord "RETAIN") then None
+                else
+                    let written = this.CopyValue "The time files are kept"
+                    match Double.TryParse(written.Text, Globalization.NumberStyles.AllowDecimalPoint, Globalization.CultureInfo.InvariantCulture) with
+                    // (No longer than a length of time holds.)
+                    | true, hours when hours <= 1e8 ->
+                        this.ExpectWord("HOURS", "after RETAIN and the number")
+                        Some hours
+                    | _ -> this.Fail($"RETAIN takes a number of hours, not {written.Text}", written.Span, "VACUUM lake.t RETAIN 168 HOURS")
+            if this.AcceptWord "DRY" then
+                this.ExpectWord("RUN", "after DRY")
+                SqlStatement.Tell(name, SqlTold.Unused hours)
+            else SqlStatement.Upkeep(name, SqlUpkeep.Vacuum hours)
+
+        /// `RESTORE [TABLE] table TO VERSION AS OF n | TIMESTAMP AS OF 'time'`.
+        member this.Restore() : SqlStatement =
+            this.ExpectWord("RESTORE", "")
+            this.AcceptWord "TABLE" |> ignore
+            let name = this.Outside "RESTORE"
+            this.ExpectWord("TO", "and the version, after the table")
+            if not (this.AtVersion()) then this.Expected("VERSION AS OF or TIMESTAMP AS OF", "after TO")
+            SqlStatement.Upkeep(name, SqlUpkeep.Restore(this.Version()))
+
         /// `others`: what else may stand here.
         member this.Statement(?others: string list) : SqlStatement =
             let recursive, ctes = this.CommonTables()
@@ -2421,6 +2503,9 @@ module internal SqlParser =
                     this.AcceptWord "TABLE" |> ignore
                     let name = this.OwnedOrOutside "of the table"
                     SqlStatement.Delete({ Table = List.last name; Within = List.take (name.Length - 1) name; Alias = None; With = []; Recursive = false }, None)
+                elif this.IsWord "OPTIMIZE" then this.Optimize()
+                elif this.IsWord "VACUUM" then this.Vacuum()
+                elif this.IsWord "RESTORE" then this.Restore()
                 elif [ "BEGIN"; "START"; "COMMIT"; "ROLLBACK"; "END" ] |> List.exists (fun word -> this.IsWord word) then
                     this.Fail("There are no transactions of several statements", this.Peek.Span, "Each statement is done whole or not at all: leave it out.")
                 else
@@ -2451,7 +2536,7 @@ module internal SqlParser =
                 let name = this.Name "of a table"
                 this.ReadsTable name
                 let key = if this.IsSymbol "(" then Some(this.Parenthesized this.PropertyName) else None
-                SqlStatement.ShowProperties(name, key, this.AllOf(SqlTableRef.Table(name, None, SqlNameText.span name)))
+                SqlStatement.ShowProperties(name, key, this.AllOf(SqlTableRef.Table(name, None, None, SqlNameText.span name)))
             elif this.IsWord "CREATE" || this.AtName() && this.PeekAt(1).Kind <> SqlTokenKind.Word then
                 this.Fail("SHOW lists the tables and views alone", this.Peek.Span, "SHOW TABLES names them, SHOW TABLES FROM c those of a catalog that was added, SHOW TBLPROPERTIES c.t has the properties of a table, DESCRIBE t gives the columns of one.")
             else this.Expected("TABLES or TBLPROPERTIES", "after SHOW")
@@ -2459,13 +2544,26 @@ module internal SqlParser =
         /// `table`, `'file'`, `read_csv(...)`, or a query.
         member this.DescribeColumns() : SqlStatement =
             this.Advance() |> ignore
+            // (A table may be named so.)
+            if this.IsWord "HISTORY" && this.AtName 1 then
+                this.Advance() |> ignore
+                let name = this.Outside "DESCRIBE HISTORY"
+                let limit =
+                    if not (this.AcceptWord "LIMIT") then None
+                    else
+                        let written = this.CopyValue "LIMIT"
+                        match Int32.TryParse(written.Text, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+                        | true, n -> Some n
+                        | _ -> this.Fail($"LIMIT takes a number of versions, not {written.Text}", written.Span, "DESCRIBE HISTORY lake.t LIMIT 10")
+                SqlStatement.Tell(name, SqlTold.History limit)
+            else
             this.AcceptWord "TABLE" |> ignore
             if this.Peek.Kind = SqlTokenKind.End || this.IsSymbol ";" then this.Fail("DESCRIBE needs a table or a query", this.Peek.Span, "DESCRIBE t gives its columns; SHOW TABLES names the tables there are.")
             elif this.StartsQuery 0 then SqlStatement.Describe(None, this.Query())
             else
                 let source = this.TableAlone()
                 let span = source.Span
-                let table = match source with SqlTableRef.Table(name, None, _) -> Some name | _ -> None
+                let table = match source with SqlTableRef.Table(name, None, None, _) -> Some name | _ -> None
                 SqlStatement.Describe(table, this.AllOf source)
 
         member this.Explain() : SqlStatement =
@@ -2503,6 +2601,11 @@ module internal SqlParser =
             if this.IsWord "SHOW" then this.Show()
             elif this.IsWord "DESCRIBE" || this.IsWord "DESC" then this.DescribeColumns()
             elif this.IsWord "EXPLAIN" then this.Explain()
+            elif this.IsWord "VACUUM" then
+                let word = this.Peek.Span
+                match this.Vacuum() with
+                | SqlStatement.Tell _ as told -> told
+                | _ -> this.Fail("VACUUM deletes files, and only a query is read here", word, "It is run by a method of its own: catalog.Execute(sql). VACUUM ... DRY RUN gives the files as rows, and deletes none.")
             else SqlStatement.Query(this.Query())
 
         /// Fails where a query is read and the text is a statement.
@@ -2511,7 +2614,7 @@ module internal SqlParser =
             let is words = words |> List.exists (fun word -> this.IsWord word)
             if this.IsWord "COPY" then refuse "writes files"
             elif is [ "CREATE"; "DROP"; "ALTER" ] then refuse "changes the catalog"
-            elif is [ "INSERT"; "UPDATE"; "DELETE"; "MERGE"; "TRUNCATE" ] then refuse "changes a table"
+            elif is [ "INSERT"; "UPDATE"; "DELETE"; "MERGE"; "TRUNCATE"; "OPTIMIZE"; "RESTORE" ] then refuse "changes a table"
 
         member this.Finish(what: string) =
             let ended = this.AcceptSymbol ";"
@@ -2558,7 +2661,9 @@ module internal SqlParser =
     /// Reads a statement that is run, its parameters and holes as those of a query.
     let parseStatementWith (holes: SqlSpan array) (parameter: SqlToken -> SqlExprKind) (text: string) : SqlStatement * SqlReads =
         let p = parserWith holes SqlDialect.Standard text parameter
+        let start = p.Peek.Span
         let statement = p.Statement()
+        if statement.GivesRows then p.Fail("VACUUM ... DRY RUN gives the files as rows, which Execute reads none of", start, "Read it with Query(sql).")
         p.Finish "statement"
         statement, p.Reads
 

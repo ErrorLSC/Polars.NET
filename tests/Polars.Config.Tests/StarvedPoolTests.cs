@@ -1195,11 +1195,18 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(1L, catalog.Execute("DELETE FROM root.lake WHERE Id = 3"));
                     Assert.Equal(2L, catalog.Execute("MERGE INTO root.lake USING (SELECT Id + n AS Id, Part FROM root.copied, (VALUES (0), (-10)) v(n) WHERE Id = 4) s ON lake.Id = s.Id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (Id, Part) VALUES (s.Id, s.Part)"));
                     catalog.Execute("ALTER TABLE root.copied ADD COLUMN Note VARCHAR");
+                    // (One of its files has deleted rows, which are left out of the one in its place.)
+                    Assert.True(catalog.Execute("OPTIMIZE root.lake") > 0);
                     foreach (string changed in (string[])["lake", "copied"])
                     {
                         using DataFrame left = LazyFrame.ScanDelta(Path.Combine(Path.GetDirectoryName(lake)!, changed)).Collect();
                         Assert.Equal(Rows - 2L, left.Height);
                     }
+                    catalog.Execute("RESTORE TABLE root.copied TO VERSION AS OF 0");
+                    Assert.Equal([(Rows - 1L, (long)Rows)], catalog.Query("SELECT a.n, b.n FROM (SELECT count(*) AS n FROM root.copied) a, (SELECT count(*) AS n FROM root.lake VERSION AS OF 0) b").ToList<(long, long)>());
+                    Assert.Equal(0L, catalog.Execute("VACUUM root.copied"));
+                    using Kaminari.DataFrame history = catalog.Query("DESCRIBE HISTORY root.copied LIMIT 2").ToDataFrame();
+                    Assert.Equal(2, history.RowCount);
                 };
             }
             case "managed engine, a frame of a data reader's rows":

@@ -233,7 +233,7 @@ module internal SqlFormat =
     and private tableRef (t: SqlTableRef) =
         Kaminari.Samidare.IR.Depth.check ()
         match t with
-        | SqlTableRef.Table(parts, a, _) -> qualified parts + alias a
+        | SqlTableRef.Table(parts, version, a, _) -> qualified parts + (match version with Some version -> " " + version.Written | None -> "") + alias a
         | SqlTableRef.Files(read, a, _) -> files read + alias a
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
         | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a

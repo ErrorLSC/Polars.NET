@@ -99,7 +99,8 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
         member _.With table =
             catalog.Listed |> Array.tryPick (fun (struct (registered, known)) -> match known with SqlTable.Catalog other when other.Knows table -> Some $"{registered}.{table}" | _ -> None)
 
-        member this.Find name =
+        member this.Find read =
+            let name = read.Name
             match tables.TryGetValue (List.last name).Text with
             | true, own -> own
             | _ ->
@@ -107,11 +108,11 @@ type internal SqlReading(catalog: SqlCatalog, plan: ISqlCatalog -> string -> Sql
             match catalog.Find head with
             | [ registered, (SqlTable.Catalog _ as table) ] ->
                 found head registered table
-                match this.Outside.[SqlNameText.written name] with
+                match this.Outside.[read.Written] with
                 | SqlOutside.Found source as outside ->
                     outsideFound.Add outside
                     let latest = try TableAsk.Latest source with :? SqlException as e -> raise (SqlTableUnreadable(e.Reason, e.Suggestion))
-                    if latest :? MissingTable then raise (SqlTableUnreadable($"Unknown table {SqlNameText.shown name}", None))
+                    if latest :? MissingTable then raise (SqlTableUnreadable($"Unknown table {read.Shown}", None))
                     latest
                 | SqlOutside.Unreadable(reason, hint) -> raise (SqlTableUnreadable(reason, hint))
             | (registered, _) :: _ -> raise (SqlTableUnreadable($"{registered} is a table, no catalog", Some "A name of several parts begins with a catalog that the program added: lake.sales."))

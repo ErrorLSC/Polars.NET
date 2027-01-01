@@ -166,8 +166,31 @@ type internal SqlFiles =
       Options: SqlOption list
       Span: SqlSpan }
 
+/// Which version of a table in a lakehouse is meant: `VERSION AS OF 3`, `TIMESTAMP AS OF '2026-12-31 18:00:00+09:00'` (the last one committed by then).
+[<RequireQualifiedAccess>]
+type internal SqlTableVersion =
+    | Number of int64
+    | Time of System.DateTimeOffset
+
+    /// The clause, alike for two that mean the same.
+    member this.Written =
+        match this with
+        | Number n -> "VERSION AS OF " + string n
+        | Time t -> "TIMESTAMP AS OF '" + t.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", System.Globalization.CultureInfo.InvariantCulture) + "+00:00'"
+
+/// A table named in a FROM, by one of its versions where one is written: two versions of a table are two tables.
+type internal SqlTableRead =
+    { Name: SqlName
+      Version: SqlTableVersion option }
+
+    /// The same for what is the same table.
+    member this.Written = SqlNameText.written this.Name + (match this.Version with Some version -> " " + version.Written | None -> "")
+
+    /// As messages show it.
+    member this.Shown = SqlNameText.shown this.Name + (match this.Version with Some version -> " " + version.Written | None -> "")
+
 /// What a text reads: the files it names, and the tables, a common table expression's name perhaps among them.
-type internal SqlReads = { Files: SqlFiles list; Tables: SqlName list }
+type internal SqlReads = { Files: SqlFiles list; Tables: SqlTableRead list }
 
 type internal SqlExpr =
     { Kind: SqlExprKind
@@ -418,7 +441,8 @@ and internal SqlPivot =
       GroupBy: SqlName list option }
 
 and [<RequireQualifiedAccess>] internal SqlTableRef =
-    | Table of name: SqlName * alias: SqlTableAlias option * span: SqlSpan
+    /// `name [VERSION AS OF 3] [AS] alias`.
+    | Table of name: SqlName * version: SqlTableVersion option * alias: SqlTableAlias option * span: SqlSpan
     /// `'sales/*.parquet' [AS] alias`, `read_csv(...) [AS] alias`.
     | Files of SqlFiles * alias: SqlTableAlias option * span: SqlSpan
     /// `(query) [AS] alias`; the alias may be left out (an extension).
@@ -443,7 +467,7 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
 
     member this.Span =
         match this with
-        | Table(_, _, span)
+        | Table(_, _, _, span)
         | Files(_, _, span)
         | Derived(_, _, span)
         | Lateral(_, _, span)
@@ -590,6 +614,24 @@ type internal SqlAlteration =
     /// `UNSET TBLPROPERTIES [IF EXISTS] ('key', ...)`.
     | UnsetProperties of SqlIdentifier list * ifExists: bool
 
+/// What is told of the files and the log of a table in a lakehouse.
+[<RequireQualifiedAccess>]
+type internal SqlTold =
+    /// `DESCRIBE HISTORY table [LIMIT n]`: its versions, the newest first.
+    | History of limit: int option
+    /// `VACUUM table [RETAIN n HOURS] DRY RUN`: the files that VACUUM would delete.
+    | Unused of hours: float option
+
+/// What is done for the upkeep of a table in a lakehouse: none of it changes a row, but that RESTORE brings back those of an earlier version.
+[<RequireQualifiedAccess>]
+type internal SqlUpkeep =
+    /// `OPTIMIZE table [WHERE condition]`.
+    | Optimize of where: SqlExpr option
+    /// `VACUUM table [RETAIN n HOURS]`.
+    | Vacuum of hours: float option
+    /// `RESTORE [TABLE] table TO VERSION AS OF n`.
+    | Restore of SqlTableVersion
+
 /// What a text says: what gives rows (a query, and what tells of tables and plans), and what is run.
 [<RequireQualifiedAccess>]
 type internal SqlStatement =
@@ -600,6 +642,7 @@ type internal SqlStatement =
     | Describe of table: SqlName option * SqlQuery
     /// `SHOW TBLPROPERTIES table [('key')]`; the query reads the table.
     | ShowProperties of table: SqlName * key: SqlIdentifier option * SqlQuery
+    | Tell of table: SqlName * SqlTold
     /// `EXPLAIN statement`, which is not run.
     | Explain of SqlStatement * SqlSpan
     | Copy of SqlCopy
@@ -617,6 +660,7 @@ type internal SqlStatement =
     | Delete of SqlTarget * where: SqlExpr option
     | Merge of SqlMerge
     | Alter of table: SqlName * ifExists: bool * SqlAlteration
+    | Upkeep of table: SqlName * SqlUpkeep
 
     /// The table it makes or changes, where that is in an added catalog.
     member this.Outside : SqlName option =
@@ -627,7 +671,8 @@ type internal SqlStatement =
         | Update({ Within = _ :: _ } as target, _, _)
         | Delete({ Within = _ :: _ } as target, _) -> Some(target.Within @ [ target.Table ])
         | Merge { Target = { Within = _ :: _ } as target } -> Some(target.Within @ [ target.Table ])
-        | Alter(_ :: _ :: _ as name, _, _) -> Some name
+        | Alter(_ :: _ :: _ as name, _, _)
+        | Upkeep(name, _) -> Some name
         | Explain(explained, _) -> explained.Outside
         | _ -> None
 
@@ -638,6 +683,7 @@ type internal SqlStatement =
         | ShowTables _
         | Describe _
         | ShowProperties _
+        | Tell _
         | Explain _ -> true
         | _ -> false
 

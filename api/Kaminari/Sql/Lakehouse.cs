@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
@@ -28,7 +29,8 @@ public sealed class Lakehouse : ITableCatalog
     /// <summary>The Delta tables in a directory of this machine: <c>lake.sales</c> is the one in <c>sales</c>, <c>lake.gold.sales</c> the one in <c>gold/sales</c>; no deeper. Names are found in any case, where only one is meant.</summary>
     /// <param name="directory">The directory. Nothing in it is read before a table is asked for.</param>
     /// <param name="canWrite">
-    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>TRUNCATE</c>, <c>MERGE INTO</c> and <c>ALTER TABLE</c>.
+    /// Whether the text of a statement may make and change tables in it: <c>CREATE TABLE lake.daily (...) PARTITIONED BY (day)</c>, <c>CREATE TABLE lake.daily AS SELECT ...</c>, <c>INSERT INTO lake.daily</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>TRUNCATE</c>, <c>MERGE INTO</c> and <c>ALTER TABLE</c>,
+    /// and keep them: <c>OPTIMIZE lake.daily</c> puts small files together, <c>VACUUM lake.daily</c> deletes those no version has that the table keeps, <c>RESTORE TABLE lake.daily TO VERSION AS OF 3</c> brings one back.
     /// Each statement is one version of the table, there whole or not at all, for all who read the directory. False unless said: whoever writes the text then only reads.
     /// </param>
     /// <exception cref="NotSupportedException">It is the address of an object store.</exception>
@@ -90,15 +92,45 @@ public sealed class Lakehouse : ITableCatalog
 
     bool ITableCatalog.Knows(string table) => _directory.Knows(table);
 
-    async ValueTask<ILogicalTableSource> ITableCatalog.FindAsync(FSharpList<SqlIdentifier> name, bool async, CancellationToken cancellationToken)
+    async ValueTask<ILogicalTableSource> ITableCatalog.FindAsync(SqlTableRead read, bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        FSharpList<SqlIdentifier> name = read.Name;
         string shown = SqlNameText.shown(name);
         if (DirectoryOf(name, isNew: false) is not { } directory) throw Unknown(name);
+        if (read.Version?.Value is { } version)
+        {
+            // (Kept by the statement that reads it, and not among the tables as they are now.)
+            try
+            {
+                return await DeltaUpkeep.OpenAsync(directory, shown, version, async, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DeltaTableNotFoundException)
+            {
+                throw Unknown(name);
+            }
+        }
         LakeTable table = await LookedAsync(directory, async, cancellationToken).ConfigureAwait(false);
         if (table.Known is not MissingTable) return table;
         if (name.Length == 2 && DeltaDirectory.List(directory, folders: false) is [[var first], ..]) throw Unreadable($"{shown} is a folder of tables, no table", $"Name one of them: {shown}.{Written([first])}.");
         throw Unreadable($"Unknown table {shown}", "There is a directory of this name, without a Delta table in it.");
+    }
+
+    async ValueTask<ILogicalTableSource> ITableCatalog.TellAsync(FSharpList<SqlIdentifier> name, SqlTold told, bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (DirectoryOf(name, isNew: false) is not { } directory) throw Unknown(name);
+        try
+        {
+            if (told is SqlTold.History history) return await DeltaHistory.ReadAsync(directory, history.limit?.Value, async, cancellationToken).ConfigureAwait(false);
+            Snapshot table = await Snapshot.LoadAsync(new LocalFileSystem(directory), null, async, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<string> files = await DeltaUpkeep.VacuumAsync(directory, table, SqlNameText.shown(name), ((SqlTold.Unused)told).hours?.Value, tells: true, async, cancellationToken).ConfigureAwait(false);
+            return SqlCatalog.Told(["path"], [.. files.Select(static f => (string?[])[f])]);
+        }
+        catch (DeltaTableNotFoundException)
+        {
+            throw Unknown(name);
+        }
     }
 
     /// <summary>The table that a statement makes or changes, as it is now.</summary>

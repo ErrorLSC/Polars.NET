@@ -766,6 +766,10 @@ type internal SqlStatementText(text: string, statement: Kaminari.Samidare.Sql.Sq
     member _.ShowsTables = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowTables _ -> true | _ -> false)
     /// The catalog whose tables are shown: `SHOW TABLES FROM lake`.
     member _.ShownFrom = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowTables from -> from | _ -> None)
+    /// What is told of a table in an added catalog, by what reads its files and its log.
+    member _.Told = (match statement with Kaminari.Samidare.Sql.SqlStatement.Tell(name, told) -> Some(struct (name, told)) | _ -> None)
+    /// The upkeep of a table in an added catalog.
+    member _.Upkeep = (match statement with Kaminari.Samidare.Sql.SqlStatement.Upkeep(_, upkeep) -> Some upkeep | _ -> None)
     member _.Describes = (match statement with Kaminari.Samidare.Sql.SqlStatement.Describe _ -> true | _ -> false)
     member _.ShowsProperties = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowProperties _ -> true | _ -> false)
     /// The statement whose plan is asked for.
@@ -844,7 +848,7 @@ type SqlFrontend =
                    SqlStatementText(text, part.Statement, part.Span, line, part.Reads) |])
 
     /// The catalog as one statement reads it. `opened`: the files that texts read, its own and those of the views it reads, as tables. `outside`: what the names of several parts
-    /// that they read were found to be, by the names as written. `listTable` makes a table of one column of many values
+    /// that they read were found to be, by the names as written (SqlTableRead.Written). `listTable` makes a table of one column of many values
     /// given as a list (an array of string, int, int64 or DateOnly, or of their nullable forms), or null where it makes none.
     static member internal Reading
         (catalog: Kaminari.Samidare.Sql.SqlCatalog, backend: IQueryBackend, opened: System.Collections.Generic.IReadOnlyDictionary<Kaminari.Samidare.Sql.SqlFiles, ILogicalTableSource>,

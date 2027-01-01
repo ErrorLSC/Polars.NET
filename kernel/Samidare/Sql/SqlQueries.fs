@@ -91,7 +91,7 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
                 Depth.check ()
                 match t with
                 // (A name no text can write.)
-                | SqlTableRef.Derived(q, alias, span) -> SqlTableRef.Table([ { Text = "\001" + string (this.NumberOf q); Quoted = false; Span = span } ], alias, span)
+                | SqlTableRef.Derived(q, alias, span) -> SqlTableRef.Table([ { Text = "\001" + string (this.NumberOf q); Quoted = false; Span = span } ], None, alias, span)
                 | SqlTableRef.Join(left, right, kind, condition, span) -> SqlTableRef.Join(table left, table right, kind, condition, span)
                 | SqlTableRef.Pivot(source, pivot, alias, span) -> SqlTableRef.Pivot(table source, pivot, alias, span)
                 | SqlTableRef.Unpivot(source, unpivot, alias, span) -> SqlTableRef.Unpivot(table source, unpivot, alias, span)
@@ -1177,17 +1177,17 @@ module internal SqlQueries =
                 | _ -> None
             scanOf t source [] named alias span
         // A table of a catalog that was added: never a common table expression.
-        | SqlTableRef.Table(_ :: _ :: _ as name, alias, span) ->
+        | SqlTableRef.Table(_ :: _ :: _ as name, version, alias, span) ->
             let place = SqlNameText.span name
             let source =
                 match t.Catalog with
-                | :? IQualifiedTables as tables -> (try tables.Find name with SqlTableUnreadable(reason, hint) -> fail t place reason hint)
+                | :? IQualifiedTables as tables -> (try tables.Find { Name = name; Version = version } with SqlTableUnreadable(reason, hint) -> fail t place reason hint)
                 | _ -> fail t place "Table names of several parts are not supported here" None
             let within, last = List.splitAt (name.Length - 1) name
             // (The table a statement changes is read under a name no text can write, and known by the one the text has.)
             let isNamed = alias.IsSome && not (last.Head.Text.StartsWith '\002')
             scanOf t source (if isNamed then [] else within) (Some(alias |> Option.map _.Name |> Option.defaultValue last.Head)) alias span
-        | SqlTableRef.Table(name, alias, span) ->
+        | SqlTableRef.Table(name, _, alias, span) ->
             let part = name.Head
             let relationName = alias |> Option.map (fun a -> a.Name) |> Option.defaultValue part
             let named = aliased t relationName.Text alias span
@@ -1709,7 +1709,7 @@ module internal SqlQueries =
         bindSelect
             t
             env
-            { Distinct = false; DistinctOn = []; Items = items; From = [ SqlTableRef.Table([ table ], relation, span) ]; Where = None
+            { Distinct = false; DistinctOn = []; Items = items; From = [ SqlTableRef.Table([ table ], None, relation, span) ]; Where = None
               GroupBy = keys |> List.map (snd >> columnOf >> SqlGroupingItem.Expr); Having = None; Windows = []; Qualify = None; Span = span }
             []
 
@@ -2230,7 +2230,7 @@ module internal SqlQueries =
                     let query =
                         match query.Body with
                         | SqlQueryBody.Select select ->
-                            { query with Body = SqlQueryBody.Select { select with From = [ SqlTableRef.Table([ { Text = name; Quoted = true; Span = item.Span } ], None, item.Span) ] } }
+                            { query with Body = SqlQueryBody.Select { select with From = [ SqlTableRef.Table([ { Text = name; Quoted = true; Span = item.Span } ], None, None, item.Span) ] } }
                         | _ -> query
                     { e with Kind = SqlExprKind.InSubquery(x, query, negated) }
                 | None -> e

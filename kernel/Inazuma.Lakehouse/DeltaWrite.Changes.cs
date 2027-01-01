@@ -158,9 +158,9 @@ internal sealed partial class DeltaWrite
                 plan.Rewritten++;
             }
             await plan.MarkDeletedAsync(files, scan.Snapshot, marked, async, cancellationToken).ConfigureAwait(false);
-            if (again.Count > 0) await CopyAsync(scan.Part(again, others: true), data, null).ConfigureAwait(false);
-            if (feeds && updated.Count > 0) await CopyAsync(scan.Part(updated, others: false), changes, "update_preimage").ConfigureAwait(false);
-            if (feeds && deleted.Count > 0) await CopyAsync(scan.Part(deleted, others: false), changes, "delete").ConfigureAwait(false);
+            if (again.Count > 0) await CopyAsync(scan.Part(again, others: true), data, null, isChecked: !isDelete, compile, async, cancellationToken).ConfigureAwait(false);
+            if (feeds && updated.Count > 0) await CopyAsync(scan.Part(updated, others: false), changes, "update_preimage", isChecked: false, compile, async, cancellationToken).ConfigureAwait(false);
+            if (feeds && deleted.Count > 0) await CopyAsync(scan.Part(deleted, others: false), changes, "delete", isChecked: false, compile, async, cancellationToken).ConfigureAwait(false);
             // (The rows a DELETE keeps are not checked, as Spark does not.)
             plan.Adds.AddRange(DataFiles.Added(await data.FinishAsync(async).ConfigureAwait(false), _schema, _partitions, plan.Now, _properties, checkNotNull: !isDelete));
             foreach (WrittenFile file in await changes.FinishAsync(async).ConfigureAwait(false))
@@ -231,24 +231,23 @@ internal sealed partial class DeltaWrite
         }
 
         static void Note(RecordBatch batch, RowsByFile.Builder places) => places.Add(((Int32Array)batch.Column(batch.ColumnCount - 2)).Values, ((Int64Array)batch.Column(batch.ColumnCount - 1)).Values);
+    }
 
-        // Rows of the table as they are, into new files.
-        async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind)
+    // Rows of the table as they are, into new files.
+    private async ValueTask CopyAsync(DeltaScan part, DeltaFiles into, string? kind, bool isChecked, Func<PlannedTable, CompiledQuery> compile, bool async, CancellationToken cancellationToken)
+    {
+        DeltaBatchSource source = new(Path.GetFileName(directory), part, [.. part.Columns.FieldsList.Select(static f => new TableColumn(f.Name, f.Name))]);
+        PlannedTable own = SqlFrontend.Table(source.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [SourceBinding.NewTable(source)]);
+        using IBatchStream run = compile(isChecked ? Checked(own, []) : own).Execute();
+        while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
         {
-            DeltaBatchSource source = new(Path.GetFileName(directory), part, [.. part.Columns.FieldsList.Select(static f => new TableColumn(f.Name, f.Name))]);
-            PlannedTable own = SqlFrontend.Table(source.Name, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [SourceBinding.NewTable(source)]);
-            bool isChecked = !isDelete && kind is null;
-            using IBatchStream run = compile(isChecked ? Checked(own, []) : own).Execute();
-            while (await run.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
+            using (batch)
             {
-                using (batch)
-                {
-                    if (batch.Length == 0) continue;
-                    if (isChecked) Verify(batch);
-                    into.Write(batch, kind);
-                }
-                await into.HoldMemoryAsync(async).ConfigureAwait(false);
+                if (batch.Length == 0) continue;
+                if (isChecked) Verify(batch);
+                into.Write(batch, kind);
             }
+            await into.HoldMemoryAsync(async).ConfigureAwait(false);
         }
     }
 

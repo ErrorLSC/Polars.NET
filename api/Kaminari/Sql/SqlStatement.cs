@@ -19,7 +19,7 @@ public sealed class SqlStatement
     /// <summary>The line of the whole text it begins in, from 1.</summary>
     public int Line => _read.Line;
 
-    /// <summary>Whether it gives rows (<c>SELECT</c>, <c>SHOW TABLES</c>, <c>DESCRIBE</c>, <c>EXPLAIN</c>), which <see cref="Query"/> is for; any other is run by <see cref="Execute"/>.</summary>
+    /// <summary>Whether it gives rows (<c>SELECT</c>, <c>SHOW TABLES</c>, <c>DESCRIBE</c>, <c>EXPLAIN</c>, <c>VACUUM ... DRY RUN</c>), which <see cref="Query"/> is for; any other is run by <see cref="Execute"/>.</summary>
     public bool GivesRows => _read.GivesRows;
 
     /// <summary>The query it is; each time that runs it reads the tables there are then.</summary>

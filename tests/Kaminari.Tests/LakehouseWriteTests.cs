@@ -309,6 +309,114 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Equal(1, _catalog.Execute("INSERT INTO lake.t VALUES (5, 'd')"));
     }
 
+    /// <summary>A version by its number or a time is a table of its own, beside another of the same name.</summary>
+    [Fact]
+    public void EarlierVersions_AreRead()
+    {
+        _catalog.Execute("CREATE TABLE lake.t AS SELECT 1 AS id");
+        _catalog.Execute("INSERT INTO lake.t VALUES (2)");
+        _catalog.Execute("ALTER TABLE lake.t ADD COLUMN version INTEGER");
+        // (The time of a version is that of its commit's file.)
+        DateTimeOffset before = DateTimeOffset.UtcNow.AddHours(-1);
+        File.SetLastWriteTimeUtc(Path.Combine(_directory, "t", "_delta_log", $"{0:D20}.json"), before.UtcDateTime);
+
+        Assert.Equal([(1L, 2L, 2L)], _catalog.Query("SELECT a.n, b.n, c.n FROM (SELECT count(*) AS n FROM lake.t VERSION AS OF 0) a, (SELECT count(*) AS n FROM lake.t VERSION AS OF 1) b, (SELECT count(*) AS n FROM lake.t) c").ToList<(long, long, long)>());
+        Assert.Equal([1], _catalog.Query("SELECT old.id FROM lake.t TIMESTAMP AS OF @at AS old JOIN lake.t ON old.id = t.id", ("at", before.AddMinutes(1))).ToList<int>());
+        Assert.Equal(["id"], _catalog.Query("DESCRIBE lake.t VERSION AS OF 1").ToList<(string, string, string, string?, string?)>().Select(static c => c.Item1));
+        Assert.Equal([2L], _catalog.Query("SELECT count(version.id) FROM lake.t version").ToList<long>());
+        using SqlCatalog other = new();
+        other.Add("c", _catalog);
+        Assert.Equal([1], other.Query("SELECT id FROM c.lake.t VERSION AS OF 0").ToList<int>());
+        Assert.Equal(1, _catalog.Execute("MERGE INTO lake.t USING (SELECT id + 2 AS id FROM lake.t VERSION AS OF 0) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)"));
+
+        var missing = Assert.Throws<SqlException>(() => _catalog.Query("SELECT * FROM lake.t VERSION AS OF 9"));
+        Assert.Contains("Version 9 does not exist", missing.Reason);
+        Assert.Contains("DESCRIBE HISTORY lake.t", missing.Suggestion!.Value);
+        Assert.Contains("before the earliest version", Assert.Throws<SqlException>(() => _catalog.Query("SELECT * FROM lake.t TIMESTAMP AS OF '2001-01-01'")).Reason);
+        Assert.Contains("is read, not changed", Refused("DELETE FROM lake.t VERSION AS OF 0 WHERE id = 1").Reason);
+        _catalog.Execute("CREATE TABLE held (a INTEGER)");
+        Assert.Contains("held has no earlier versions", Assert.Throws<SqlException>(() => _catalog.Query("SELECT * FROM held VERSION AS OF 0")).Reason);
+    }
+
+    [Fact]
+    public void AVersion_IsBroughtBack()
+    {
+        Six("'delta.deletedFileRetentionDuration' = 'interval 0 hours'");
+        Query history = _catalog.Query("DESCRIBE HISTORY lake.t"), last = _catalog.Query("DESCRIBE HISTORY lake.t LIMIT 1");
+        _catalog.Execute("UPDATE lake.t SET n = 0 WHERE p = 'a'");
+        List<Commit> commits = history.As<Commit>().ToList();
+        Assert.Equal([(3, "UPDATE", 2), (2, "WRITE", 1), (1, "WRITE", 0), (0, "CREATE TABLE", null)], commits.Select(static c => (c.version, c.operation, c.readVersion)));
+        Assert.Equal(("Append", "5"), (commits[1].operationParameters!["mode"], commits[0].operationMetrics!["numUpdatedRows"]));
+        Assert.InRange(commits[0].timestamp, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddMinutes(5));
+
+        Assert.Equal(0, _catalog.Execute("RESTORE TABLE lake.T TO VERSION AS OF 2"));
+        Assert.Equal([(1, 10, "a"), (2, null, "a"), (3, 30, "a"), (4, 40, "a"), (5, 50, "b"), (6, 60, "a")], Rows("lake.t"));
+        // (A query made before tells of what came since.)
+        Assert.Equal("RESTORE", Assert.Single(last.As<Commit>().ToList()).operation);
+        Assert.Empty(_catalog.Query("DESCRIBE HISTORY lake.t LIMIT 0").As<Commit>().ToList());
+        Assert.Contains("Version 9 does not exist", Refused("RESTORE lake.t TO VERSION AS OF 9").Reason);
+
+        // The files that version 3 alone has are deleted, and it is gone.
+        string[] files = Files("t");
+        Query unused = _catalog.Query("VACUUM lake.t DRY RUN");
+        List<string> told = unused.ToList<string>();
+        Assert.Contains(Assert.Single(told), files);
+        Assert.Equal(files, Files("t"));
+        Assert.Contains("Read it with Query", Refused("VACUUM lake.t DRY RUN").Suggestion!.Value);
+        Assert.Equal(1, _catalog.Execute("VACUUM lake.t RETAIN 0 HOURS"));
+        Assert.Equal(files.Except(told), Files("t"));
+        Assert.Empty(unused.ToList<string>());
+        Assert.Equal(6, Rows("lake.t").Count);
+        Assert.Contains("1 file of version 3 of lake.t is no longer there", Refused("RESTORE lake.t TO VERSION AS OF 3").Reason);
+
+        _catalog.Execute("ALTER TABLE lake.t UNSET TBLPROPERTIES ('delta.deletedFileRetentionDuration')");
+        SqlException early = Refused("VACUUM lake.t RETAIN 12 HOURS");
+        Assert.Equal("lake.t keeps its files for 168 hours, longer than 12", early.Reason);
+        Assert.Contains("'interval 12 hours'", early.Suggestion!.Value);
+        Assert.Equal(0, _catalog.Execute("VACUUM lake.t"));
+    }
+
+    /// <summary>Small files of a partition become one, those with deleted rows are written without them; the rows stay, and the log says that none is another.</summary>
+    [Fact]
+    public void Files_AreCompacted()
+    {
+        Six("'delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true'");
+        _catalog.Execute("INSERT INTO lake.t VALUES (7, 70, 'b'), (8, 80, 'c')");
+        _catalog.Execute("DELETE FROM lake.t WHERE id IN (1, 8)");
+        var rows = Rows("lake.t");
+        Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.t WHERE p = 'b'"));
+        Assert.Contains("\"predicate\":\"[\\\"p = 'b'\\\"]\"", Log("t", 5).Replace("\\u0027", "'").Replace("\\u0022", "\\\""));
+        Assert.Equal(2, _catalog.Execute("OPTIMIZE lake.t"));
+        Assert.Equal(rows, Rows("lake.t"));
+        Assert.Equal((1, 2, 0), (Lines("t", 5, "\"add\""), Lines("t", 5, "\"remove\""), Lines("t", 5, "\"dataChange\":true")));
+        Assert.Equal((1, 2, 0), (Lines("t", 6, "\"add\""), Lines("t", 6, "\"remove\""), Lines("t", 6, "\"dataChange\":true")));
+        Assert.Equal(0, _catalog.Execute("OPTIMIZE lake.t"));
+        Assert.False(File.Exists(Path.Combine(_directory, "t", "_delta_log", $"{7:D20}.json")));
+
+        SqlException ofRows = Refused("OPTIMIZE lake.t WHERE p = 'a' AND n > 3");
+        Assert.Contains("partitioned by alone: p.", ofRows.Suggestion!.Value);
+        Assert.Contains("OPTIMIZE is of the tables of a lakehouse", Refused("OPTIMIZE t").Reason);
+        Assert.Contains("ZORDER BY is not supported yet", Refused("OPTIMIZE lake.t ZORDER BY (n)").Reason);
+    }
+
+    /// <summary>A file is made for so many as go into one of the size the table aims at, and no larger one of all.</summary>
+    [Fact]
+    public void CompactedFiles_KeepToTheirSize()
+    {
+        _catalog.Execute("CREATE TABLE lake.t (id INTEGER)");
+        for (int i = 0; i < 5; i++) _catalog.Execute("INSERT INTO lake.t VALUES (" + i + ")");
+        long size = new FileInfo(Path.Combine(_directory, "t", Files("t")[0])).Length;
+        // (Two go together and a third does not; a file is small below half of it.)
+        _catalog.Execute("ALTER TABLE lake.t SET TBLPROPERTIES ('delta.targetFileSize' = '" + (size * 2 + size / 4) + "')");
+        Assert.Equal(4, _catalog.Execute("OPTIMIZE lake.t"));
+        Assert.Equal(2, Lines("t", 7, "\"add\""));
+        Assert.Equal([0, 1, 2, 3, 4], _catalog.Query("SELECT id FROM lake.t ORDER BY id").ToList<int>());
+    }
+
+    private int Lines(string table, int version, string part) => Log(table, version).Split('\n').Count(line => line.Contains(part, StringComparison.Ordinal));
+
+    private sealed record Commit(long version, DateTimeOffset timestamp, string? operation, Dictionary<string, string?>? operationParameters, long? readVersion, Dictionary<string, string?>? operationMetrics);
+
     /// <summary>Comments and places of columns, of tables held in memory too.</summary>
     [Theory]
     [InlineData("lake.t")]

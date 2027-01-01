@@ -57,14 +57,16 @@ type internal SqlTableColumn =
 
 /// A catalog added to another: the tables in it, by names whose first part is the name it was added under. Each fails with SqlTableUnreadable where there is none such.
 type internal ITableCatalog =
-    /// A table, with the IO to find it, and to look it up where it lies outside; within planning that is under way (TableAsk) it is looked up by who plans.
-    abstract FindAsync: name: SqlName * async: bool * cancellationToken: CancellationToken -> ValueTask<ILogicalTableSource>
+    /// A table, by one of its versions where that is said, with the IO to find it, and to look it up where it lies outside; within planning that is under way (TableAsk) it is looked up by who plans.
+    abstract FindAsync: table: SqlTableRead * async: bool * cancellationToken: CancellationToken -> ValueTask<ILogicalTableSource>
     /// The tables of the catalog, or of a part of it, each with its kind.
     abstract ListAsync: name: SqlName * async: bool * cancellationToken: CancellationToken -> ValueTask<struct (string * string) array>
     /// The columns of a table that SQL made, with their defaults; None for another.
     abstract ColumnsOf: name: SqlName -> SqlTableColumn list option
     /// The properties of a table that was read, in order; None for one that has none to have.
     abstract PropertiesOf: name: SqlName -> struct (string * string) array option
+    /// What is told of a table's files and log, as it is now.
+    abstract TellAsync: name: SqlName * told: SqlTold * async: bool * cancellationToken: CancellationToken -> ValueTask<ILogicalTableSource>
     /// Whether a table of this name is known of without IO.
     abstract Knows: table: string -> bool
 
@@ -88,7 +90,7 @@ type internal SqlOutside =
 
 /// The tables of names of several parts. Fails with SqlTableUnreadable.
 type internal IQualifiedTables =
-    abstract Find: name: SqlName -> ILogicalTableSource
+    abstract Find: table: SqlTableRead -> ILogicalTableSource
     /// The name by which a table of an added catalog is read that has this one there, where that is known without IO.
     abstract With: table: string -> string option
 

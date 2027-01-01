@@ -140,11 +140,4 @@ module internal SqlParameters =
     let parseStatement text holes parameters : SqlStatement * SqlReads = parseBy SqlParser.parseStatementWith text holes parameters
 
     /// A value as the text a column is named by.
-    let textOf (value: LiteralValue) : string =
-        let invariant = Globalization.CultureInfo.InvariantCulture
-        match value with
-        | LiteralValue.Date d -> d.ToString("yyyy-MM-dd", invariant)
-        | LiteralValue.TimeOnly t -> t.ToString("HH:mm:ss.FFFFFFF", invariant)
-        | LiteralValue.DateTime t -> t.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", invariant)
-        | LiteralValue.DateTimeOffset t -> t.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFFzzz", invariant)
-        | other -> Convert.ToString(other.BoxedValue, invariant)
+    let textOf (value: LiteralValue) : string = SqlOptionValues.textOf value

@@ -236,7 +236,7 @@ public sealed partial class SqlCatalog : IDisposable
     /// <remarks>
     /// <para>Tables are made by <c>CREATE TABLE t (column type [NOT NULL] [DEFAULT value], ...)</c> and <c>CREATE TABLE t AS SELECT ...</c>, and changed by <c>INSERT INTO</c>, <c>UPDATE</c>, <c>DELETE FROM</c>,
     /// <c>MERGE INTO</c>, <c>TRUNCATE</c> and <c>ALTER TABLE</c>. They are held in memory and go with the catalog (<see cref="Dispose"/>). What the program added (<see cref="Add(string, Query)"/>) is never changed by a text, but for the tables of a lakehouse that it may write
-    /// (<see cref="Lakehouse.Delta"/>): <c>CREATE TABLE lake.t ... PARTITIONED BY (day)</c>, <c>INSERT INTO lake.t</c>.
+    /// (<see cref="Lakehouse.Delta"/>): <c>CREATE TABLE lake.t ... PARTITIONED BY (day)</c>, <c>INSERT INTO lake.t</c>, <c>OPTIMIZE lake.t</c>.
     /// A query made before reads the tables as they are each time it runs; rows that are to stay as they were are a frame (<see cref="Query.ToDataFrame"/>).</para>
     /// <para><c>CREATE VIEW v AS SELECT ...</c> keeps the query's text, which is read anew each time: rows inserted later are seen, as by a query added by <see cref="Add(string, Query)"/>.</para>
     /// <para><c>COPY table | (query) TO 'path' (options)</c> writes there and then:
@@ -249,7 +249,7 @@ public sealed partial class SqlCatalog : IDisposable
     /// </remarks>
     /// <param name="sql">The statement.</param>
     /// <param name="parameters">The values of the <c>@name</c>s in the text, which may be the path and what options are given, too.</param>
-    /// <returns>How many rows were written, inserted, updated or deleted, by <c>MERGE</c> all of these together: 0 for a statement that makes, alters or removes something.</returns>
+    /// <returns>How many rows were written, inserted, updated or deleted, by <c>MERGE</c> all of these together; by <c>OPTIMIZE</c> how many files were replaced, by <c>VACUUM</c> how many were deleted; 0 for a statement that makes, alters, restores or removes something.</returns>
     /// <exception cref="Kaminari.Samidare.Sql.SqlException">The text is no such statement over these tables, an option is none of the format's, or a row may not be there as it would be: the message shows the place. Nothing was written or changed.</exception>
     /// <exception cref="ArgumentException">A parameter is not in the text, given twice, or of a type SQL has no value of.</exception>
     /// <exception cref="NotSupportedException">A column the format has no place for, or a query the engine does not run as a whole. Nothing was written or changed.</exception>
@@ -360,10 +360,10 @@ public sealed partial class SqlCatalog : IDisposable
 
         (ILogicalTableSource, Func<bool>) Made(Kernel.SqlReading read)
         {
-            if (statement.ShownFrom?.Value is { } shown)
+            if (Asked(statement, files) is { } asked)
             {
                 long then = _tables.Version;
-                return (TableAsk.Latest(Listing(statement, shown, files)), () => _tables.Version == then);
+                return (TableAsk.Latest(asked), () => _tables.Version == then);
             }
             PlannedTable table = Bound(read, statement);
             if (statement.Query?.Value is not null) return (table, read.IsSame());
@@ -384,7 +384,7 @@ public sealed partial class SqlCatalog : IDisposable
     }
 
     // Rows of texts (without a type of their own: Native AOT has no code to write one by), in the order they are given.
-    private static PlannedTable Told(string[] columns, string?[][] rows)
+    internal static PlannedTable Told(string[] columns, string?[][] rows)
     {
         Schema schema = new([.. columns.Select((c, i) => new Field(c, StringViewType.Default, System.Array.Exists(rows, r => r[i] is null)))], null);
         MemoryBatchSource table = new("rows", schema, rows.Length == 0 ? [] : [new RecordBatch(schema, [.. columns.Select((_, i) => Column(i))], rows.Length)]);
@@ -456,11 +456,7 @@ public sealed partial class SqlCatalog : IDisposable
         Dictionary<Kernel.SqlFiles, ILogicalTableSource> opened = [];
         Dictionary<string, Kernel.SqlOutside> outside = [];
         HashSet<string> views = new(StringComparer.OrdinalIgnoreCase);
-        if (statement.ShownFrom?.Value is { } shown)
-        {
-            CatalogListing listing = Listing(statement, shown, alike);
-            await LiveTables.PlanAsync(() => TableAsk.Latest(listing), async, cancellationToken).ConfigureAwait(false);
-        }
+        if (Asked(statement, alike) is { } asked) await LiveTables.PlanAsync(() => TableAsk.Latest(asked), async, cancellationToken).ConfigureAwait(false);
         Queue<(string Text, Kernel.SqlReads Reads)> texts = new([(statement.Text, statement.Reads)]);
         while (texts.TryDequeue(out (string Text, Kernel.SqlReads Reads) text))
         {
@@ -477,15 +473,15 @@ public sealed partial class SqlCatalog : IDisposable
                 if (!alike.TryGetValue(key, out ILogicalTableSource? table)) alike[key] = table = await reads[i].OpenAsync(async, cancellationToken).ConfigureAwait(false);
                 opened[text.Reads.Files[i]] = table;
             }
-            foreach (var parts in text.Reads.Tables)
+            foreach (Kernel.SqlTableRead read in text.Reads.Tables)
             {
-                if (parts.Length > 1)
+                if (read.Name.Length > 1)
                 {
-                    string written = Kernel.SqlNameText.written(parts);
-                    if (!outside.ContainsKey(written) && await OutsideAsync(parts, alike, async, cancellationToken).ConfigureAwait(false) is { } table) outside.Add(written, table);
+                    string written = read.Written;
+                    if (!outside.ContainsKey(written) && await OutsideAsync(read, alike, async, cancellationToken).ConfigureAwait(false) is { } table) outside.Add(written, table);
                     continue;
                 }
-                string name = parts.Head.Text;
+                string name = read.Name.Head.Text;
                 if (!views.Add(name)) continue;
                 if (_tables.ViewOf(name)?.Value is { } view) texts.Enqueue((view.Text, view.Reads));
                 else if (_tables.GivenOf(name)?.Value is { } given) await LiveTables.PlanAsync(() => LookedAt(given), async, cancellationToken).ConfigureAwait(false);
