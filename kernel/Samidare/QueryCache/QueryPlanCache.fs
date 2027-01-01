@@ -377,13 +377,38 @@ type QueryPlanCache private () =
                         UseRelationalNulls = SamidareConfig.UseRelationalNulls
                         AllowUnstableOrdering = SamidareConfig.AllowUnstableOrdering
                         CollectColumnStatistics = SamidareConfig.CollectColumnStatistics
-                        Culture = System.Globalization.CultureInfo.CurrentCulture.Name
+                        Culture = QueryPlanCache.CultureKey System.Globalization.CultureInfo.CurrentCulture
                         StatisticsGeneration = Kaminari.Samidare.IR.QueryStatistics.Generation
                         ForGraft = false
                         RowsAlone = false
                     }
             else
                 None
+
+    /// What tells a culture apart: its name, and where its settings can be changed (a clone, `new CultureInfo`) those a plan writes and reads
+    /// texts by, for two of one name may differ.
+    static member private CultureKey(culture: System.Globalization.CultureInfo) : string =
+        if culture.IsReadOnly then
+            culture.Name
+        else
+            let numbers, times = culture.NumberFormat, culture.DateTimeFormat
+            String.Join(
+                '\000',
+                [|
+                    culture.Name
+                    numbers.NegativeSign; numbers.PositiveSign; numbers.NaNSymbol; numbers.PositiveInfinitySymbol; numbers.NegativeInfinitySymbol
+                    numbers.NumberDecimalSeparator; numbers.NumberGroupSeparator; String.Join(',', numbers.NumberGroupSizes)
+                    $"{numbers.NumberDecimalDigits},{numbers.NumberNegativePattern},{numbers.CurrencyDecimalDigits},{numbers.CurrencyPositivePattern},{numbers.CurrencyNegativePattern}"
+                    numbers.CurrencySymbol; numbers.CurrencyDecimalSeparator; numbers.CurrencyGroupSeparator; String.Join(',', numbers.CurrencyGroupSizes)
+                    $"{numbers.PercentDecimalDigits},{numbers.PercentPositivePattern},{numbers.PercentNegativePattern}"
+                    numbers.PercentSymbol; numbers.PerMilleSymbol; numbers.PercentDecimalSeparator; numbers.PercentGroupSeparator; String.Join(',', numbers.PercentGroupSizes)
+                    times.Calendar.GetType().Name; $"{times.Calendar.TwoDigitYearMax}"
+                    times.ShortDatePattern; times.LongDatePattern; times.ShortTimePattern; times.LongTimePattern; times.MonthDayPattern; times.YearMonthPattern
+                    times.DateSeparator; times.TimeSeparator; times.AMDesignator; times.PMDesignator
+                    yield! times.DayNames; yield! times.AbbreviatedDayNames; yield! times.MonthNames; yield! times.AbbreviatedMonthNames
+                    yield! times.MonthGenitiveNames; yield! times.AbbreviatedMonthGenitiveNames
+                |]
+            )
 
     /// The cache key of a normalized expression and the tables of its roots, or None when the expression is
     /// not cacheable: caching is disabled, a parameter value is not cacheable, or a root is not a compiled query

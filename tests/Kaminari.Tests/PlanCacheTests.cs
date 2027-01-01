@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Linq.Expressions;
 using Kaminari.Linq;
 using Kaminari.Samidare;
@@ -30,6 +31,26 @@ public sealed class PlanCacheTests
             var query = (Query<Reading>)ByTime(sorted ? InOrder() : Query.ScanRows(Shuffled));
             Assert.Equal(!sorted, query.Plan.Contains("Sort"));
             Assert.Equal((sorted ? Sorted : Shuffled).Where(static r => r.Value > 3).OrderBy(static r => r.At), query.ToList());
+        }
+    }
+
+    /// <summary>Of two cultures of one name, one with settings of its own, each has its own plan.</summary>
+    [Fact]
+    public void ACulturesSettings_ArePartOfIt()
+    {
+        CultureInfo before = CultureInfo.CurrentCulture, plain = CultureInfo.GetCultureInfo("en-US"), own = (CultureInfo)plain.Clone();
+        own.NumberFormat.NumberDecimalSeparator = "_";
+        try
+        {
+            foreach (CultureInfo culture in (CultureInfo[])[plain, plain, own, own, plain])
+            {
+                CultureInfo.CurrentCulture = culture;
+                Assert.Equal(1.5.ToString(culture), Query.ScanRows(Sorted).Where(static r => r.Value == 1.5).Select(static r => r.Value.ToString()).First());
+            }
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = before;
         }
     }
 
