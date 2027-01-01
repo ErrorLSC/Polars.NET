@@ -10,9 +10,9 @@ it through its facade, `api/Kaminari`.
   sets of up to 128 keys, with every aggregate a GroupBy has), a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys, JoinAsOf of every kind.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
-  digits) and durations, Mean, variance and standard deviation of numbers, covariance, correlation and regression of pairs of them, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
+  digits) and durations, Mean, variance and standard deviation of numbers, covariance, correlation and regression of pairs of them, skewness, kurtosis, careful sums and products of doubles, the median distance from their median, what is made of how often each value comes (entropy, histogram, the most frequent ones), the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
   that are not null) of every type, the Median of numbers and Quantiles between two values (of doubles) or as one of them (of numbers and decimals); expressions over them.
-* **Windows:** every aggregate over a whole partition, and those without distinct values, medians and quantiles over a frame of rows, groups of peers or a range of the order's key, with any ends; `RollingWindow`, as such a range;
+* **Windows:** every aggregate over a whole partition, and over a frame of rows, groups of peers or a range of the order's key, with any ends (medians, quantiles, distinct values and counts of values by way of the frame's list); `RollingWindow`, as such a range;
   ranks by the order or by a value, shifts, cumulative functions, the last value that is not null. A frame function stands for a window over all rows, and so does an aggregate in a filter, or in a projection beside other columns (where every column aggregates there is one row).
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular

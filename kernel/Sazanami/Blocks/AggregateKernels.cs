@@ -103,9 +103,9 @@ internal struct Deviation : IMoments<Deviation>
 
 /// <summary>
 /// A median or a quantile: the value a <paramref name="fraction"/> (0 to 1) of the way through others in order, <paramref name="between"/> two of
-/// them (a Double) or the first whose share of them reaches it.
+/// them (a Double) or the first whose share of them reaches it. With <paramref name="apart"/> it is the median of the distances of the values from their median.
 /// </summary>
-internal sealed class QuantileRule(double fraction, bool between)
+internal sealed class QuantileRule(double fraction, bool between, bool apart = false)
 {
     // The fraction as it is written, by the fewest digits that give the double: what the double itself holds of 0.07, times 100, is more than 7.
     private readonly decimal _share = decimal.Parse(fraction.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
@@ -114,11 +114,13 @@ internal sealed class QuantileRule(double fraction, bool between)
 
     public bool Between => between;
 
+    public bool Apart => apart;
+
     /// <summary>The place, counted from 0, it is at among <paramref name="count"/> values in order, and how far on the way to the next one it lies (0: at it; the next is not needed).</summary>
     public (int Place, double Part) At(int count) => between ? AggregateKernels.PlaceBetween(fraction, count) : (AggregateKernels.PlaceOf(_share, count), 0);
 
     /// <summary>What lies there between two of <paramref name="values"/>, one at least, in order (<see cref="AggregateKernels.Order"/>).</summary>
-    public double Double<T>(ReadOnlySpan<T> values, int nans) where T : unmanaged, INumber<T> => AggregateKernels.Between(values, nans, fraction);
+    public double Double<T>(ReadOnlySpan<T> values, int nans) where T : unmanaged, INumber<T> => apart ? AggregateKernels.MedianDistance(values, nans) : AggregateKernels.Between(values, nans, fraction);
 
     /// <summary>The one of <paramref name="values"/> it is, one at least, in order (<see cref="AggregateKernels.Order"/>).</summary>
     public T One<T>(ReadOnlySpan<T> values, int nans) where T : unmanaged, INumber<T> => AggregateKernels.Placed(values, nans, AggregateKernels.PlaceOf(_share, values.Length));
@@ -294,6 +296,25 @@ internal static unsafe class AggregateKernels
         }
     }
 
+    /// <summary>The same of numbers: those of the rows <paramref name="valid"/> has (null: all) into the state of their group, or, without groups, into the one state.</summary>
+    public static void Take<TState>(double* values, ulong* valid, int* groups, int rows, TState* states, int stride) where TState : unmanaged, INumberState<TState>
+    {
+        if (groups == null)
+        {
+            TState one = default;
+            for (int i = 0; i < rows; i++)
+            {
+                if (valid == null || (valid[i >> 6] >> (i & 63) & 1) != 0) one.Add(values[i]);
+            }
+            states->Merge(one);
+            return;
+        }
+        for (int i = 0; i < rows; i++)
+        {
+            if (valid == null || (valid[i >> 6] >> (i & 63) & 1) != 0) states[(long)groups[i] * stride].Add(values[i]);
+        }
+    }
+
     /// <summary>
     /// Puts the values of a group in order for a median or a quantile to be picked from: the NaN first, as many as are returned (they
     /// count as the largest: <see cref="Placed"/>), then the numbers ascending, -0 before 0.
@@ -363,6 +384,35 @@ internal static unsafe class AggregateKernels
             if (least != more) least = least * (1 - part) + more * part;
         }
         return least;
+    }
+
+    /// <summary>
+    /// The median of the distances of <paramref name="values"/>, one at least, in order (<see cref="Order"/>), from their median: these go up on both sides of it, and the less of the two next ones is taken until it is reached.
+    /// A distance that is NaN (of a NaN, or of an infinity from an infinite median) is the largest.
+    /// </summary>
+    public static double MedianDistance<T>(ReadOnlySpan<T> values, int nans) where T : unmanaged, INumber<T>
+    {
+        double median = Between(values, nans, 0.5), at = double.NaN, last = double.NaN;
+        if (double.IsNaN(median)) return double.NaN;
+        ReadOnlySpan<T> numbers = values[nans..];
+        int above = 0, end = numbers.Length;
+        while (above < end)
+        {
+            int middle = (above + end) >>> 1;
+            if (double.CreateSaturating(numbers[middle]) < median) above = middle + 1;
+            else end = middle;
+        }
+        var (place, part) = PlaceBetween(0.5, values.Length);
+        for (int k = 0, below = above - 1; k <= place + (part > 0 ? 1 : 0); k++)
+        {
+            at = last;
+            double left = below >= 0 ? median - double.CreateSaturating(numbers[below]) : double.NaN, right = above < numbers.Length ? double.CreateSaturating(numbers[above]) - median : double.NaN;
+            bool isRight = right <= left || double.IsNaN(left);
+            last = isRight ? right : left;
+            if (isRight) above++;
+            else below--;
+        }
+        return part > 0 ? Between(at, last, part) : last;
     }
 
     /// <summary>Adds one to the count of each row's group.</summary>

@@ -11,6 +11,9 @@ internal abstract unsafe class WindowColumn : IDisposable
     /// <summary><paramref name="length"/> rows from <paramref name="start"/> on, valid until the scratch is reset.</summary>
     public abstract ColumnBlock Block(int start, int length, BlockScratch scratch);
 
+    /// <summary>The items of the lists of those rows, where that is known without making them; else 0.</summary>
+    public virtual long Items(int start, int length) => 0;
+
     public abstract void Dispose();
 }
 

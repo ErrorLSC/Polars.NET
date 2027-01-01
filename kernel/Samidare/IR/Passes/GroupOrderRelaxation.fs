@@ -51,7 +51,8 @@ module internal GroupOrderRelaxation =
         | AggKind.Last
         | AggKind.FirstNonNull
         | AggKind.LastNonNull
-        | AggKind.List -> false
+        | AggKind.List
+        | AggKind.Counts(CountMeasure.MostFrequent _) -> false
         | _ -> true
 
     /// Whether an expression is a function of order-free aggregations of its input only (every column read inside

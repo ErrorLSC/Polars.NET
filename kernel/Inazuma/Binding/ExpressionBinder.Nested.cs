@@ -117,6 +117,7 @@ internal sealed partial class ExpressionBinder
             or { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true } or { IsListUniqueBy: true } or { IsListGroupBy: true } or { IsListSelect: true }
             or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true } or { IsListConcat: true } or { IsListZip: true } or { IsListNumbers: true } or { IsListIndices: true } or { IsEquiWidthBins: true } or { IsListFlatten: true } or { IsMapOfEntries: true } } => true,
         // (A list made of one that is bound in a list of its own, to be read more than once.)
+        ScalarExpr.Function { func.IsListGet: true, args: [ScalarExpr.Function { func.IsListEval: true, args: [_, ScalarExpr.Aggregation { kind: AggKind.Counts { measure.IsEntropy: false } }] }, _] } => true, // a map, or a list, made of the counts of the items
         ScalarExpr.Function { func.IsListGet: true, args: [ScalarExpr.Function { func.IsListEval: true, args: [_, ScalarExpr.Function { func.IsListHead: true }] }, _] } => true,
         ScalarExpr.Cast { targetType: var to } when Written(to) is NestedType => true,
         ScalarExpr.Function { func.IsCheckedCast: true, returnType: LogicalType.Arrow { arrowType: NestedType } } => true,

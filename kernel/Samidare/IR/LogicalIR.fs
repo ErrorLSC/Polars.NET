@@ -245,6 +245,25 @@ type PairMeasure =
     | SquaresY
     | Products
 
+/// What an aggregate says of numbers taken one by one (`AggKind.Numbers`): SQL's skewness, kurtosis, kurtosis_pop, fsum, favg and product, in this order.
+[<RequireQualifiedAccess>]
+type NumberMeasure =
+    | Skewness
+    | Kurtosis
+    | PopulationKurtosis
+    | CarefulSum
+    | CarefulMean
+    | Product
+
+/// What an aggregate says of how often each value comes (`AggKind.Counts`): SQL's entropy, histogram and approx_top_k.
+[<RequireQualifiedAccess>]
+type CountMeasure =
+    | Entropy
+    /// A map of each value to how often it comes, in the order of the values.
+    | Histogram
+    /// A list of the `most` values that come most often, of those as often the one that came first.
+    | MostFrequent of most: int
+
 /// Aggregation kinds supported in ScalarExpr and GroupBy/Window nodes
 [<RequireQualifiedAccess>]
 type AggKind =
@@ -277,6 +296,12 @@ type AggKind =
     /// What `measure` says of pairs of numbers: over a struct of two doubles, y first and x second. Pairs without either are passed
     /// over; null over none (SEMANTICS.md, "Aggregates").
     | Regression of measure: PairMeasure
+    /// What `measure` says of doubles; null over none (SEMANTICS.md, "Aggregates").
+    | Numbers of measure: NumberMeasure
+    /// The median of the distances of doubles from their median (SQL's mad).
+    | MedianDeviation
+    /// What `measure` says of the values that are not null, counted each; null over none.
+    | Counts of measure: CountMeasure
     /// The bits that every integer has (SQL's bit_and), nulls passed over; null over no values.
     | BitAnd
     /// The bits that any of the integers has, as BitAnd.

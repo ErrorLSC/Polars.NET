@@ -726,6 +726,43 @@ public sealed unsafe class FunctionBlocksTests
         }
     }
 
+    /// <summary>However the values are split, skewness and kurtosis are those of their definitions; the median distance is that of the distances put in order.</summary>
+    [Fact]
+    public void Shapes_AndMedianDistances_AreThoseOfTheirDefinitions()
+    {
+        Random random = new(9);
+        for (int round = 0; round < 100; round++)
+        {
+            int count = random.Next(4, 60), cut = random.Next(count + 1);
+            double[] values = [.. Enumerable.Range(0, count).Select(_ => 1000 + random.Next(50) * random.NextDouble())];
+            Shape shape = default, behind = default;
+            foreach (double value in values[..cut]) shape.Add(value);
+            foreach (double value in values[cut..]) behind.Add(value);
+            shape.Merge(behind);
+            double n = count, mean = values.Average(), second = Moment(2), skewness = Moment(3) / Math.Pow(second, 1.5), kurtosis = Moment(4) / (second * second) - 3;
+            Same(NumberStatistic.Skewness, skewness * Math.Sqrt(n * (n - 1)) / (n - 2));
+            Same(NumberStatistic.PopulationKurtosis, kurtosis);
+            Same(NumberStatistic.Kurtosis, (n - 1) / ((n - 2) * (n - 3)) * ((n + 1) * kurtosis + 6));
+            double median = Middle(values);
+            values.Sort();
+            Assert.Equal(Middle([.. values.Select(v => Math.Abs(v - median))]), AggregateKernels.MedianDistance<double>(values, 0), 1e-9);
+
+            double Moment(int power) => values.Sum(v => Math.Pow(v - mean, power)) / n;
+
+            void Same(NumberStatistic statistic, double expected)
+            {
+                Assert.True(shape.Read(statistic, out double value));
+                Assert.Equal(expected, value, 1e-6 * Math.Max(1, Math.Abs(expected)));
+            }
+        }
+
+        static double Middle(double[] values)
+        {
+            double[] sorted = [.. values.Order()];
+            return (sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2;
+        }
+    }
+
     /// <summary>However the values are split, the same but for the last bits; equal ones lie 0 apart.</summary>
     [Fact]
     public void Deviations_OfPiecesPutTogether_AreThoseOfAll()

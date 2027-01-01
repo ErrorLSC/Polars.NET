@@ -353,6 +353,31 @@ internal readonly struct RowOf(ValidRows valid, bool last) : IFold<int, int>
     }
 }
 
+/// <summary>The row of the lowest of <paramref name="ranks"/> (by row) among the <paramref name="valid"/> ones, of several the first, or with <paramref name="last"/> the last; -1 for none.</summary>
+internal readonly unsafe struct RankedRow(int* ranks, ValidRows valid, bool last) : IFold<int, int>
+{
+    public int None => -1;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Add(ref int state, int row)
+    {
+        if (valid[row]) Merge(ref state, row);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Merge(ref int state, in int next)
+    {
+        if (next >= 0 && (state < 0 || ranks[next] < ranks[state] || last && ranks[next] == ranks[state])) state = next;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Read(in int state, out int value)
+    {
+        value = state;
+        return true;
+    }
+}
+
 /// <summary>The row of the least or the greatest string, by its bytes; -1 for none.</summary>
 /// <param name="texts">Strings or binaries as views, one of each row.</param>
 /// <param name="valid">The rows with one.</param>
@@ -402,6 +427,24 @@ internal readonly unsafe struct Spread<TFrom>(TFrom* values, ValidRows valid, in
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Read(in Deviation state, out double value) => state.Read(ddof, root, out value);
+}
+
+/// <summary>What <paramref name="statistic"/> says of doubles.</summary>
+internal readonly unsafe struct Measured<TState>(double* values, ValidRows valid, NumberStatistic statistic) : IFold<TState, double> where TState : unmanaged, INumberState<TState>
+{
+    public TState None => default;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Add(ref TState state, int row)
+    {
+        if (valid[row]) state.Add(values[row]);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Merge(ref TState state, in TState next) => state.Merge(next);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Read(in TState state, out double value) => state.Read(statistic, out value);
 }
 
 /// <summary>What <paramref name="measure"/> says of pairs of numbers; rows without either are none.</summary>

@@ -67,6 +67,7 @@
     <Compile Include="Sql/SqlOperators.fs" />
     <Compile Include="Sql/SqlTexts.fs" />
     <Compile Include="Sql/SqlNested.fs" />
+    <Compile Include="Sql/SqlAggregateParts.fs" />
     <Compile Include="Sql/SqlScalarCalls.fs" />
     <Compile Include="Sql/SqlValueFunctions.fs" />
     <Compile Include="Sql/SqlNumberFunctions.fs" />

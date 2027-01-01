@@ -19,17 +19,18 @@ internal sealed partial class ExpressionBinder
     /// <summary>
     /// An aggregate or a function of the rows of a window in the order <paramref name="orderBy"/>, whose keys but for literals are in <paramref name="keys"/>,
     /// without its window yet; null when it is not supported: <paramref name="whole"/>, or a part of it, is noted then.
+    /// A list and a first or a last value may be of the rows <paramref name="where"/> is true for alone, the latter two in an order of <paramref name="steps"/>.
     /// </summary>
-    public WindowFunction? Window(ScalarExpr function, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys, WindowFrame frame, ScalarExpr whole, Scope scope, string node)
+    public WindowFunction? Window(ScalarExpr function, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys, WindowFrame frame, ScalarExpr whole, Scope scope, string node, ScalarExpr? where = null, ReadOnlySpan<WrittenStep> steps = default)
     {
         if (SpanOf(frame, orderBy, keys) is not var (span, reversed, distances)) return Refused();
         if (function is ScalarExpr.Aggregation { expr: var over } aggregation)
         {
             // How many rows have a value that all have is how many there are.
             if (aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
-            if (Aggregate(aggregation, scope, node, whole) is not { } aggregate) return null;
-            // (A window's rows as a list would be one for every row of it: not built.)
-            if (aggregate.Lists) return Refused();
+            if (Aggregate(aggregation, scope, node, whole, where, steps) is not { } aggregate) return null;
+            // (A list's rows are told by where its frame begins and ends, in the window's own order.)
+            if (aggregate.Lists) return aggregate.Steps.Length > 0 ? Refused() : new(WindowKind.Aggregate, aggregate) { Frame = distances ?? DistancesOf(span, reversed) };
             WindowFunction reads = new(WindowKind.Aggregate, aggregate) { Span = span, Reversed = reversed, Frame = distances };
             // All the values of a partition are counted once, or put in order, as a grouping's are: not those of a frame, row after row.
             return (aggregate.Distinct || aggregate.Collects) && !reads.OfWhole ? Refused() : reads;
@@ -98,6 +99,16 @@ internal sealed partial class ExpressionBinder
         }
     }
 
+    /// <summary>The rows of a span, or of one told from the partition's other end, by their distances.</summary>
+    private static FrameDistances DistancesOf(WindowSpan span, bool backwards) => (span, backwards) switch
+    {
+        (WindowSpan.Partition, _) => new(FrameUnit.Rows, null, null),
+        (WindowSpan.ToRow, false) => new(FrameUnit.Rows, null, 0),
+        (WindowSpan.ToRow, true) => new(FrameUnit.Rows, 0, null),
+        (_, false) => new(FrameUnit.Groups, null, 0),
+        (_, true) => new(FrameUnit.Groups, 0, null),
+    };
+
     /// <summary>The rows a frame holds: a span, and whether it is told from the partition's other end, or distances; null for one that is not supported.</summary>
     private (WindowSpan Span, bool Reversed, FrameDistances? Distances)? SpanOf(WindowFrame frame, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys)
     {
@@ -105,15 +116,7 @@ internal sealed partial class ExpressionBinder
         {
             if (SpanOf(whole, orderBy, keys) is not var (span, backwards, distances)) return null;
             ExcludedRows excluded = around.IsCurrentRow ? ExcludedRows.Row : around.IsGroup ? ExcludedRows.Peers : ExcludedRows.Ties;
-            distances ??= (span, backwards) switch
-            {
-                (WindowSpan.Partition, _) => new(FrameUnit.Rows, null, null),
-                (WindowSpan.ToRow, false) => new(FrameUnit.Rows, null, 0),
-                (WindowSpan.ToRow, true) => new(FrameUnit.Rows, 0, null),
-                (_, false) => new(FrameUnit.Groups, null, 0),
-                (_, true) => new(FrameUnit.Groups, 0, null),
-            };
-            return (WindowSpan.Partition, false, distances with { Excluded = excluded });
+            return (WindowSpan.Partition, false, (distances ?? DistancesOf(span, backwards)) with { Excluded = excluded });
         }
         if (frame is not WindowFrame.Between { unit: var unit, start: var from, finish: var to }) return (WindowSpan.Partition, false, null);
         (long? start, long? finish) = (from?.Value, to?.Value);

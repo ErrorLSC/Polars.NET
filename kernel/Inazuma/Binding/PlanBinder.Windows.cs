@@ -111,6 +111,13 @@ internal sealed partial class PlanBinder
                 ScalarExpr value = WhereHolds(first, distinct.kind.IsCount ? ScalarExpr.NewLiteral(LiteralValue.NewInt32(1)) : once);
                 return Mapped(ScalarExpr.NewAggregation(distinct.kind, FSharpOption<ScalarExpr>.Some(value), false));
             }
+            // What goes by all the values of a frame, or by each of them once, is made of the list of them.
+            case ScalarExpr.Aggregation { expr.Value: var values } all when !around.Frame.IsPartition && !ReadsOtherRows(values) && !HasAggregate(values) && OfFrame(all, values) is { } ofFrame:
+                return ofFrame;
+            // A list of the rows of each frame, or the value of one of them, where some are left out or an order of their own tells which.
+            case var _ when OfRows(e) is var (of, some) && !ReadsOtherRows(some.Value) && !HasAggregate(some.Value)
+                && (some.Condition is null || !ReadsOtherRows(some.Condition)) && !some.Steps.Any(static s => s.Of.Any(static o => ReadsOtherRows(o.Expr))):
+                return Function(of, some);
             case ScalarExpr.Aggregation:
             case ScalarExpr.Function { func: var f } when ScalarExprOps.isFrameFunction(f):
                 // An aggregate over aggregates has no rows of its own to read.
@@ -124,6 +131,16 @@ internal sealed partial class PlanBinder
                 return ScalarExpr.NewFunction(f.func, ListModule.OfArray([Taken(lists, around, rows, round, node), body]), f.returnType);
             default:
                 return Mapped(e);
+        }
+
+        ScalarExpr? OfFrame(ScalarExpr.Aggregation all, ScalarExpr values)
+        {
+            bool collects = all.kind.IsMode || all.kind.IsMedian || all.kind.IsQuantile || all.kind.IsMedianDeviation || all.kind.IsCounts;
+            if (!collects && !all.isDistinct || rows.Expressions.TypeOf(values, rows.Scope, node) is not { } type || !all.kind.IsMode && !ExpressionBinder.ByItems(all.kind, type)
+                || rows.Expressions.TypeOf(all, rows.Scope, node) is not { } given) return null;
+            ScalarExpr list = Taken(ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(values), false), around, rows, round, node);
+            if (all.isDistinct) list = ScalarExpr.NewFunction(ScalarFunction.ListUnique, ListModule.OfArray([list]), LogicalTypes.ListOfUnknown);
+            return all.kind is AggKind.Mode mode ? ScalarExpr.NewFunction(ScalarFunction.NewListMode(mode.greatest), ListModule.OfArray([list]), LogicalType.NewArrow(given)) : OfItems(all.kind, list, given);
         }
 
         ScalarExpr Alone(ScalarExpr part) => Taken(part, Around.None, rows, round, node);
@@ -140,14 +157,15 @@ internal sealed partial class PlanBinder
         ScalarExpr Shown() => ScalarExprOps.substitute(FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => _windows.GetValueOrDefault(name) is { } known ? FSharpOption<ScalarExpr>.Some(known) : FSharpOption<ScalarExpr>.None),
             around == Around.None ? e : around.Of(e));
 
-        ScalarExpr Function()
+        ScalarExpr Function(ScalarExpr? of = null, ListRows? some = null)
         {
             ExpressionBinder binder = rows.Expressions;
             ScalarExpr shown = Shown();
             int[] partitionBy = PartitionBy();
             var orderBy = around.OrderBy.Where(static o => o.Expr is not ScalarExpr.Literal).Select(o => (Register: binder.BindKey(o.Expr, rows.Scope, node), Order: new SortKey(o.Descending, !o.NullsLast))).ToArray();
             if (partitionBy.Contains(ExpressionBinder.None) || orderBy.Any(static o => o.Register == ExpressionBinder.None)
-                || binder.Window(e, around.OrderBy, [.. orderBy.Select(static o => o.Register)], around.Frame, shown, rows.Scope, node) is not { } function)
+                || binder.Window(of ?? e, around.OrderBy, [.. orderBy.Select(static o => o.Register)], around.Frame, shown, rows.Scope, node, some?.Condition,
+                    some is null ? [] : [.. some.Steps.Select(s => s with { Of = KeysWhere(some.Condition, s.Of, ordering: s.Kind == RowStepKind.Sort) })]) is not { } function)
             {
                 round.Failed = true;
                 return e;
@@ -204,6 +222,14 @@ internal sealed partial class PlanBinder
         ScalarExpr.Aggregation { kind: var kind, expr.Value: var of } a => kind.IsList || a.isDistinct && !kind.IsCount && !IsExtreme(kind) && !IsPick(kind) || BySteps(of) is not null || Stepped(of) is not null || Where(of) is not null,
         _ => Imploded(e) is not null,
     };
+
+    /// <summary>A list, or a first or a last value, of the rows a condition or steps leave, as that of each row's value, and those rows; null for another expression.</summary>
+    private static (ScalarExpr Of, ListRows Rows)? OfRows(ScalarExpr e)
+    {
+        AggKind kind = e is ScalarExpr.Aggregation { isDistinct: false } a && (a.kind.IsList || IsPick(a.kind)) ? a.kind : AggKind.List;
+        ListRows? rows = Imploded(e) ?? (e is ScalarExpr.Aggregation { isDistinct: false, kind: var of, expr.Value: var written } && (of.IsList || IsPick(of)) ? BySteps(written) : null);
+        return rows is null ? null : (ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(WhereHolds(rows.Condition, rows.Value)), false), rows);
+    }
 
     /// <summary>
     /// Has rows left out before the windows that <paramref name="rows"/> are read from, where a filter by <paramref name="predicate"/> drops them for their rank

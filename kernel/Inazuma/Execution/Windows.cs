@@ -272,6 +272,14 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                 RowFrames.OfValues(partitions, (T*)keys.Values, new(valid), descending, start, finish, threads, excluded);
         }
 
+        // The rows a condition is true for.
+        private ulong* True(int condition)
+        {
+            ulong* rows = result.Lasting.RentPointer<ulong>(Masks.Words(_rows));
+            BlockKernels.LoadTrue(Block(condition), new(rows, Masks.Words(_rows)), result.Lasting);
+            return rows;
+        }
+
         // The rows with a value; null: all.
         private ulong* Valid(in ColumnBlock block)
         {
@@ -509,6 +517,31 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                     return Rows(input, rows => WindowRanks.ShiftedAmong(partitions, new(valid), function.Offset, rows, threads));
             }
             AggKind kind = of.Kind;
+            if (of.Lists) return new FrameLists(input, _rows, partitions, around.Frames!, of.Keep < 0 ? null : True(of.Keep), ExactExpressions.Text(of.Shown), threads);
+            if (of.Picks && (of.Keep >= 0 || of.Steps.Length > 0))
+            {
+                bool isLast = kind.IsLast || kind.IsLastNonNull;
+                ulong* taken = of.Keep < 0 ? null : True(of.Keep);
+                if (kind.IsFirstNonNull || kind.IsLastNonNull)
+                {
+                    if (taken == null) taken = valid;
+                    else if (valid != null) Masks.And(new Span<ulong>(taken, Masks.Words(_rows)), new(valid, Masks.Words(_rows)));
+                }
+                if (of.Steps is not [{ Columns: var keys }]) return Rows(input, rows => Fold<RowOf, int, int>(function, around, new(new(taken), isLast != function.Reversed), rows, null));
+                // By the places the rows have in the order of the keys: those tied there have one.
+                using NativeArray<int> ranks = new(_rows);
+                using (SortColumns by = new(keys.Select(k => Array(new(k.Register, k.Type))), threads))
+                using (RowPartitions ordered = RowPartitions.Of([], by.Columns, [.. keys.Select(static k => k.Order)], _rows, threads))
+                {
+                    int* rankOf = ranks.Pointer, order = ordered.Order, ties = ordered.PeerStarts;
+                    for (int tie = 0; tie < ordered.PeerCount; tie++)
+                    {
+                        for (int place = ties[tie]; place < ties[tie + 1]; place++) rankOf[order[place]] = isLast ? -tie : tie;
+                    }
+                }
+                RankedRow best = new(ranks.Pointer, new(taken), isLast != function.Reversed);
+                return Rows(input, rows => Fold<RankedRow, int, int>(function, around, best, rows, null));
+            }
             if (of.Picks)
             {
                 // From the other end the first one is the last.
@@ -551,6 +584,13 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                     none.Clear();
                 }
                 return Folded<Related, Regression, double>(new(y, x, new(both), Aggregate.MeasureOf(kind)), nullable: true);
+            }
+            if (of.Measures)
+            {
+                NumberStatistic statistic = Aggregate.StatisticOf(kind);
+                double* numbers = (double*)input.Values;
+                return Aggregate.IsOfShape(statistic) ? Folded<Measured<Shape>, Shape, double>(new(numbers, new(valid), statistic), nullable: true)
+                    : Folded<Measured<Tally>, Tally, double>(new(numbers, new(valid), statistic), nullable: true);
             }
             return ValueTypes.Visit<Numbers, WindowColumn>(of.InputType, new(this, function, around, input, valid));
 
@@ -605,7 +645,7 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
         private WindowColumn Folded<TFold, TState, TValue>(WindowFunction function, Around around, TFold fold, bool nullable, ulong* valid, bool bits)
             where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
         {
-            ValuesColumn<TValue> column = new(_rows, nullable && (valid != null || function.Of.Spreads || function.Of.Relates || around.Frames is { HoldsRow: false }) && !function.NullWhereInputIs, function.NullWhereInputIs ? valid : null) { AsBits = bits };
+            ValuesColumn<TValue> column = new(_rows, nullable && (valid != null || function.Of.Spreads || function.Of.Relates || function.Of.Measures || around.Frames is { HoldsRow: false }) && !function.NullWhereInputIs, function.NullWhereInputIs ? valid : null) { AsBits = bits };
             return Made(column, c => Fold<TFold, TState, TValue>(function, around, fold, c.Values, c.Valid));
         }
 
@@ -683,8 +723,7 @@ internal sealed class WindowRows : IRowBlocks
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) =>
         column < _at.Length ? _kept.Block(_at[column], start, length, scratch) : _computed[column - _at.Length]!.Block(start, length, scratch);
 
-    // (What a window gives a row of the lists of its partition is not known without making it.)
-    public long Items(int column, int start, int length) => column < _at.Length ? _kept.Items(_at[column], start, length) : 0;
+    public long Items(int column, int start, int length) => column < _at.Length ? _kept.Items(_at[column], start, length) : _computed[column - _at.Length]?.Items(start, length) ?? 0;
 
     public void Dispose()
     {

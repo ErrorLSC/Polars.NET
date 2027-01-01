@@ -339,6 +339,29 @@ internal sealed unsafe class RowFrames : IDisposable
         }, (int*)counts);
     }
 
+    /// <summary>The places each frame begins at and ends before, by row.</summary>
+    public void AllEnds(int* lows, int* highs, int threads)
+    {
+        Each(threads, static (_, lows, _, count, ends) => new ReadOnlySpan<int>(lows, count).CopyTo(new(ends, count)), lows);
+        Each(threads, static (_, _, highs, count, ends) => new ReadOnlySpan<int>(highs, count).CopyTo(new(ends, count)), highs);
+    }
+
+    /// <summary>What is left of each frame, by row (<see cref="Excluded"/>).</summary>
+    public void Parts(FrameParts* byRow, int threads)
+    {
+        int* order = _partitions.Order;
+        RowPartitions.Each(_partitions.Rows, threads, (from, to) =>
+        {
+            FrameParts* parts = stackalloc FrameParts[Step]; // once for many rows: that it is zeroed does not matter
+            for (int place = from, count; place < to; place += count)
+            {
+                count = Math.Min(Step, to - place);
+                PartsOf(place, count, parts);
+                for (int k = 0; k < count; k++) byRow[order[place + k]] = parts[k];
+            }
+        });
+    }
+
     /// <summary>The first or the <paramref name="last"/> row of each frame, by row; -1: it has none.</summary>
     public void Edges(bool last, int* rows, int threads)
     {

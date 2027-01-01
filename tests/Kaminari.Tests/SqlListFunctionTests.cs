@@ -21,6 +21,8 @@ public sealed class SqlListFunctionTests
     [InlineData("SELECT list_string_agg(['a', NULL, 'b']), list_string_agg([1, 2]), list_string_agg([NULL]::VARCHAR[]), array_to_string_comma_default(['a', 'b'], '-'), array_to_string_comma_default([1, NULL, 2])", "a,b|1,2|NULL|a-b|1,2")]
     [InlineData("SELECT list_aggregate([1, 2, NULL], 'MAX'), list_aggr([1, 2], 'sum'), array_aggr([1, 2], 'avg'), array_aggregate([1, 2, 2], 'mode'), aggregate([1, 2, 3, 10], 'quantile_cont', 0.5)", "2|3|1.5|2|2.5")]
     [InlineData("SELECT list_aggregate([1, 2, 3, 10], 'quantile_disc', 0.5), list_aggregate(['a', 'b'], 'string_agg', '|'), list_aggregate([]::INT[], 'list'), list_aggregate([true, false], 'count_if'), list_aggregate(NULL, 'min')", "2|a|b|NULL|1|NULL")]
+    [InlineData("SELECT list_product([2, NULL, 3]), list_sem([1, 3]), list_mad([1, 2, 9]), list_entropy([1, 1, 2, 2]), list_entropy([]::INT[]), list_kurtosis([1, 2]), list_skewness([1, 1]), list_kurtosis_pop([1, 3])", "6|0.7071067811865475|1|1|0|NULL|NULL|-2")]
+    [InlineData("SELECT list_histogram(l), list_aggregate(l, 'fsum') FROM (VALUES ([2, 1, 2, NULL]), (NULL), ([NULL]::INT[])) t(l)", "{1=1, 2=2}|5/NULL|NULL/NULL|NULL")]
     // Inside a function of another list's items each reads its own.
     [InlineData("SELECT list_transform([[1, 2], [3, 4]], x -> list_select(x, [2])), list_transform([[1], [2]], x -> list_resize(x, 2, x[1])), list_transform([[1, 2], [3, 4]], x -> list_bit_or(x))", "[[2], [4]]|[[1, 1], [2, 2]]|[3, 7]")]
     // Of each row its own; a row a CASE keeps out does not fail.
@@ -28,7 +30,7 @@ public sealed class SqlListFunctionTests
     public void AFunctionOfLists_AnswersAsDuckDB(string sql, string answer) => Assert.Equal(answer, SqlAnswers.Of(sql));
 
     [Theory]
-    [InlineData("SELECT list_aggregate([1], 'kurtosis')", "knows no aggregate 'kurtosis'")]
+    [InlineData("SELECT list_aggregate([1], 'nosuch')", "knows no aggregate 'nosuch'")]
     [InlineData("SELECT list_aggregate([1], 'corr')", "more than one value of a row")]
     [InlineData("SELECT list_resize([1], -1)", "0 or more")]
     [InlineData("SELECT 1 WHERE generate_subscripts([1], 1) = 1", "not allowed in WHERE")]

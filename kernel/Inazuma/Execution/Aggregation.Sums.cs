@@ -217,6 +217,25 @@ internal sealed unsafe partial class AggregateTable
         }
     }
 
+    /// <summary>What statistics of doubles taken one by one are made of.</summary>
+    private sealed class Numbers<TState> : Moments<TState> where TState : unmanaged, INumberState<TState>
+    {
+        public new int Of(int input) => base.Of(input);
+
+        protected override void Add(int number, in ColumnBlock block, int* groups, int rows, TState* states, int stride, BlockScratch scratch)
+        {
+            if (block.Storage == StorageType.Null) return;
+            ColumnBlock flat = BlockKernels.Flatten(block, StorageType.Float64, scratch);
+            AggregateKernels.Take((double*)flat.Values, flat.Valid, groups, rows, states, stride);
+        }
+
+        protected override void Read(TState* states, int stride, int length, AggKind kind, double* result, Span<ulong> valid)
+        {
+            NumberStatistic statistic = Aggregate.StatisticOf(kind);
+            for (int i = 0; i < length; i++) valid[i >> 6] |= (states[(long)i * stride].Read(statistic, out result[i]) ? 1UL : 0) << (i & 63);
+        }
+    }
+
     /// <summary>
     /// Sums of decimals, exact whatever the order: 128 bits, and once some sum might leave them the times each did
     /// (<see cref="AggregateKernels.AddCarrying(ref Int128, ref long, Int128)"/>).

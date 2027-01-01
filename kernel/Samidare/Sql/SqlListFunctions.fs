@@ -49,11 +49,7 @@ module internal SqlListFunctions =
         | SqlTypeClass.Floating 64 -> l.List
         | _ -> fn ScalarFunction.ListEval [ l.List; ScalarExpr.Cast(item, LogicalTypes.Float64, false) ] (LogicalType.ListOf LogicalTypes.Float64)
 
-    /// The one value an aggregate of the IR makes of a list of numbers.
-    let private aggregated (kind: AggKind) (numbers: ScalarExpr) (t: LogicalType) =
-        fn ScalarFunction.ListGet [ fn ScalarFunction.ListEval [ numbers; ScalarExpr.Aggregation(kind, Some item, false) ] (LogicalType.ListOf t); long 0L ] t
-
-    let private ofDoubles (kind: AggKind) (l: SqlItems) = double (aggregated kind (doubles l) LogicalTypes.Float64)
+    let private ofDoubles (kind: AggKind) (l: SqlItems) = double (SqlAggregateParts.ofItems kind (doubles l) LogicalTypes.Float64)
 
     /// The fraction a quantile is given, a literal from 0 to 1.
     let private fraction (l: SqlItems) : float =
@@ -74,7 +70,7 @@ module internal SqlListFunctions =
 
     let private discrete (l: SqlItems) =
         expectNumeric l.Binder l.ListSpan l.Shown (value item l.Item)
-        value (ScalarExpr.Cast(aggregated (AggKind.Quantile(fraction l, QuantileMethod.Equiprobable)) l.List l.Item, l.Item, false)) l.Item
+        value (ScalarExpr.Cast(SqlAggregateParts.ofItems (AggKind.Quantile(fraction l, QuantileMethod.Equiprobable)) l.List l.Item, l.Item, false)) l.Item
 
     let private extreme (greatest: bool) (l: SqlItems) =
         match SqlTypes.classify l.Item with
@@ -168,6 +164,23 @@ module internal SqlListFunctions =
               yield! alone [ "stddev_pop" ] (ofDoubles (AggKind.Std 0uy))
               yield! alone [ "variance"; "var_samp" ] (ofDoubles (AggKind.Var 1uy))
               yield! alone [ "var_pop" ] (ofDoubles (AggKind.Var 0uy))
+              yield! alone [ "skewness" ] (ofDoubles (AggKind.Numbers NumberMeasure.Skewness))
+              yield! alone [ "kurtosis" ] (ofDoubles (AggKind.Numbers NumberMeasure.Kurtosis))
+              yield! alone [ "kurtosis_pop" ] (ofDoubles (AggKind.Numbers NumberMeasure.PopulationKurtosis))
+              yield! alone [ "product" ] (ofDoubles (AggKind.Numbers NumberMeasure.Product))
+              yield! alone [ "fsum"; "kahan_sum"; "sumkahan" ] (ofDoubles (AggKind.Numbers NumberMeasure.CarefulSum))
+              yield! alone [ "favg" ] (ofDoubles (AggKind.Numbers NumberMeasure.CarefulMean))
+              yield! alone [ "mad" ] (ofDoubles AggKind.MedianDeviation)
+              yield! alone [ "sem" ] (fun l ->
+                  let count = ScalarExpr.Cast(itemCount (valued l.List (listOf l)), LogicalTypes.Float64, false)
+                  double (ScalarExpr.Binary(BinaryOp.Divide, (ofDoubles (AggKind.Std 0uy) l).Expr, fn ScalarFunction.Sqrt [ count ] LogicalTypes.Float64)))
+              yield! alone [ "entropy" ] (fun l ->
+                  let entropy = ScalarExpr.Coalesce [ SqlAggregateParts.ofItems (AggKind.Counts CountMeasure.Entropy) l.List LogicalTypes.Float64; lit (LiteralValue.Float64 0.0) ]
+                  double (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, l.List), lit (LiteralValue.Null LogicalTypes.Float64), entropy)))
+              yield! alone [ "histogram" ] (fun l ->
+                  match SqlTypes.mapOf l.Item LogicalTypes.UInt64 with
+                  | Some t -> value (SqlAggregateParts.ofItems (AggKind.Counts CountMeasure.Histogram) l.List t) t
+                  | None -> fail l.Binder l.ListSpan $"{l.Shown} of values of type {SqlTypes.display l.Item} is not supported" None)
               yield! taking [ 1 ] [ "quantile_cont" ] (fun l -> ofDoubles (AggKind.Quantile(fraction l, QuantileMethod.Linear)) l)
               yield! taking [ 1 ] [ "quantile_disc"; "quantile" ] discrete
               yield! alone [ "mode" ] (fun l -> value (fn (ScalarFunction.ListMode false) [ l.List ] l.Item) l.Item)
@@ -185,7 +198,7 @@ module internal SqlListFunctions =
     /// The functions that are one of them, behind `list_` or `array_`.
     let private ofOneList =
         [ "min"; "max"; "sum"; "avg"; "mode"; "count"; "first"; "last"; "any_value"; "median"; "approx_count_distinct"; "bit_and"; "bit_or"; "bit_xor"; "bool_and"; "bool_or"
-          "stddev_pop"; "stddev_samp"; "var_pop"; "var_samp"; "string_agg" ]
+          "stddev_pop"; "stddev_samp"; "var_pop"; "var_samp"; "string_agg"; "skewness"; "kurtosis"; "kurtosis_pop"; "product"; "mad"; "sem"; "entropy"; "histogram" ]
         |> List.map (fun name -> "list_" + name)
         |> Set.ofList
         |> Set.add "array_mode"

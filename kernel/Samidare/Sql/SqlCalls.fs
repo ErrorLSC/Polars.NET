@@ -13,10 +13,15 @@ module internal SqlCalls =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
               "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "single"; "count_if"; "bit_and"; "bit_or"; "bit_xor"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
               "arg_min"; "arg_max"; "min_by"; "max_by"; "mode"; "first"; "last"
-              "corr"; "covar_pop"; "covar_samp"; "regr_count"; "regr_slope"; "regr_intercept"; "regr_r2"; "regr_avgx"; "regr_avgy"; "regr_sxx"; "regr_syy"; "regr_sxy" ]
+              "corr"; "covar_pop"; "covar_samp"; "regr_count"; "regr_slope"; "regr_intercept"; "regr_r2"; "regr_avgx"; "regr_avgy"; "regr_sxx"; "regr_syy"; "regr_sxy"
+              "approx_quantile"; "approx_top_k"; "arg_max_null"; "arg_max_nulls_last"; "arg_min_null"; "arg_min_nulls_last"; "decimal_average"; "entropy"; "favg"; "fsum"
+              "geomean"; "histogram"; "histogram_exact"; "kurtosis"; "kurtosis_pop"; "mad"; "product"; "reservoir_quantile"; "sem"; "skewness"; "wavg" ]
 
     /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
     let listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
+
+    /// Aggregates whose value may be a NULL of a row's own: FILTER leaves rows out for them, and does not make their values NULL.
+    let ofARowNames = set [ "first"; "last"; "arg_max_null"; "arg_min_null"; "arg_max_nulls_last"; "arg_min_nulls_last" ]
 
     let rankNames = set [ "rank"; "dense_rank"; "row_number" ]
 
@@ -24,7 +29,7 @@ module internal SqlCalls =
     let distributionNames = set [ "ntile"; "percent_rank"; "cume_dist" ]
 
     /// Window functions reading other rows' values.
-    let navigationNames = set [ "lag"; "lead"; "first_value"; "last_value"; "nth_value" ]
+    let navigationNames = set [ "lag"; "lead"; "first_value"; "last_value"; "nth_value"; "fill" ]
 
     /// Functions of two lists of numbers, taken as vectors.
     let vectorNames =
@@ -38,8 +43,8 @@ module internal SqlCalls =
     let otherNames =
         [ "arbitrary", "first"; "argmax", "arg_max"; "argmin", "arg_min"; "array_has", "list_contains"; "count_star", "count"; "countif", "count_if"
           "current_localtime", "localtime"; "current_localtimestamp", "localtimestamp"; "datetrunc", "date_trunc"; "get_current_time", "current_time"
-          "get_current_timestamp", "now"; "get_type", "typeof"; "list_pack", "list_value"; "mean", "avg"; "quantile", "quantile_disc"; "rank_dense", "dense_rank"
-          "sum_no_overflow", "sum"; "uuidv4", "uuid"; "weekday", "dayofweek" ]
+          "get_current_timestamp", "now"; "geometric_mean", "geomean"; "get_type", "typeof"; "kahan_sum", "fsum"; "list_pack", "list_value"; "mean", "avg"; "quantile", "quantile_disc"; "rank_dense", "dense_rank"
+          "sum_no_overflow", "sum"; "sumkahan", "fsum"; "uuidv4", "uuid"; "weekday", "dayofweek"; "weighted_avg", "wavg" ]
         |> dict
         |> _.ToFrozenDictionary()
 

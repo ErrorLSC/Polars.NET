@@ -42,6 +42,8 @@ internal static class EngineQueries
         "SELECT sum(DISTINCT Lots), count(DISTINCT Lots) FROM sales",
         "SELECT length(Note), Fee * 2 FROM sales",
         "SELECT stddev(DISTINCT Price) OVER (ORDER BY Id ROWS 2 PRECEDING) FROM sales",
+        "SELECT Open, round(skewness(Price * Price), 6) AS Leans, fsum(Price) AS Total, round(entropy(Lots), 9) AS Bits, histogram(Lots % 3)[1]::BIGINT AS Often, approx_top_k(Lots % 3, 2)[2] AS Most, mad(Price) AS Apart FROM sales GROUP BY Open ORDER BY Open",
+        "SELECT Id, round(kurtosis_pop(Price) OVER (ORDER BY Id ROWS 9 PRECEDING), 6) AS Ends, favg(Price) OVER (ORDER BY Id) AS Mean, len(list(Lots) OVER (ORDER BY Id ROWS 1 PRECEDING)) AS Near, arg_max(Note, Price) OVER (ORDER BY Id ROWS 3 PRECEDING) AS Dear FROM sales ORDER BY Id LIMIT 9",
         "SELECT Id, regexp_replace(Note, '([a-z]+) ([0-9]+)', '\\2 \\1') AS Turned, regexp_extract(Note, '\\d+$') AS Last, array_to_string(regexp_extract_all(Note, '[aeiou].', 0), ';') AS Vowels, array_to_string(regexp_split_to_array(Note, '[ei]+'), ';') AS Parts, substring_index(Note, ' ', -2) AS Behind, Note LIKE '%_1_' AS Shaped FROM sales WHERE regexp_matches(Note, '^n.*[13-5]$') ORDER BY Id LIMIT 20",
         "SELECT Lots, round(corr(Price, Id), 6) AS Together, round(regr_slope(Price, Id), 9) AS Slope, first(Note ORDER BY Id DESC) AS Last FROM sales GROUP BY ALL ORDER BY ALL LIMIT 9",
         "SELECT Id FROM sales WHERE (Lots, Id) IN (SELECT max(Lots), max(Id) FROM sales GROUP BY Open) OR regexp_matches(Note, 'E 1(1|2)$', 'i') ORDER BY 1 LIMIT 50",

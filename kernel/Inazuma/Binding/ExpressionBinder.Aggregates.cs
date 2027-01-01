@@ -1,3 +1,4 @@
+using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
@@ -80,7 +81,7 @@ internal sealed partial class ExpressionBinder
         ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), distinct);
         IArrowType from = input == None ? NullType.Default : TypeOf(input);
         // A group's list is of the values as the blocks hold them (strings as views), whatever the plan says its items are.
-        IArrowType? type = !e.kind.IsList ? TypeOf(over) : StorageTypes.Carried(from) is null ? null : new ListType(ValueTypes.AsViews(ValueTypes.ValueType(from)));
+        IArrowType? type = e.kind.IsCounts && input != None ? CountedType(e.kind, from) : !e.kind.IsList ? TypeOf(over) : StorageTypes.Carried(from) is null ? null : new ListType(ValueTypes.AsViews(ValueTypes.ValueType(from)));
         if (distinct && !(e.kind.IsCount && StorageTypes.Carried(from) is not null) || !Aggregates(e.kind, from) || type is null)
         {
             if (whole is null) Refuse(over, node);
@@ -179,16 +180,25 @@ internal sealed partial class ExpressionBinder
     public static bool PicksBy(IArrowType type) => type is BooleanType or IntegerType or HalfFloatType or FloatType or DoubleType or Date32Type or Date64Type or TimestampType or Time32Type or Time64Type
         or DurationType or Decimal128Type or StringType or StringViewType;
 
-    /// <summary>Whether an aggregate of numbers of <paramref name="type"/> is made of a list of them by a step of its own (<see cref="ListAggregateStep"/>).</summary>
-    public static bool ByItems(AggKind kind, IArrowType type) => (kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile) && Aggregates(kind, type);
+    /// <summary>Whether an aggregate of values of <paramref name="type"/> is made of a list of them by a step of its own (<see cref="ListAggregateStep"/>).</summary>
+    public static bool ByItems(AggKind kind, IArrowType type) => (kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile || kind.IsNumbers || kind.IsMedianDeviation || kind.IsCounts) && Aggregates(kind, type);
+
+    /// <summary>The type of what is made of the counts of values of <paramref name="of"/>, as the blocks hold it.</summary>
+    private static IArrowType CountedType(AggKind kind, IArrowType of) => Execution.Aggregate.RuleOf(kind).Statistic switch
+    {
+        CountStatistic.Entropy => DoubleType.Default,
+        CountStatistic.Histogram => new MapType(new Field("key", ValueTypes.AsViews(ValueTypes.ValueType(of)), false), new Field("value", UInt64Type.Default, true)),
+        _ => new ListType(ValueTypes.AsViews(ValueTypes.ValueType(of))),
+    };
 
     private static bool Aggregates(AggKind kind, IArrowType type)
     {
         // How many values there are, the values of a group as a list, or one of them: whatever a block holds, lists, maps and structs too.
         if (kind.IsLen || kind.IsCount || kind.IsList || PlanBinder.IsPick(kind)) return kind.IsLen || StorageTypes.Carried(type) is not null;
-        if (kind.IsMode) return StorageTypes.Carried(type) is not null && type is not NullType && (type is not NestedType || Kaminari.Sazanami.Grouping.NestedKeys.Are(type));
+        if (kind.IsMode || kind.IsCounts) return StorageTypes.Carried(type) is not null && type is not NullType && (type is not NestedType || Kaminari.Sazanami.Grouping.NestedKeys.Are(type));
         bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
         if (kind.IsMean || kind.IsStd || kind.IsVar || kind.IsMedian) return isNumber;
+        if (kind.IsNumbers || kind.IsMedianDeviation) return type is DoubleType;
         if (kind.IsRegression) return type is StructType { Fields: [{ DataType: DoubleType }, { DataType: DoubleType }] };
         // The value a fraction of the way through the others: between two of them, of doubles, or one of them (the other ways to pick are not the engine's).
         if (kind is AggKind.Quantile { prob: var fraction, interpolation: var method })

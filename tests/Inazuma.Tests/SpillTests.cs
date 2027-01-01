@@ -81,6 +81,7 @@ public sealed class SpillTests
             Over(sum, by, tied, Between(FrameUnit.Range, null, 0)), Over(sum, by, tied, Between(FrameUnit.Rows, 0, null)), Over(sum, by, tied, Between(FrameUnit.Groups, -2, 1)),
             Over(last, by, tied, Between(FrameUnit.Rows, null, 0)), Over(last, by, tied), Over(sum, by), Over(AggregateTests.Agg(AggKind.Median, Col("L")), by),
             Over(Fn(ScalarFunction.Shift, Col("V"), Lit(LiteralValue.NewInt64(70))), by, tied), Over(Fn(ScalarFunction.Shift, Col("L"), Lit(LiteralValue.NewInt64(-70))), by, tied),
+            Over(AggregateTests.Agg(AggKind.Median, Col("L")), by, tied, Between(FrameUnit.Rows, -3, 1)),
         }.Select(static (e, i) => Tuple.Create($"w{i}", e))));
         SpillWatch watch = new();
         EngineOptions options = new(Threads: 4, BlockRows: 64, MorselRows: 128);
@@ -89,7 +90,7 @@ public sealed class SpillTests
         for (int c = 0; c < held[0].Length; c++) Assert.Equal(held.Select(r => r[c]).Prepend($"column {c}"), walked.Select(r => r[c]).Prepend($"column {c}"));
         Assert.InRange(watch.Walked, 1, 10);
         // Their rows in any order, where only what they add up to is asked for.
-        LogicalPlan total = Project(plan, [.. Enumerable.Range(0, 11).Select(static i => ($"s{i}", AggregateTests.Agg(AggKind.Max, Col($"w{i}")))), ("l", AggregateTests.Agg(AggKind.Sum, Col("L")))]);
+        LogicalPlan total = Project(plan, [.. Enumerable.Range(0, 12).Select(static i => ($"s{i}", AggregateTests.Agg(AggKind.Max, Col($"w{i}")))), ("l", AggregateTests.Agg(AggKind.Sum, Col("L")))]);
         SpillWatch free = new();
         Assert.Equal(Tables.Run(total, source, options), Tables.Run(total, source, options with { SpillFrom = 8000, Spills = free }));
         Assert.True(free.Sorted < watch.Sorted, $"{free.Sorted} runs sorted, {watch.Sorted} with the rows in order");

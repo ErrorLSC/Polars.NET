@@ -168,9 +168,28 @@ internal sealed unsafe partial class AggregateTable
             public void Set(int group, ReadOnlySpan<ValueRun<T>> runs, int count, int threads)
             {
                 var (place, part) = rule.At(count);
+                if (rule.Apart)
+                {
+                    Doubles.At(group) = MedianDistance(runs, count, place, part, threads);
+                    return;
+                }
                 var (at, next) = PlaceSelect.Find(runs, place, part > 0, threads);
                 if (Between) Doubles.At(group) = AggregateKernels.Between(at, next, part);
                 else Values.At(group) = at;
+            }
+
+            private static double MedianDistance(ReadOnlySpan<ValueRun<T>> runs, int count, int place, double part, int threads)
+            {
+                var (low, high) = PlaceSelect.Find(runs, place, part > 0, threads);
+                double median = AggregateKernels.Between(low, high, part);
+                using NativeArray<double> distances = new(count);
+                double* to = distances.Pointer;
+                foreach (ValueRun<T> run in runs)
+                {
+                    for (int i = 0; i < run.Length; i++) *to++ = Math.Abs(double.CreateSaturating(run.Values[i]) - median);
+                }
+                var (at, next) = PlaceSelect.Find([new ValueRun<double>(distances.Pointer, count)], place, part > 0, threads);
+                return AggregateKernels.Between(at, next, part);
             }
 
             public void Dispose()
@@ -187,7 +206,7 @@ internal sealed unsafe partial class AggregateTable
         public override int Of(AggKind kind)
         {
             QuantileRule rule = Aggregate.QuantileOf(kind);
-            int known = _picks.FindIndex(p => p.Rule.Fraction == rule.Fraction && p.Between == rule.Between);
+            int known = _picks.FindIndex(p => p.Rule.Fraction == rule.Fraction && p.Between == rule.Between && p.Rule.Apart == rule.Apart);
             if (known >= 0) return known;
             _picks.Add(new(rule));
             return _picks.Count - 1;

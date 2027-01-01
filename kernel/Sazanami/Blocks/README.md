@@ -36,6 +36,9 @@ kernel that must handle offsets, dictionaries and constants itself.
 | The value at a place among many, were they in order: medians and quantiles without a sort, by several threads | `PlaceSelect`; the places: `QuantileRule` |
 | Variances: of a block or by the group of each row, and of pieces put together | `Deviation`, `AggregateKernels.Deviate` |
 | Covariances, correlations and lines through pairs of numbers, alike | `Regression`, `AggregateKernels.Relate`; the pairs from structs: `NestedBlocks.Pairs` |
+| Skewness, kurtosis; sums that keep what they round away, and products, alike | `Shape`, `Tally` (`INumberState`), `AggregateKernels.Take`; of lists `ListBlocks.Measure` |
+| The median distance of values from their median | `QuantileRule` (`Apart`), `AggregateKernels.MedianDistance` |
+| What is made of how often each value comes: entropy, a histogram, the most frequent ones | `ValueCounts.Read` of values counted once each; of lists `ListBlocks.Counted`, the most frequent alone `ListBlocks.Mode` |
 | Values of some rows kept by number (one of each group, say) and replaced; the least or greatest string of each | `ValueSlots`, `TextSlots`; of lists, maps and structs `ListSlots`, `StructSlots` |
 | The first or the last row of each group, whatever the order blocks come in | `RowPlaces` |
 | Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows, or some rows of them | `IRowBlocks`, `IBlockSink`, `ISelectingBlockSink` |

@@ -1,3 +1,4 @@
+using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
@@ -9,22 +10,25 @@ using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
 
-// The value of a group that comes most often.
+// How often each value of a group comes: the one that comes most often, and what else is made of the counts.
 internal sealed unsafe partial class AggregateTable
 {
     /// <summary>
     /// How often each value of an input comes in each group, nulls left out: every pair of a group and a value is kept once, with its count. The most frequent
     /// value is picked once a group has all its rows (<see cref="AggKind.Mode"/>), of several as frequent the least or the greatest.
+    /// So is what else is made of the counts (<see cref="ValueCounts"/>).
     /// </summary>
     private sealed class Modes(int input, IArrowType type, bool keyed) : Collected(input)
     {
         private readonly KeyGroups _pairs = new(keyed ? 2 : 1); // the group, where there are keys, and the value
         private readonly IArrowType[] _types = keyed ? [Int32Type.Default, type] : [type];
         private readonly StorageType _storage = StorageTypes.InBlocks(type);
-        private readonly List<(bool Greatest, ValueSlots Values)> _picks = [];
+        private readonly List<(bool Greatest, CountRule? Rule, ValueSlots Values)> _picks = []; // a mode, or by a rule
         private readonly NativeArray<long> _counts = new(); // of each pair
         private readonly NativeArray<int> _groupOf = new(); // of each pair, where there are keys
-        private int _known; // the pairs that have a count
+        private readonly NativeArray<Int128> _firsts = new(); // the place of the first row of each pair, where a pick goes by it
+        private bool _places;
+        private int _known, _firstsKnown; // the pairs that have a count, and a first place
         private bool _sealed; // the pairs are in order of their groups
         private bool _picked;
 
@@ -36,10 +40,18 @@ internal sealed unsafe partial class AggregateTable
 
         public override int Of(AggKind kind)
         {
-            bool greatest = ((AggKind.Mode)kind).greatest;
-            int known = _picks.FindIndex(p => p.Greatest == greatest);
+            bool greatest = kind is AggKind.Mode { greatest: true };
+            CountRule? rule = kind.IsMode ? null : Aggregate.RuleOf(kind);
+            int known = _picks.FindIndex(p => p.Greatest == greatest && p.Rule == rule);
             if (known >= 0) return known;
-            _picks.Add((greatest, ValueSlots.Create(type)));
+            _picks.Add((greatest, rule, rule?.Statistic switch
+            {
+                null => ValueSlots.Create(type),
+                CountStatistic.Entropy => ValueSlots.Create(StorageType.Float64),
+                CountStatistic.Histogram => new ListSlots(new StructType([new Field("key", type, false), new Field("value", UInt64Type.Default, false)])),
+                _ => new ListSlots(type),
+            }));
+            _places |= rule?.Statistic == CountStatistic.MostFrequent;
             return _picks.Count - 1;
         }
 
@@ -47,6 +59,11 @@ internal sealed unsafe partial class AggregateTable
         {
             if (rows == 0 || block.Storage == StorageType.Null) return;
             ColumnBlock values = BlockKernels.Flatten(block, block.Storage, scratch);
+            if (_places && places == null)
+            {
+                places = scratch.RentPointer<Int128>(rows);
+                for (int i = 0; i < rows; i++) places[i] = first + i;
+            }
             if (values.Valid != null)
             {
                 Span<ulong> valid = scratch.RentMask(rows);
@@ -58,14 +75,15 @@ internal sealed unsafe partial class AggregateTable
                 {
                     if (groups != null) groups = (int*)BlockKernels.Compact(ColumnBlock.Flat(StorageType.Int32, groups, null, rows), valid, count, scratch).Values;
                     values = BlockKernels.Compact(values, valid, count, scratch);
+                    if (_places) places = (Int128*)BlockKernels.Compact(ColumnBlock.Flat(StorageType.Int128, places, null, rows), valid, count, scratch).Values;
                     rows = count;
                 }
             }
-            Tally(values, groups, only, null, rows, scratch);
+            Tally(values, groups, only, null, places, rows, scratch);
         }
 
-        // Counts values that are none of them null: each once, or as often as `times` says.
-        private void Tally(in ColumnBlock values, int* groups, int only, long* times, int rows, BlockScratch scratch)
+        // Counts values that are none of them null: each once, or as often as `times` says. `places`: of their rows, where those are asked for.
+        private void Tally(in ColumnBlock values, int* groups, int only, long* times, Int128* places, int rows, BlockScratch scratch)
         {
             Span<ColumnBlock> pair = scratch.Rent<ColumnBlock>(_types.Length);
             if (keyed)
@@ -82,6 +100,15 @@ internal sealed unsafe partial class AggregateTable
             for (int i = 0; keyed && _known < _pairs.Count; i++)
             {
                 if (pairs[i] == _known) _groupOf.At(_known++) = groups == null ? only : groups[i];
+            }
+            if (_places)
+            {
+                int had = _firstsKnown;
+                _firsts.Grow(_pairs.Count, had);
+                _firsts.AsSpan(had, _pairs.Count - had).Fill(Int128.MaxValue);
+                _firstsKnown = _pairs.Count;
+                Int128* firsts = _firsts.Pointer;
+                for (int i = 0; i < rows; i++) firsts[pairs[i]] = Int128.Min(firsts[pairs[i]], places[i]);
             }
             _known = _pairs.Count;
             long* counts = _counts.Pointer;
@@ -104,7 +131,7 @@ internal sealed unsafe partial class AggregateTable
                     ours = scratch.RentPointer<int>(length);
                     Renumber(new(ours, length), from._groupOf.AsSpan(at, length), groups, first);
                 }
-                Tally(from._pairs.Keys(from._types.Length - 1, at, length, _storage, scratch), ours, groups[0], from._counts.Pointer + at, length, scratch);
+                Tally(from._pairs.Keys(from._types.Length - 1, at, length, _storage, scratch), ours, groups[0], from._counts.Pointer + at, _places ? from._firsts.Pointer + at : null, length, scratch);
             }
         }
 
@@ -131,6 +158,7 @@ internal sealed unsafe partial class AggregateTable
             }
             _pairs.Seal(sorted.AsSpan(0, pairs));
             _counts.Reorder(sorted.AsSpan(0, pairs));
+            if (_places) _firsts.Reorder(sorted.AsSpan(0, pairs));
             groups.AsSpan(0, pairs).CopyTo(_groupOf.Span);
         }
 
@@ -138,14 +166,19 @@ internal sealed unsafe partial class AggregateTable
         {
             if (_picked) return;
             _picked = true;
-            foreach (var (_, values) in _picks) values.Grow(0, count);
+            foreach (var (_, _, values) in _picks) values.Grow(0, count);
             if (count == 0 || Count == 0) return;
             using BlockScratch scratch = new(), held = new();
             ColumnBlock all = _pairs.Keys(_types.Length - 1, 0, Count, _storage, held);
             using NativeArray<int> room = new(3 * count);
             int* best = room.Pointer, rows = best + count, slots = rows + count;
-            foreach (var (greatest, values) in _picks)
+            foreach (var (greatest, rule, values) in _picks)
             {
+                if (rule is { } asked)
+                {
+                    PickCounted(asked, values, all, count, scratch);
+                    continue;
+                }
                 new Span<int>(best, count).Fill(-1);
                 for (int p = 0; p < Count; p++)
                 {
@@ -168,9 +201,44 @@ internal sealed unsafe partial class AggregateTable
             }
         }
 
+        // What a rule makes of the counts of each group's values.
+        private void PickCounted(CountRule rule, ValueSlots values, in ColumnBlock all, int count, BlockScratch scratch)
+        {
+            using NativeArray<int> starts = new(count + 1), rows = new(Count);
+            using NativeArray<long> counts = new(Count);
+            Span<int> next = starts.AsSpan(0, count + 1);
+            next.Clear(); // counted up
+            for (int p = 0; p < Count; p++) next[(keyed ? _groupOf.At(p) : 0) + 1]++;
+            for (int g = 0; g < count; g++) next[g + 1] += next[g];
+            for (int p = 0; p < Count; p++) rows.At(next[keyed ? _groupOf.At(p) : 0]++) = p;
+            // Each start went on to the next one's: back by one.
+            next[..count].CopyTo(next[1..]);
+            next[0] = 0;
+            if (rule.Statistic == CountStatistic.MostFrequent)
+            {
+                ByPlace order = new(_firsts.Pointer);
+                for (int g = 0; g < count; g++) rows.AsSpan(next[g], next[g + 1] - next[g]).Sort(order);
+            }
+            for (int at = 0; at < Count; at++) counts.At(at) = _counts.At(rows.At(at));
+            for (int start = 0; start < count; start += Step)
+            {
+                scratch.Reset();
+                int length = Math.Min(Step, count - start);
+                ColumnBlock made = ValueCounts.Read(rule, all, rows.Pointer, counts.Pointer, starts.Pointer + start, length, scratch);
+                int* from = scratch.RentPointer<int>(length), slots = scratch.RentPointer<int>(length);
+                for (int i = 0; i < length; i++) (from[i], slots[i]) = (i, start + i);
+                values.Set(made, from, slots, length, scratch);
+            }
+        }
+
+        private readonly struct ByPlace(Int128* firsts) : IComparer<int>
+        {
+            public int Compare(int x, int y) => firsts[x].CompareTo(firsts[y]);
+        }
+
         public override void Reserve(int count, int parts)
         {
-            foreach (var (_, values) in _picks) values.Reserve(count, parts);
+            foreach (var (_, _, values) in _picks) values.Reserve(count, parts);
             _picked = true;
         }
 
@@ -184,7 +252,7 @@ internal sealed unsafe partial class AggregateTable
         public override void Reorder(ReadOnlySpan<int> order)
         {
             if (!_picked) return;
-            foreach (var (_, values) in _picks) values.Reorder(order);
+            foreach (var (_, _, values) in _picks) values.Reorder(order);
         }
 
         public override ColumnBlock Read(int pick, int start, int length, BlockScratch scratch) =>
@@ -193,8 +261,8 @@ internal sealed unsafe partial class AggregateTable
         public override void Clear()
         {
             _pairs.Clear();
-            (_known, _sealed, _picked) = (0, false, false);
-            foreach (var (_, values) in _picks) values.Clear();
+            (_known, _firstsKnown, _sealed, _picked) = (0, 0, false, false);
+            foreach (var (_, _, values) in _picks) values.Clear();
         }
 
         public override void Settle()
@@ -202,12 +270,13 @@ internal sealed unsafe partial class AggregateTable
             _pairs.Dispose();
             _counts.Dispose();
             _groupOf.Dispose();
+            _firsts.Dispose();
         }
 
         public override void Dispose()
         {
             Settle();
-            foreach (var (_, values) in _picks) values.Dispose();
+            foreach (var (_, _, values) in _picks) values.Dispose();
         }
     }
 }

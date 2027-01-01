@@ -72,10 +72,10 @@ internal sealed class ListMeanStep(int target, int lists) : NestedStep1(target, 
     protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Mean(block, wanted, scratch);
 }
 
-/// <summary>A variance, its root, a median or a quantile of each list's items, numbers of <paramref name="item"/>, as a group's is of its values.</summary>
+/// <summary>A variance, its root, a median, a quantile, a statistic of doubles or what is made of the counts of each list's items, of of <paramref name="item"/>, as a group's is of its values.</summary>
 internal sealed class ListAggregateStep(int target, int lists, AggKind kind, IArrowType item) : NestedStep1(target, lists)
 {
-    private readonly Kernel _kernel = ValueTypes.Visit<Of, Kernel>(item, new(kind));
+    private readonly Kernel _kernel = kind.IsCounts ? new Counted(item, Aggregate.RuleOf(kind)) : ValueTypes.Visit<Of, Kernel>(item, new(kind));
 
     protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => _kernel.Run(block, wanted, scratch);
 
@@ -94,11 +94,22 @@ internal sealed class ListAggregateStep(int target, int lists, AggKind kind, IAr
         public override ColumnBlock Run(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Quantile<T>(lists, rule, floating, wanted, scratch);
     }
 
+    private sealed class Measured<TState>(NumberStatistic statistic) : Kernel where TState : unmanaged, INumberState<TState>
+    {
+        public override ColumnBlock Run(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Measure<TState>(lists, statistic, wanted, scratch);
+    }
+
+    private sealed class Counted(IArrowType item, CountRule rule) : Kernel
+    {
+        public override ColumnBlock Run(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Counted(lists, item, rule, wanted, scratch);
+    }
+
     private readonly struct Of(AggKind kind) : INumericVisitor<Kernel>
     {
         public Kernel Visit<T>(bool floating) where T : unmanaged, INumber<T>
         {
-            if (kind.IsMedian || kind.IsQuantile) return new Quantile<T>(Aggregate.QuantileOf(kind), floating);
+            if (kind.IsNumbers) return Aggregate.StatisticOf(kind) is var statistic && Aggregate.IsOfShape(statistic) ? new Measured<Shape>(statistic) : new Measured<Tally>(statistic);
+            if (kind.IsMedian || kind.IsQuantile || kind.IsMedianDeviation) return new Quantile<T>(Aggregate.QuantileOf(kind), floating);
             var (ddof, root) = Aggregate.SpreadOf(kind);
             return new Spread<T>(ddof, root);
         }

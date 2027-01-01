@@ -244,6 +244,23 @@ internal static unsafe partial class ListBlocks
         fixed (ulong* bits = valid) return ColumnBlock.Flat(StorageType.Float64, spreads, bits, length); // scratch: native memory, whose address holds
     }
 
+    /// <summary>What <paramref name="statistic"/> says of each list's doubles that are not null, as of a group's (<see cref="INumberState{TSelf}"/>): null for a list without enough of them.</summary>
+    public static ColumnBlock Measure<TState>(in ColumnBlock lists, NumberStatistic statistic, ReadOnlySpan<ulong> wanted, BlockScratch scratch) where TState : unmanaged, INumberState<TState>
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null || lists.Items.Storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        double* results = scratch.RentPointer<double>(length), there = scratch.RentPointer<double>(lists.Items.Length);
+        Span<ulong> valid = scratch.RentMask(length);
+        valid.Clear();
+        for (int i = 0; i < length; i++)
+        {
+            TState state = default;
+            AggregateKernels.Take(there, null, null, Has(wanted, i) ? There<double, double>(lists, i, there) : 0, &state, 1);
+            valid[i >> 6] |= (state.Read(statistic, out results[i]) ? 1UL : 0) << (i & 63);
+        }
+        fixed (ulong* bits = valid) return ColumnBlock.Flat(StorageType.Float64, results, bits, length); // scratch: native memory, whose address holds
+    }
+
     /// <summary>The median or the quantile of each list's numbers that are not null (<paramref name="rule"/>): null for a list without such an item.</summary>
     public static ColumnBlock Quantile<TItem>(in ColumnBlock lists, QuantileRule rule, bool floating, ReadOnlySpan<ulong> wanted, BlockScratch scratch) where TItem : unmanaged, INumber<TItem>
     {

@@ -533,6 +533,9 @@ internal static class PolarsScalarLowerer
             AggKind.Tags.List => PolarsWrapper.Implode(input, maintainOrder: true),
             AggKind.Tags.Len => PolarsWrapper.Len(),
             AggKind.Tags.Regression => throw new NotSupportedException("Covariances, correlations and regressions (corr, covar_pop, regr_slope, ...) have no form on the Polars backend."),
+            AggKind.Tags.Numbers => throw new NotSupportedException("The skewness, the kurtosis, the careful sum and the product of a group's numbers (skewness, kurtosis, fsum, favg, product) have no form on the Polars backend."),
+            AggKind.Tags.MedianDeviation => throw new NotSupportedException("The median distance from the median (mad) has no form on the Polars backend."),
+            AggKind.Tags.Counts => throw new NotSupportedException("What is made of how often each value comes (entropy, histogram, approx_top_k) has no form on the Polars backend."),
             AggKind.Tags.BitAnd or AggKind.Tags.BitOr or AggKind.Tags.BitXor => throw new NotSupportedException("The bits of a group's integers put together (bit_and, bit_or, bit_xor) have no form on the Polars backend."),
             _ => throw new ArgumentOutOfRangeException(nameof(kind)),
         };

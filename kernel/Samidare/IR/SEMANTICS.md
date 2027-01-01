@@ -709,6 +709,10 @@ peers but not itself (`Ties`), those of them that were in it.
 
 `First` and `Last` over a frame are the values of its first and last rows, whichever of several peers the backend puts there.
 
+`List` over a frame gives each row its frame's values in the window's order, nulls among them. A list, a first and a last value may be of the rows a condition is true for (`Filter`), the latter two in an order of
+their own (`SortBy`): of rows tied in it the first, or the last, in the window's. What is made of all the values of a group (`Median`, `Quantile`, `Mode`, `MedianDeviation`, `Counts`, and a distinct aggregate that does
+not begin with the partition) is made of that list, row by row: its time follows the frames' sizes, where that of every other aggregate follows the rows.
+
 **Ranks.** `Rank` without arguments is the row's in the window's order, from 1: with `Min`, `Max` and `Average` by the number
 of rows before its peers, with `Dense` by the number of groups of peers, with `Ordinal` the row's number (without `orderBy`
 in the input's order). Null keys rank where the order puts them, as other keys do. `Rank` with `[value; descending]` ranks
@@ -739,10 +743,11 @@ has: as it lowers a plan, which the passes read with its windows, `WindowFrames.
 of values, `RollingWindow` and groupings of the peers joined back. The values are the same, but for `Range` distances
 of keys of 2^62 or more (a decimal's in its last place; a nanosecond timestamp from 2116 on), which these forms do not
 hold. What has no such form (a
-running `Median`, distinct aggregates over a frame) is refused by name, by the SQL front end as the query is bound.
+running `Median`, distinct aggregates and lists over a frame) is refused by name, by the SQL front end as the query is bound.
 
 **Order-reading aggregates.** `First`, `Last`, `FirstNonNull`, `LastNonNull` and `List` read their input's order, so a pass must keep every order
-guarantee beneath them. `GroupOrderRelaxation` frees order only under order-free aggregates.
+guarantee beneath them. `GroupOrderRelaxation` frees order only under order-free aggregates. `Counts` of `MostFrequent` reads it too: it
+decides between values that are as frequent.
 
 **A group's values as a list.** The aggregate `List` gives the values of its argument over the group's rows as one
 list, in the rows' order, nulls among them; its type is the list of the argument's type. Among a `GroupBy`'s aggregates
@@ -817,6 +822,15 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
   one pair). `Correlation` is NaN where y or x is the same in every pair, and never beyond -1 and 1. Where x is the same in every
   pair (one pair is such), there is no line: `Slope` is NaN, `Intercept` and `Determination` null; where only y is, `Slope` is 0
   and `Determination` 1.
+- `Numbers` reads doubles one by one; null over none. `CarefulSum` adds up beside the sum what each addition rounds away, and gives it back at the end: the
+  error does not grow with the number of values, and values that cancel each other leave what was added to them (0.1 + 0.2 + 0.3 + 1e16 - 1e16 is 0.6); how the rows are split may
+  still decide the last bit. A sum beyond a double stays infinite, infinities of both signs give NaN. `CarefulMean` is that sum by the count, `Product` multiplies the values. `Skewness`
+  (corrected for a sample) is null over fewer than three values, `Kurtosis` (the excess over a normal distribution's, corrected so too) over fewer than four, `PopulationKurtosis` (the
+  same, not corrected) over one, and each where all values are equal. An infinity or a NaN among the values gives NaN.
+- `MedianDeviation` reads doubles: the `Median` of their distances from their `Median`. A distance that is NaN is the largest.
+- `Counts` counts each value that is not null, equal as values inside a value are (every NaN one value, -0.0 as 0.0); null over none. `Entropy` is the sum of -p log2(p) over
+  the values' shares p of all, `Histogram` a map of each value to its count (`UInt64`) in the order of the values, `MostFrequent n` a list of the n values that come most often, the most frequent first, of those as
+  often the one whose first row comes first.
 - A `Project` whose projections all aggregate (outside windows) yields exactly one row, even over no input rows. A `GroupBy`
   over no rows yields no rows, and a `GroupingSets` level with an empty key subset still yields its one
   grand-total row.

@@ -33,7 +33,7 @@ internal sealed partial class ExpressionBinder
                 int lists = Bind(whole, node);
                 if (lists == None) return None;
                 if (ItemOf(TypeOf(lists)) is not { } item || !ByItems(kind, item)) return null;
-                IArrowType type = kind is AggKind.Quantile { interpolation.IsLinear: false } ? item : DoubleType.Default;
+                IArrowType type = kind.IsCounts ? CountedType(kind, item) : kind is AggKind.Quantile { interpolation.IsLinear: false } ? item : DoubleType.Default;
                 return Made(e, type, [lists], target => new ListAggregateStep(target, lists, kind, item), OwnDigits(type));
             }
             case ScalarExpr.Function { func.IsListGet: true, args: [var whole, var at] }:

@@ -228,7 +228,7 @@ internal sealed partial class PlanBinder
                 case ScalarExpr.Aggregation { expr.Value: var filtered } some when !some.kind.IsList && Where(filtered) is var (value, condition):
                 {
                     AggKind kind = some.kind;
-                    bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || IsExtreme(kind) || IsOfBits(kind) || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile || kind.IsMode;
+                    bool passesNulls = kind.IsSum || kind.IsSumOrNull || kind.IsMean || IsExtreme(kind) || IsOfBits(kind) || kind.IsCount || kind.IsLen || kind.IsStd || kind.IsVar || kind.IsMedian || kind.IsQuantile || kind.IsMode || kind.IsNumbers || kind.IsMedianDeviation || kind.IsCounts;
                     // (Not the first or the last value, which may be a null of its own; not distinct values, a null being one of them: but
                     // for the least and the greatest, which are those of the distinct values.)
                     if (!passesNulls || some.isDistinct && !IsExtreme(kind)) return Refused(e);
@@ -291,12 +291,8 @@ internal sealed partial class PlanBinder
                 ScalarExpr some = ScalarExpr.NewBinary(BinaryOp.Gt, Of(ScalarFunction.ListLen, Values(Valued())), ScalarExpr.NewLiteral(LiteralValue.NewUInt32(0)));
                 return ScalarExpr.NewConditional(some, Sum(), s_none);
             }
-            // (A list is asked for its aggregate as for the one value made of all its items.)
             if (ExpressionBinder.ByItems(kind, type))
-            {
-                ScalarExpr ofItems = ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(ScalarExpr.NewColumn("")), false);
-                return Of(ScalarFunction.ListGet, ScalarExpr.NewFunction(ScalarFunction.ListEval, ListModule.OfArray([Values(), ofItems]), LogicalTypes.ListOfUnknown), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0)));
-            }
+                return OfItems(kind, Values(), given);
             if (!IsExtreme(kind) || StorageTypes.TryOf(type) is null or StorageType.Null) return null;
             bool greatest = Extrema.IsGreatest(kind);
             // Among numbers a list's extreme takes a NaN only where it has nothing else.
@@ -394,6 +390,14 @@ internal sealed partial class PlanBinder
             if (input.Expressions.Aggregate(list, input.Scope, node, ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(rows.Written), false), rows.Condition, [.. steps]) is { } aggregate) return Known(aggregate);
             return Failed(list);
         }
+    }
+
+    /// <summary>An aggregate of a list's items (<see cref="ExpressionBinder.ByItems"/>): the list is asked for it as for the one value made of all of them.</summary>
+    private static ScalarExpr OfItems(AggKind kind, ScalarExpr list, IArrowType given)
+    {
+        ScalarExpr ofItems = ScalarExpr.NewAggregation(kind, FSharpOption<ScalarExpr>.Some(ScalarExpr.NewColumn("")), false);
+        return ScalarExpr.NewFunction(ScalarFunction.ListGet, ListModule.OfArray([ScalarExpr.NewFunction(ScalarFunction.ListEval, ListModule.OfArray([list, ofItems]), LogicalTypes.ListOfUnknown), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0))]),
+            LogicalType.NewArrow(given));
     }
 
     /// <summary>Whether an aggregate in an expression is one of other rows than its node's (a window's, a subquery's), or orders them. (A method called on the rows reads each alone.)</summary>

@@ -468,6 +468,20 @@ module internal LogicalPlanOps =
                 | PairMeasure.SquaresY -> "SquaresY"
                 | PairMeasure.Products -> "Products"
             $"Regression ({name})"
+        | AggKind.Numbers measure ->
+            match measure with
+            | NumberMeasure.Skewness -> "Skewness"
+            | NumberMeasure.Kurtosis -> "Kurtosis"
+            | NumberMeasure.PopulationKurtosis -> "PopulationKurtosis"
+            | NumberMeasure.CarefulSum -> "CarefulSum"
+            | NumberMeasure.CarefulMean -> "CarefulMean"
+            | NumberMeasure.Product -> "Product"
+        | AggKind.MedianDeviation -> "MedianDeviation"
+        | AggKind.Counts measure ->
+            match measure with
+            | CountMeasure.Entropy -> "Entropy"
+            | CountMeasure.Histogram -> "Histogram"
+            | CountMeasure.MostFrequent most -> $"MostFrequent {most}"
         | AggKind.BitAnd -> "BitAnd"
         | AggKind.BitOr -> "BitOr"
         | AggKind.BitXor -> "BitXor"

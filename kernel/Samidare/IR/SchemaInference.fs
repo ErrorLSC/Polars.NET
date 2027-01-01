@@ -494,7 +494,10 @@ module internal SchemaInference =
             | AggKind.Median -> LogicalTypes.Float64
             | AggKind.Std _
             | AggKind.Var _
-            | AggKind.Regression _ -> LogicalTypes.Float64
+            | AggKind.Regression _
+            | AggKind.Numbers _
+            | AggKind.MedianDeviation
+            | AggKind.Counts CountMeasure.Entropy -> LogicalTypes.Float64
             | AggKind.Sum
             | AggKind.SumOrNull ->
                 match innerOpt with
@@ -519,6 +522,14 @@ module internal SchemaInference =
             | AggKind.List ->
                 match innerOpt with
                 | Some inner -> LogicalType.ListOf(inferScalarType schema inner)
+                | None -> LogicalType.Unknown
+            | AggKind.Counts(CountMeasure.MostFrequent _) ->
+                match innerOpt |> Option.map (inferScalarType schema >> LogicalType.ListOf) with
+                | Some list -> LogicalTypes.tryArrow list |> Option.map LogicalType.Arrow |> Option.defaultValue list
+                | None -> LogicalType.Unknown
+            | AggKind.Counts CountMeasure.Histogram ->
+                match innerOpt |> Option.bind (inferScalarType schema >> LogicalTypes.tryArrow) with
+                | Some key -> LogicalType.Arrow(Apache.Arrow.Types.MapType(Apache.Arrow.Field("key", key, false), Apache.Arrow.Field("value", Apache.Arrow.Types.UInt64Type.Default, true)))
                 | None -> LogicalType.Unknown
 
         | ScalarExpr.Window(inner, _, _, _)

@@ -107,6 +107,15 @@ module internal PlanText =
         | PairMeasure.SquaresY -> "regr_syy"
         | PairMeasure.Products -> "regr_sxy"
 
+    let private numberMeasure (measure: NumberMeasure) =
+        match measure with
+        | NumberMeasure.Skewness -> "skewness"
+        | NumberMeasure.Kurtosis -> "kurtosis"
+        | NumberMeasure.PopulationKurtosis -> "kurtosis_pop"
+        | NumberMeasure.CarefulSum -> "fsum"
+        | NumberMeasure.CarefulMean -> "favg"
+        | NumberMeasure.Product -> "product"
+
     /// How tightly an operator binds what is beside it: parts that bind less are put in parentheses.
     let private tightness (op: BinaryOp) =
         match op with
@@ -207,6 +216,11 @@ module internal PlanText =
                 | AggKind.Var _ -> $"var_samp({inner})"
                 | AggKind.Quantile(part, _) -> $"quantile({inner}, {part.ToString invariant})"
                 | AggKind.Regression measure -> $"{pairMeasure measure}({inner})"
+                | AggKind.Numbers measure -> $"{numberMeasure measure}({inner})"
+                | AggKind.MedianDeviation -> $"mad({inner})"
+                | AggKind.Counts CountMeasure.Entropy -> $"entropy({inner})"
+                | AggKind.Counts CountMeasure.Histogram -> $"histogram({inner})"
+                | AggKind.Counts(CountMeasure.MostFrequent most) -> $"approx_top_k({inner}, {most})"
                 | AggKind.BitAnd -> $"bit_and({inner})"
                 | AggKind.BitOr -> $"bit_or({inner})"
                 | AggKind.BitXor -> $"bit_xor({inner})"

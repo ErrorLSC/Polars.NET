@@ -788,6 +788,16 @@ module internal SqlExpressions =
         let call = if name = "count" && call.Arguments.IsEmpty && not call.Distinct then { call with Star = true } else call
         if call.IgnoreNulls && not (navigationNames.Contains name) then
             fail binder span $"IGNORE NULLS is for lag(), lead(), first_value(), last_value() and nth_value(), not {name}()" None
+        // (A row of values is counted as a struct of them, which is never NULL itself: (NULL, NULL) is one of its values.)
+        let call =
+            match call.Arguments with
+            | [ { Kind = SqlExprKind.Row items } as row ] when name = "count" ->
+                let fields = items |> List.mapi (fun i item -> { Text = $"{i + 1}"; Quoted = true; Span = item.Span }, item)
+                { call with Arguments = [ { row with Kind = SqlExprKind.StructLiteral fields } ] }
+            | _ -> call
+        match madeOf binder span name call with
+        | Some e -> bindNode binder e
+        | None ->
         // FILTER (WHERE condition): the aggregate reads its argument on the rows the condition holds for and a null on
         // the others, which every aggregate skips; count(*) counts the rows it holds for.
         let call =
@@ -796,7 +806,7 @@ module internal SqlExpressions =
             // (A list is of the rows the condition holds for alone: a null in place of the others would be an item. Joined
             // texts are a list's.)
             // (The first or the last value is that of such a row, and may be a null of its own.)
-            | Some _ when listNames.Contains name || name = "first" || name = "last" -> call
+            | Some _ when listNames.Contains name || ofARowNames.Contains name -> call
             | Some condition ->
                 if not (aggregateNames.Contains name) then fail binder condition.Span $"FILTER is for aggregates, not {name}()" None
                 let kept (x: SqlExpr) = { Kind = SqlExprKind.Case(None, [ condition, x ], None); Span = x.Span }
@@ -835,7 +845,7 @@ module internal SqlExpressions =
             | SqlAggregates.Grouped grouping ->
                 let inner = { binder with Aggregates = SqlAggregates.Refused "inside another aggregate"; WindowsRefused = Some "inside an aggregate" }
                 if name = "single" then onlyValue binder inner grouping span call else
-                let made = aggregate inner span name call
+                let made = aggregate inner span name call false
                 if ScalarExprOps.readsElement made.Expr then fail binder span $"Aggregate functions are not allowed for each item of a list: {name}() reads the item" (Some "A list's own functions (list_sum, list_max, ...) read its items.")
                 grouping.Aggregate made
         | None when rankNames.Contains name || navigationNames.Contains name || distributionNames.Contains name -> fail binder span $"{name}() needs OVER (...)" (Some $"Write {name}() OVER (ORDER BY ...).")
@@ -847,6 +857,37 @@ module internal SqlExpressions =
             match written span name call with
             | Some e -> bindNode binder e
             | None -> scalarFunction binder span name call
+
+    /// An aggregate that is made of others over the same rows (its FILTER, its window are theirs): `geomean(x)` is exp(avg(ln(x))). None where it is none of them.
+    and private madeOf (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlExpr option =
+        let node (kind: SqlExprKind) = { Kind = kind; Span = span }
+        let named (name: string) = [ { Text = name; Quoted = false; Span = span } ]
+        let over (name: string) (arguments: SqlExpr list) = node (SqlExprKind.Function { call with Name = named name; Arguments = arguments })
+        let scalar (name: string) (argument: SqlExpr) =
+            node (SqlExprKind.Function { Name = named name; Distinct = false; Star = false; Arguments = [ argument ]; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None })
+        let double (e: SqlExpr) = node (SqlExprKind.Cast(e, { Name = "DOUBLE"; Parameters = []; Arguments = []; Fields = []; Span = span }, false))
+        let divided (a: SqlExpr) (b: SqlExpr) = Some(node (SqlExprKind.Binary(SqlBinaryOp.Divide, a, b)))
+        match name with
+        | "geomean"
+        | "sem"
+        | "wavg" when call.Star -> fail binder span $"{name}(*) is not an aggregate; only count(*) is" None
+        | "geomean" ->
+            match call.Arguments with
+            | [ x ] -> Some(scalar "exp" (over "avg" [ scalar "ln" x ]))
+            | args -> fail binder span $"geomean() takes one argument, not {args.Length}" None
+        | "sem" ->
+            // The standard error of the mean, by the deviation of the values as they are (of one value 0).
+            match call.Arguments with
+            | [ x ] -> divided (over "stddev_pop" [ x ]) (scalar "sqrt" (over "count" [ x ]))
+            | args -> fail binder span $"sem() takes one argument, not {args.Length}" None
+        | "wavg" ->
+            match call.Arguments with
+            | _ when call.Distinct -> fail binder span "wavg(DISTINCT ...) is not supported" (Some "Take each pair once in a subquery: SELECT DISTINCT x, weight FROM ...")
+            | [ x; weight ] ->
+                let weighed = node (SqlExprKind.Binary(SqlBinaryOp.Multiply, double x, weight))
+                divided (over "sum" [ weighed ]) (over "sum" [ node (SqlExprKind.Case(None, [ node (SqlExprKind.IsNull(x, true)), double weight ], None)) ])
+            | args -> fail binder span $"wavg() takes two arguments (a value and its weight), not {args.Length}" None
+        | _ -> None
 
     /// The call of a function that is another name for what has signs or words of its own: `add(a, b)` is a + b. None where it is none of them, or has other arguments.
     and private written (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlExpr option =
@@ -881,7 +922,7 @@ module internal SqlExpressions =
             match call.Arguments with
             | [ a ] when not call.Star -> a
             | args -> fail binder span $"single() takes one argument, not {args.Length}" None
-        let held name = grouping.Aggregate(aggregate inner span name call)
+        let held name = grouping.Aggregate(aggregate inner span name call false)
         let taken, counted = held "any_value", held "count"
         let isMany = ScalarExpr.Binary(BinaryOp.Gt, counted.Expr, lit (LiteralValue.Int64 1L))
         // (Where a value shown is NULL there is nothing to tell: the group has one value, or none.)
@@ -904,8 +945,30 @@ module internal SqlExpressions =
         let message = $"single({written argument}) finds {{}} values{rows}{group}, where there may be one: any_value() takes any of them"
         value (ScalarExpr.Function(ScalarFunction.RequirePresent message, [ ScalarExpr.Conditional(isMany, lit (LiteralValue.Null taken.Type), taken.Expr); tooMany ] @ keys @ [ ScalarExprOps.unguarded ], taken.Type)) taken.Type
 
-    /// An aggregate over its (input) arguments: its IR expression and SQL type.
-    and private aggregate (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) : SqlValue =
+    /// The fractions of a quantile, written as literals: one, or a list of them (`true`).
+    and private fractions (binder: SqlBinder) (name: string) (written: SqlExpr) : float list * bool =
+        let one (f: SqlExpr) =
+            let fraction =
+                match (bind binder f).Expr with
+                | ScalarExpr.Literal(LiteralValue.Float64 x) -> x
+                | ScalarExpr.Literal(LiteralValue.Int32 n) -> float n
+                | ScalarExpr.Literal(LiteralValue.Decimal d)
+                | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Decimal d), _, _) -> float d
+                | _ -> fail binder f.Span $"The fraction of {name}() must be a number written as a literal, or a list of such" None
+            if not (fraction >= 0.0 && fraction <= 1.0) then fail binder f.Span $"The fraction of {name}() is between 0 and 1" None
+            fraction
+        match written.Kind with
+        | SqlExprKind.ArrayLiteral items -> items |> List.collect itemsOf |> List.map one, true
+        | _ -> [ one written ], false
+
+    /// How many values an aggregate gives at most, written as a literal.
+    and private most (binder: SqlBinder) (name: string) (written: SqlExpr) : int =
+        match (bind binder written).Expr with
+        | ScalarExpr.Literal(LiteralValue.Int32 n) when n > 0 && n < 1_000_000 -> n
+        | _ -> fail binder written.Span $"{name}() takes how many values to give as a whole number from 1 to 999999, written as a literal" None
+
+    /// An aggregate over its (input) arguments: its IR expression and SQL type. `framed`: over the rows of a frame, whose list is in the window's order.
+    and private aggregate (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) (framed: bool) : SqlValue =
         let distinct = call.Distinct
         let single () =
             match call.Arguments with
@@ -922,7 +985,17 @@ module internal SqlExpressions =
         /// g.Where(p).Select(v).Distinct().OrderBy(k): each step over the rows the steps before it left, a key written
         /// under the same steps as the value).
         let listOf (v: SqlValue) (kept: ScalarExpr option) : ScalarExpr =
-            if kept.IsNone && not distinct && orders.IsEmpty then ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false)
+            let t = LogicalType.ListOf v.Type
+            if framed then
+                let values = match kept with Some condition -> ScalarExpr.Function(ScalarFunction.Filter, [ v.Expr; condition ], v.Type) | None -> v.Expr
+                let list = ScalarExpr.Aggregation(AggKind.List, Some values, false)
+                let list = if distinct then ScalarExpr.Function(ScalarFunction.ListUnique, [ list ], t) else list
+                match orders with
+                | [] -> list
+                | [ (order, _), _ ] when order.Expr = v.Expr && order.NullsLast = order.Descending -> ScalarExpr.Function(ScalarFunction.ListSort, [ list; lit (LiteralValue.Bool order.Descending) ], t)
+                | (_, item) :: _ ->
+                    fail binder item.Span $"ORDER BY inside {name}() is, beside an order of its window, by its argument alone, NULL the smallest" (Some $"Write the order inside the call, over the whole partition: {name}(... ORDER BY ...) OVER (PARTITION BY ...).")
+            elif kept.IsNone && not distinct && orders.IsEmpty then ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false)
             else
                 if distinct then
                     match orders |> List.tryFind (fun ((order, _), _) -> order.Expr <> v.Expr) with
@@ -938,11 +1011,41 @@ module internal SqlExpressions =
                 let values = rows v.Expr v.Type
                 let values = if orders.IsEmpty then values else ScalarExpr.SortBy(values, orders |> List.map (fun ((order, key), _) -> { order with Expr = rows order.Expr key.Type }))
                 ScalarExpr.Function(ScalarFunction.Implode, [ values; lit (LiteralValue.Bool true) ], LogicalType.ListOf v.Type)
+        /// The `n` first values in an order, of the rows that have what is asked for, as a list; NULL where there are none.
+        let firstOf (n: int) (v: SqlValue) (has: ScalarExpr option) (order: (SortOrder * LogicalType)) =
+            let t = LogicalType.ListOf v.Type
+            let rows (x: ScalarExpr) (t: LogicalType) = match has with Some has -> ScalarExpr.Function(ScalarFunction.Filter, [ x; has ], t) | None -> x
+            let once (x: ScalarExpr) (t: LogicalType) =
+                if distinct then ScalarExpr.Function(ScalarFunction.Filter, [ rows x t; ScalarExpr.Function(ScalarFunction.IsFirstDistinct, [ rows v.Expr v.Type ], LogicalTypes.Boolean) ], t) else rows x t
+            let by, keyType = order
+            let ordered = ScalarExpr.SortBy(once v.Expr v.Type, [ { by with Expr = once by.Expr keyType } ])
+            let listed = ScalarExpr.Function(ScalarFunction.Implode, [ ScalarExpr.Slice(ordered, 0L, uint32 n); lit (LiteralValue.Bool true) ], t)
+            let counted =
+                match has with
+                | Some has -> ScalarExpr.Aggregation(AggKind.Count, Some(ScalarExpr.Conditional(has, lit (LiteralValue.Int32 1), lit (LiteralValue.Null LogicalTypes.Int32))), false)
+                | None -> ScalarExpr.Aggregation(AggKind.Len, None, false)
+            value (ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, asBigint counted, lit (LiteralValue.Int64 0L)), lit (LiteralValue.Null t), listed)) t
         let kept () = call.Filter |> Option.map (fun c -> (expectBoolean binder c.Span "A FILTER condition" (bind binder c)).Expr)
         /// Whether the group has no value that is not NULL among the rows a condition holds for.
         let noValues (v: SqlValue) (kept: ScalarExpr option) =
             let counted = match kept with Some condition -> ScalarExpr.Conditional(condition, v.Expr, lit (LiteralValue.Null v.Type)) | None -> v.Expr
             ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), lit (LiteralValue.Int64 0L))
+        /// One value for each fraction: a list of them where they were written as one, NULL over no values.
+        let forEach (written: SqlExpr) (of': SqlValue) (t: LogicalType) (one: float -> ScalarExpr) =
+            match fractions binder name written with
+            | fractions, true ->
+                let listed = LogicalType.ListOf t
+                value (ScalarExpr.Conditional(noValues of' None, lit (LiteralValue.Null listed), (listValue (fractions |> List.map one) t).Expr)) listed
+            | fractions, false -> value (one fractions.Head) t
+        let discrete (v: SqlValue) (fraction: float) =
+            ScalarExpr.Cast(agg (AggKind.Quantile(fraction, QuantileMethod.Equiprobable)) v.Expr, v.Type, false)
+        /// A statistic of the values as doubles.
+        let measured (measure: NumberMeasure) =
+            let v = single ()
+            if SqlTypes.isNull v.Type then nullOf LogicalTypes.Float64
+            else
+                expectNumeric binder span $"{name}()" v
+                value (agg (AggKind.Numbers measure) (ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false))) LogicalTypes.Float64
         match name with
         | "count" when call.Star -> value (asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false))) LogicalTypes.Int64
         | "approx_count_distinct" when call.Star -> fail binder span "approx_count_distinct(*) is not an aggregate; only count(*) is" None
@@ -966,6 +1069,8 @@ module internal SqlExpressions =
             | SqlTypeClass.Integer(64, false) ->
                 let t = SqlTypes.decimal (30, 0)
                 value (agg AggKind.SumOrNull (ScalarExpr.Cast(v.Expr, t, false))) t
+            // (Of booleans: how many are true.)
+            | SqlTypeClass.Boolean
             | SqlTypeClass.Integer _ -> value (agg AggKind.SumOrNull (ScalarExpr.Cast(v.Expr, LogicalTypes.Int64, false))) LogicalTypes.Int64
             | SqlTypeClass.Decimal(p, s) ->
                 let t = SqlTypes.decimal (min SqlTypes.maxPrecision (p + 10), s)
@@ -982,6 +1087,34 @@ module internal SqlExpressions =
             | SqlTypeClass.Floating _ -> value (agg AggKind.Mean (ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false))) LogicalTypes.Float64
             | SqlTypeClass.Null -> nullOf LogicalTypes.Float64
             | _ -> fail binder span $"avg() needs numbers, not {SqlTypes.display v.Type}" None
+        | "decimal_average" ->
+            let v = single ()
+            match SqlTypes.classify v.Type with
+            | SqlTypeClass.Decimal(p, s) ->
+                let total = agg AggKind.SumOrNull (ScalarExpr.Cast(v.Expr, SqlTypes.decimal (SqlTypes.maxPrecision, s), false))
+                SqlAggregateParts.exactMean (p, s) total (ScalarExpr.Aggregation(AggKind.Count, Some v.Expr, distinct))
+            | _ -> fail binder span $"decimal_average() is of a DECIMAL, not {SqlTypes.display v.Type}" (Some "Write avg(...), or CAST(... AS DECIMAL(18, 2)).")
+        | "fsum" -> measured NumberMeasure.CarefulSum
+        | "favg" -> measured NumberMeasure.CarefulMean
+        | "product" -> measured NumberMeasure.Product
+        | "skewness" -> measured NumberMeasure.Skewness
+        | "kurtosis" -> measured NumberMeasure.Kurtosis
+        | "kurtosis_pop" -> measured NumberMeasure.PopulationKurtosis
+        | "min"
+        | "max" when call.Arguments.Length = 2 ->
+            // The n least (greatest) values that are not NULL, as a list.
+            let v, n = bind binder call.Arguments.[0], most binder name call.Arguments.[1]
+            if SqlTypes.isNull v.Type then nullOf LogicalTypes.Null
+            else
+                expectOrdered binder call.Arguments.[0].Span $"{name}()" v.Type
+                let has = ScalarExpr.Unary(UnaryOp.IsNotNull, v.Expr)
+                if not framed then firstOf n v (Some has) ({ Expr = v.Expr; Descending = (name = "max"); NullsLast = false }, v.Type)
+                else
+                    let t = LogicalType.ListOf v.Type
+                    let fn (f: ScalarFunction) (args: ScalarExpr list) = ScalarExpr.Function(f, args, t)
+                    let list = ScalarExpr.Aggregation(AggKind.List, Some(ScalarExpr.Function(ScalarFunction.Filter, [ v.Expr; has ], v.Type)), false)
+                    let sorted = fn ScalarFunction.ListSort [ (if distinct then fn ScalarFunction.ListUnique [ list ] else list); lit (LiteralValue.Bool((name = "max"))) ]
+                    value (ScalarExpr.Conditional(noValues v None, lit (LiteralValue.Null t), fn ScalarFunction.ListSlice [ sorted; lit (LiteralValue.Int64 0L); lit (LiteralValue.Int64(int64 n)) ])) t
         | "min"
         | "max" ->
             let v = single ()
@@ -1000,23 +1133,109 @@ module internal SqlExpressions =
         | "quantile_disc" ->
             // The value at a fraction of the way through the ordered values: between two of them, a DOUBLE (cont), or
             // the first whose share of the values reaches the fraction, a value of the argument's type (disc).
-            let v, fraction =
+            let v, written =
                 match call.Arguments with
-                | [ a; f ] ->
-                    let fraction =
-                        match (bind binder f).Expr with
-                        | ScalarExpr.Literal(LiteralValue.Float64 x) -> x
-                        | ScalarExpr.Literal(LiteralValue.Int32 n) -> float n
-                        | ScalarExpr.Literal(LiteralValue.Decimal d)
-                        | ScalarExpr.Cast(ScalarExpr.Literal(LiteralValue.Decimal d), _, _) -> float d
-                        | _ -> fail binder f.Span $"The fraction of {name}() must be a number written as a literal" None
-                    if not (fraction >= 0.0 && fraction <= 1.0) then fail binder f.Span $"The fraction of {name}() is between 0 and 1" None
-                    bind binder a, fraction
+                | [ a; f ] -> bind binder a, f
                 | args -> fail binder span $"{name}() takes a value and a fraction, not {args.Length} argument(s)" None
             expectNumeric binder span $"{name}()" v
             if name = "quantile_cont" then
-                value (agg (AggKind.Quantile(fraction, QuantileMethod.Linear)) (ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false))) LogicalTypes.Float64
-            else value (ScalarExpr.Cast(agg (AggKind.Quantile(fraction, QuantileMethod.Equiprobable)) v.Expr, v.Type, false)) v.Type
+                let numbers = ScalarExpr.Cast(v.Expr, LogicalTypes.Float64, false)
+                forEach written v LogicalTypes.Float64 (fun fraction -> agg (AggKind.Quantile(fraction, QuantileMethod.Linear)) numbers)
+            else forEach written v v.Type (discrete v)
+        | "approx_quantile" ->
+            // Exact: the value a fraction of the way through the finite ones in order, between two of them, as one of the argument's type (a half to the even neighbour).
+            match call.Arguments with
+            | [ a; f ] ->
+                let v = bind binder a
+                match SqlAggregateParts.onLine v with
+                | Some(numbers, back) ->
+                    let finite = ScalarExpr.Binary(BinaryOp.Lt, ScalarExpr.Unary(UnaryOp.Abs, numbers), lit (LiteralValue.Float64 Double.PositiveInfinity))
+                    let numbers = if (SqlTypes.classify v.Type).IsFloating then ScalarExpr.Conditional(finite, numbers, lit (LiteralValue.Null LogicalTypes.Float64)) else numbers
+                    forEach f (value numbers LogicalTypes.Float64) v.Type (fun fraction ->
+                        back RoundMode.HalfToEven (agg (AggKind.Quantile(fraction, QuantileMethod.Linear)) numbers))
+                | None when SqlTypes.isNull v.Type -> nullOf LogicalTypes.Null
+                | None -> fail binder a.Span $"approx_quantile() needs numbers, dates or times, not {SqlTypes.display v.Type}" None
+            | args -> fail binder span $"approx_quantile() takes a value and a fraction, not {args.Length} argument(s)" None
+        | "reservoir_quantile" ->
+            // Exact: one of the values, as quantile_disc(). How many a sample would have is looked at, and says nothing.
+            let v, written =
+                match call.Arguments with
+                | [ a ] -> bind binder a, { Kind = SqlExprKind.Literal(SqlLiteral.Decimal "0.5"); Span = span }
+                | [ a; f ] -> bind binder a, f
+                | [ a; f; size ] ->
+                    most binder name size |> ignore
+                    bind binder a, f
+                | args -> fail binder span $"reservoir_quantile() takes a value, a fraction and the size of a sample, not {args.Length} argument(s)" None
+            expectNumeric binder span "reservoir_quantile()" v
+            forEach written v v.Type (discrete v)
+        | "mad" ->
+            // The median of the distances from the median: a DOUBLE, of dates and timestamps an INTERVAL.
+            let v = single ()
+            let deviation (numbers: ScalarExpr) = agg AggKind.MedianDeviation numbers
+            match SqlTypes.classify v.Type, SqlAggregateParts.onLine v with
+            | SqlTypeClass.Null, _ -> nullOf LogicalTypes.Float64
+            | (SqlTypeClass.Date | SqlTypeClass.Timestamp | SqlTypeClass.Time), Some(numbers, _) ->
+                let by (n: float) = ScalarExpr.Binary(BinaryOp.Multiply, deviation numbers, lit (LiteralValue.Float64 n))
+                let micros = if v.Type = LogicalTypes.Date then by 86_400_000_000.0 elif (SqlTypes.classify v.Type).IsTime then by 0.001 else deviation numbers
+                value (ScalarExpr.Cast(ScalarExpr.Cast(micros, LogicalTypes.Int64, false), LogicalTypes.Duration, false)) LogicalTypes.Duration
+            | _, Some(numbers, _) -> value (deviation numbers) LogicalTypes.Float64
+            | _ -> fail binder span $"mad() needs numbers, dates or times, not {SqlTypes.display v.Type}" None
+        | "entropy" ->
+            let v = single ()
+            let zero = lit (LiteralValue.Float64 0.0)
+            if SqlTypes.isNull v.Type then value zero LogicalTypes.Float64
+            else value (ScalarExpr.Coalesce [ agg (AggKind.Counts CountMeasure.Entropy) v.Expr; zero ]) LogicalTypes.Float64
+        | "approx_top_k" ->
+            // Exact: the values that come most often, of those as often the one whose first row comes first.
+            match call.Arguments with
+            | [ a; k ] ->
+                let v, k = bind binder a, most binder name k
+                if SqlTypes.isNull v.Type then fail binder span "approx_top_k() of NULL has no item type" (Some "Give it one: CAST(NULL AS INTEGER).")
+                let t = LogicalType.ListOf v.Type
+                value (agg (AggKind.Counts(CountMeasure.MostFrequent k)) v.Expr) t
+            | args -> fail binder span $"approx_top_k() takes a value and how many to give, not {args.Length} argument(s)" None
+        | "histogram"
+        | "histogram_exact" ->
+            // How often each value comes, as a map in the order of the values; with bounds how many lie up to each one and above the one before it (exact: on it), and behind them, by the
+            // greatest value of the type, how many lie elsewhere, if any do.
+            let counts (v: SqlValue) =
+                match SqlTypes.mapOf v.Type LogicalTypes.UInt64 with
+                | Some t when not (SqlTypes.isNull v.Type) -> agg (AggKind.Counts CountMeasure.Histogram) v.Expr, t
+                | _ -> fail binder span $"{name}() of values of type {SqlTypes.display v.Type} is not supported" None
+            match call.Arguments with
+            | [ a ] when name = "histogram" ->
+                let counts, t = counts (bind binder a)
+                value counts t
+            | [ a; bounds ] ->
+                let items =
+                    match bounds.Kind with
+                    | SqlExprKind.ArrayLiteral items
+                    | SqlExprKind.Cast({ Kind = SqlExprKind.ArrayLiteral items }, _, _) -> items |> List.collect itemsOf
+                    | _ -> fail binder bounds.Span $"The bounds of {name}() are a list written out" (Some $"Write {name}(x, [10, 20, 30]).")
+                let bound = bind binder a :: (items |> List.map (bind binder))
+                let spans = a.Span :: (items |> List.map _.Span)
+                let all, t = unifyAll binder spans "count by bounds" bound
+                let all, t =
+                    if not (SqlTypes.classify t).IsDecimal then all, t
+                    else List.map2 (fun span v -> convert binder span v LogicalTypes.Float64) spans all, LogicalTypes.Float64
+                let above =
+                    match SqlAggregateParts.aboveAll t with
+                    | Some above -> above
+                    | None -> fail binder span $"{name}() with bounds is not supported for values of type {SqlTypes.display t}" None
+                let x, ordered = all.Head.Expr, SqlAggregateParts.orderedBounds binder bounds.Span name all.Tail |> List.map (fun b -> ScalarExpr.Cast(b, t, true))
+                // The bound each value is counted for, looked for from the middle on.
+                let rec place (bounds: ScalarExpr list) (behind: ScalarExpr) =
+                    match bounds with
+                    | [] -> behind
+                    | _ ->
+                        let below, rest = bounds |> List.splitAt (bounds.Length / 2)
+                        let isIn = ScalarExpr.Binary((if name = "histogram" then BinaryOp.LtEq else BinaryOp.Eq), x, rest.Head)
+                        if name = "histogram" then ScalarExpr.Conditional(isIn, place below rest.Head, place rest.Tail behind)
+                        else ScalarExpr.Conditional(isIn, rest.Head, ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, x, rest.Head), place below behind, place rest.Tail behind))
+                let placed = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, x), lit (LiteralValue.Null t), place ordered above)
+                let counts, mapType = counts (value placed t)
+                value (SqlAggregateParts.withEveryBound counts mapType ordered above) mapType
+            | args -> fail binder span $"{name}() takes a value and a list of bounds, not {args.Length} argument(s)" None
         | "bool_and"
         | "bool_or"
         | "every" ->
@@ -1084,7 +1303,7 @@ module internal SqlExpressions =
                 | (_, item) :: _ -> fail binder item.Span "mode() is ordered by its own values alone: of several that come as often it is the first in that order" (Some "Write mode(x), mode(x ORDER BY x DESC) or mode() WITHIN GROUP (ORDER BY x).")
             if SqlTypes.isNull v.Type then nullOf LogicalTypes.Null
             // (Each value once: the least or the greatest of them, of values of any type.)
-            elif distinct then value (ScalarExpr.Function(ScalarFunction.ListMode greatest, [ agg AggKind.List v.Expr ], v.Type)) v.Type
+            elif distinct && not framed then value (ScalarExpr.Function(ScalarFunction.ListMode greatest, [ agg AggKind.List v.Expr ], v.Type)) v.Type
             else value (agg (AggKind.Mode greatest) v.Expr) v.Type
         | "any_value" ->
             // A value of the group that is not null: its first, in the order written inside the call where there is one.
@@ -1150,19 +1369,36 @@ module internal SqlExpressions =
         | "arg_min"
         | "min_by"
         | "arg_max"
-        | "max_by" ->
+        | "max_by"
+        | "arg_min_null"
+        | "arg_max_null"
+        | "arg_min_nulls_last"
+        | "arg_max_nulls_last" ->
             // The value of the row whose key is the least (the greatest), of the first such row: rows without a key or
             // without a value are passed over (DuckDB's rule); none left: NULL. A NaN key is the greatest.
+            // With `_null` the row's value may be NULL, with `_nulls_last` its key too, which comes behind every other. With a number the values of so many rows, as a list.
             if distinct then fail binder span $"{name}(DISTINCT ...) is not supported" None
             match call.Arguments with
-            | [ x; k ] ->
+            | x :: k :: ([] | [ _ ] as n) ->
                 let v = bind binder x
                 let key = bind binder k
-                let has = ScalarExpr.Unary(UnaryOp.IsNotNull, key.Expr)
-                let kept (e: ScalarExpr) (t: LogicalType) = ScalarExpr.Function(ScalarFunction.Filter, [ e; has ], t)
-                let ordered = ScalarExpr.SortBy(kept v.Expr v.Type, [ { Expr = kept key.Expr key.Type; Descending = (name = "arg_max" || name = "max_by"); NullsLast = false } ])
-                value (ScalarExpr.Aggregation(AggKind.FirstNonNull, Some ordered, false)) v.Type
-            | args -> fail binder span $"{name}() takes two arguments (a value and the key to choose its row by), not {args.Length}" None
+                let hasValue (v: SqlValue) = ScalarExpr.Unary(UnaryOp.IsNotNull, v.Expr)
+                let both (a: ScalarExpr option) (b: ScalarExpr) = match a with Some a -> Some(ScalarExpr.Binary(BinaryOp.And, a, b)) | None -> Some b
+                let takesNulls, takesNullKeys = name.EndsWith "_null", name.EndsWith "_nulls_last"
+                // (The rows a FILTER leaves, where it did not make the others' values NULL.)
+                let has = if takesNullKeys then kept () else both (kept ()) (hasValue key)
+                let order = { Expr = key.Expr; Descending = (name.StartsWith "arg_max" || name = "max_by"); NullsLast = takesNullKeys }
+                match n with
+                | [ n ] ->
+                    if takesNulls then fail binder n.Span $"{name}() gives one value" (Some $"Write {name}s_last(value, key, n).")
+                    if framed then fail binder span $"{name}() of several rows over the rows up to each row, or over a frame, is not supported" (Some "Leave ORDER BY out of OVER: the value is that of the whole partition.")
+                    expectOrdered binder k.Span $"{name}()" key.Type
+                    firstOf (most binder name n) v (if takesNullKeys then has else both has (hasValue v)) (order, key.Type)
+                | _ ->
+                let kept (e: ScalarExpr) (t: LogicalType) = match has with Some has -> ScalarExpr.Function(ScalarFunction.Filter, [ e; has ], t) | None -> e
+                let ordered = ScalarExpr.SortBy(kept v.Expr v.Type, [ { order with Expr = kept key.Expr key.Type } ])
+                value (ScalarExpr.Aggregation((if takesNulls || takesNullKeys then AggKind.First else AggKind.FirstNonNull), Some ordered, false)) v.Type
+            | args -> fail binder span $"{name}() takes two arguments (a value and the key to choose its row by), or three (how many rows), not {args.Length}" None
         | "count_if" ->
             if distinct then fail binder span "count_if(DISTINCT ...) is not supported" (Some "Write bool_or(...) to know whether a condition holds on some row.")
             let v = expectBoolean binder span "The argument of count_if()" (single ())
@@ -1383,6 +1619,19 @@ module internal SqlExpressions =
                     let outside = ScalarExpr.Unary(UnaryOp.IsNull, moved ScalarFunction.Shift (ScalarExpr.Unary(UnaryOp.IsNull, x.Expr)))
                     windowed sorts WindowFrame.Partition (ScalarExpr.Conditional(outside, d.Expr, moved ScalarFunction.Shift x.Expr))
             value result t
+        elif name = "fill" then
+            if call.IgnoreNulls then fail binder span "fill() takes the values that are not NULL anyway" (Some "Leave out IGNORE NULLS.")
+            match call.Arguments, orders with
+            | [ a ], [ _, key ] ->
+                let x = bind inWindow a
+                match SqlAggregateParts.onLine x, SqlAggregateParts.onLine key with
+                | Some(y, back), Some(place, _) ->
+                    let at (offset: int) (e: ScalarExpr) = windowed sorts WindowFrame.Partition (ScalarExpr.Function(ScalarFunction.ShiftNonNull, [ e; lit (LiteralValue.Int64(int64 offset)) ], LogicalType.Unknown))
+                    value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNotNull, x.Expr), x.Expr, back RoundMode.ToZero (SqlAggregateParts.onLineThrough at place y))) x.Type
+                | None, _ -> fail binder a.Span $"fill() takes numbers, dates or times, not {SqlTypes.display x.Type}" None
+                | _ -> fail binder window.OrderBy.Head.Expr.Span $"fill() goes by a number, a date or a time, not by {SqlTypes.display key.Type}" None
+            | [ _ ], _ -> fail binder span "fill() needs one ORDER BY key in its window, by which the missing values lie between the others" None
+            | args, _ -> fail binder span $"fill() takes one argument, not {args.Length}" None
         elif name = "first_value" || name = "last_value" then
             let x =
                 match call.Arguments with
@@ -1427,20 +1676,10 @@ module internal SqlExpressions =
             // in an aggregating query (`avg(sum(x)) OVER ()` averages the groups' sums).
             let frame = frameOf binder window orders
             let whole = (frame = WindowFrame.Partition)
-            // A list, joined texts and the value of the row of a key are made of the partition's rows as of a group's.
-            let ofRows = listNames.Contains name || name = "mode" || name = "arg_min" || name = "arg_max" || name = "min_by" || name = "max_by"
-            let inside = Some $"Write the order inside the call, over the whole partition: {name}(... ORDER BY ...) OVER (PARTITION BY ...)."
-            if ofRows && not whole then fail binder span $"{name}() over the rows up to each row, or over a frame, is not supported" (if listNames.Contains name then inside else Some "Leave ORDER BY out of OVER: the value is that of the whole partition.")
-            match call.OrderBy with
-            | first :: _ when not whole -> fail binder first.Span $"ORDER BY inside {name}() is not supported beside an order of its window" inside
-            | _ -> ()
             let ofARow = (name = "first" || name = "last")
-            match call.Filter with
-            | Some condition when ofARow && not whole -> fail binder condition.Span $"FILTER of {name}() over the rows up to each row, or over a frame, is not supported" (Some $"Use {name}_value(...) IGNORE NULLS over CASE WHEN ... THEN ... END, which passes over the values that are NULL too.")
-            | _ -> ()
             // Over the whole partition the window's order is that of the rows the call reads, behind its own.
             let call = if whole && (listNames.Contains name || ofARow) then { call with OrderBy = call.OrderBy @ window.OrderBy } else call
-            let over = aggregate inWindow span name call
+            let over = aggregate inWindow span name call (not whole)
             // Over the whole partition an aggregate reads no order.
             value (windowed (if frame = WindowFrame.Partition then [] else sorts) frame over.Expr) over.Type
         else fail binder span $"{name}() is not a window function" None

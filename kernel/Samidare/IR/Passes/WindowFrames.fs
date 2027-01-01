@@ -94,6 +94,9 @@ module internal WindowFrames =
                     | ScalarExpr.Function(f, _, _) when ScalarExprOps.isFrameFunction f -> Some("() reads the whole partition: its window has no frame", None)
                     | ScalarExpr.Window _
                     | ScalarExpr.SortBy _ -> Some("() over a frame, beside a window of its own, is not supported", None)
+                    | ScalarExpr.Aggregation((AggKind.List | AggKind.Mode _ | AggKind.Numbers _ | AggKind.MedianDeviation | AggKind.Counts _), _, _)
+                    | ScalarExpr.Aggregation(_, Some(ScalarExpr.SortBy _ | ScalarExpr.Function(ScalarFunction.Filter, _, _)), _) ->
+                        Some("() over the rows up to each row, or over a frame, is not supported", Some "Leave ORDER BY out of OVER: the value is that of the whole partition.")
                     | ScalarExpr.Aggregation(kind, _, distinct) ->
                         match unit, start, finish with
                         | _, Some _, Some _ when distinct -> Some("(DISTINCT ...) over a frame is not supported", None)
