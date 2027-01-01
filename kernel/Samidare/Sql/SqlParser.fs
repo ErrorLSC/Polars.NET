@@ -2438,12 +2438,23 @@ module internal SqlParser =
 
         member this.GivesRows() = this.Tells() || this.StartsQuery 0
 
+        /// `SELECT * FROM source`.
+        member this.AllOf(source: SqlTableRef) : SqlQuery =
+            let span = source.Span
+            let all = { Distinct = false; DistinctOn = []; Items = [ SqlSelectItem.Wildcard(None, SqlStarChanges.None, span) ]; From = [ source ]; Where = None; GroupBy = []; Having = None; Windows = []; Qualify = None; Span = span }
+            { With = []; Recursive = false; Body = SqlQueryBody.Select all; OrderBy = []; Limit = None; Ties = false; Offset = None; Span = span }
+
         member this.Show() : SqlStatement =
             this.ExpectWord("SHOW", "")
             if this.AcceptWord "TABLES" then SqlStatement.ShowTables(if this.AcceptWord "FROM" then Some(this.Name "of a catalog after FROM") else None)
+            elif this.AcceptWord "TBLPROPERTIES" then
+                let name = this.Name "of a table"
+                this.ReadsTable name
+                let key = if this.IsSymbol "(" then Some(this.Parenthesized this.PropertyName) else None
+                SqlStatement.ShowProperties(name, key, this.AllOf(SqlTableRef.Table(name, None, SqlNameText.span name)))
             elif this.IsWord "CREATE" || this.AtName() && this.PeekAt(1).Kind <> SqlTokenKind.Word then
-                this.Fail("SHOW lists the tables and views alone", this.Peek.Span, "SHOW TABLES names them, SHOW TABLES FROM c those of a catalog that was added, DESCRIBE t gives the columns of one.")
-            else this.Expected("TABLES", "after SHOW")
+                this.Fail("SHOW lists the tables and views alone", this.Peek.Span, "SHOW TABLES names them, SHOW TABLES FROM c those of a catalog that was added, SHOW TBLPROPERTIES c.t has the properties of a table, DESCRIBE t gives the columns of one.")
+            else this.Expected("TABLES or TBLPROPERTIES", "after SHOW")
 
         /// `table`, `'file'`, `read_csv(...)`, or a query.
         member this.DescribeColumns() : SqlStatement =
@@ -2455,8 +2466,7 @@ module internal SqlParser =
                 let source = this.TableAlone()
                 let span = source.Span
                 let table = match source with SqlTableRef.Table(name, None, _) -> Some name | _ -> None
-                let all = { Distinct = false; DistinctOn = []; Items = [ SqlSelectItem.Wildcard(None, SqlStarChanges.None, span) ]; From = [ source ]; Where = None; GroupBy = []; Having = None; Windows = []; Qualify = None; Span = span }
-                SqlStatement.Describe(table, { With = []; Recursive = false; Body = SqlQueryBody.Select all; OrderBy = []; Limit = None; Ties = false; Offset = None; Span = span })
+                SqlStatement.Describe(table, this.AllOf source)
 
         member this.Explain() : SqlStatement =
             this.ExpectWord("EXPLAIN", "")

@@ -598,6 +598,8 @@ type internal SqlStatement =
     | ShowTables of from: SqlName option
     /// `DESCRIBE table | query`: the columns of a query's rows; `table`: the name alone, where one is described.
     | Describe of table: SqlName option * SqlQuery
+    /// `SHOW TBLPROPERTIES table [('key')]`; the query reads the table.
+    | ShowProperties of table: SqlName * key: SqlIdentifier option * SqlQuery
     /// `EXPLAIN statement`, which is not run.
     | Explain of SqlStatement * SqlSpan
     | Copy of SqlCopy
@@ -635,6 +637,7 @@ type internal SqlStatement =
         | Query _
         | ShowTables _
         | Describe _
+        | ShowProperties _
         | Explain _ -> true
         | _ -> false
 

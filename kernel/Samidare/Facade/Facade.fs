@@ -759,6 +759,7 @@ type internal SqlStatementText(text: string, statement: Kaminari.Samidare.Sql.Sq
     member _.Query =
         match statement with
         | Kaminari.Samidare.Sql.SqlStatement.Query query
+        | Kaminari.Samidare.Sql.SqlStatement.ShowProperties(_, _, query)
         | Kaminari.Samidare.Sql.SqlStatement.Describe(_, query) -> Some query
         | Kaminari.Samidare.Sql.SqlStatement.Copy copy -> Some copy.Query
         | _ -> None
@@ -766,6 +767,7 @@ type internal SqlStatementText(text: string, statement: Kaminari.Samidare.Sql.Sq
     /// The catalog whose tables are shown: `SHOW TABLES FROM lake`.
     member _.ShownFrom = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowTables from -> from | _ -> None)
     member _.Describes = (match statement with Kaminari.Samidare.Sql.SqlStatement.Describe _ -> true | _ -> false)
+    member _.ShowsProperties = (match statement with Kaminari.Samidare.Sql.SqlStatement.ShowProperties _ -> true | _ -> false)
     /// The statement whose plan is asked for.
     member _.Explained =
         match statement with
@@ -899,6 +901,23 @@ type SqlFrontend =
         |> function
             | Some columns -> [| for c in columns -> struct (c.Name, Kaminari.Samidare.Sql.SqlTypes.display c.Type, not c.NotNull, Option.toObj c.DefaultText, Option.toObj c.Comment) |]
             | None -> [| for f in fields -> struct (f.Name, Kaminari.Samidare.Sql.SqlTypes.display f.DataType, f.Nullable, null, null) |]
+
+    /// The properties that SHOW TBLPROPERTIES tells of, each with its value.
+    static member internal Properties(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : struct (string * string) array =
+        SqlFrontend.Table(reading, statement) |> ignore
+        match statement.Statement with
+        | Kaminari.Samidare.Sql.SqlStatement.ShowProperties(name, key, _) ->
+            let shown = Kaminari.Samidare.Sql.SqlNameText.shown name
+            match reading.Catalog.PropertiesOf name, key with
+            | None, _ -> raise (statement.Error(Kaminari.Samidare.Sql.SqlNameText.span name, $"{shown} has no properties", "They are of tables in a lakehouse: SHOW TBLPROPERTIES lake.sales."))
+            | Some all, None -> all
+            | Some all, Some key ->
+                match all |> Array.filter (fun struct (own, _) -> String.Equals(own, key.Text, StringComparison.OrdinalIgnoreCase)) with
+                | [||] ->
+                    let hint = Kaminari.Samidare.Sql.SqlNames.suggest key.Text (all |> Array.map (fun struct (own, _) -> own) |> List.ofArray) |> Option.map (fun near -> $"Did you mean {near}?")
+                    raise (statement.Error(key.Span, $"{shown} has no property {key.Text}", Option.toObj hint))
+                | found -> found
+        | _ -> invalidOp "[Samidare Bug] The statement shows no properties."
 
     /// The rows that a MERGE meets its table with, and with those, read, what it makes of the table (SqlChanges.merged).
     static member internal MergeSource(reading: Kaminari.Samidare.Sql.SqlReading, statement: SqlStatementText) : PlannedTable =

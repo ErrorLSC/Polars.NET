@@ -266,7 +266,18 @@ public sealed class LakehouseWriteTests : IDisposable
         Assert.Equal(1, _catalog.Execute("INSERT INTO lake.t (qty) VALUES (1)"));
         _catalog.Execute("ALTER TABLE lake.t SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true', 'my.owner' = 'you')");
         Assert.Contains("\"my.owner\":\"you\"", Log("t", 4));
+        Query shown = _catalog.Query("SHOW TBLPROPERTIES lake.t"), one = _catalog.Query("SHOW TBLPROPERTIES lake.t ('My.Owner')");
+        Assert.Equal([("my.owner", "you")], one.ToList<(string, string)>());
+        List<(string, string)> all = shown.ToList<(string, string)>();
+        Assert.Contains(("delta.constraints.small", "qty < 100"), all);
+        Assert.Contains(("delta.feature.deletionVectors", "supported"), all);
+        Assert.Contains(("delta.minReaderVersion", "3"), all);
         _catalog.Execute("ALTER TABLE lake.t UNSET TBLPROPERTIES ('my.owner')");
+        // (A query made before tells what there is now.)
+        Assert.Equal(all.Count - 1, shown.ToList<(string, string)>().Count);
+        Assert.Contains("has no property My.Owner", Assert.Throws<SqlException>(() => one.ToList<(string, string)>()).Reason);
+        _catalog.Execute("CREATE TABLE held (a INTEGER)");
+        Assert.Contains("held has no properties", Assert.Throws<SqlException>(() => _catalog.Query("SHOW TBLPROPERTIES held")).Reason);
         Assert.DoesNotContain("my.owner\":", Log("t", 5));
         Assert.Contains("has no property my.owner", Refused("ALTER TABLE lake.t UNSET TBLPROPERTIES ('my.owner')").Reason);
         Assert.Equal(0, _catalog.Execute("ALTER TABLE lake.t UNSET TBLPROPERTIES IF EXISTS ('my.owner')"));

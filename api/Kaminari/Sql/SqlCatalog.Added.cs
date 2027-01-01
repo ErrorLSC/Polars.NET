@@ -63,6 +63,8 @@ public sealed partial class SqlCatalog : ITableCatalog
 
     FSharpOption<FSharpList<SqlTableColumn>>? ITableCatalog.ColumnsOf(FSharpList<SqlIdentifier> name) => _tables.ColumnsOf(name.Tail);
 
+    FSharpOption<(string, string)[]>? ITableCatalog.PropertiesOf(FSharpList<SqlIdentifier> name) => _tables.PropertiesOf(name.Tail);
+
     bool ITableCatalog.Knows(string table) => _tables.Has(table);
 
     // A table of this catalog is a query of this catalog, which follows what becomes of it.

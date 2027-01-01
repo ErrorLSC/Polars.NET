@@ -1,3 +1,4 @@
+using System.Globalization;
 using Kaminari.Inazuma.Lakehouse;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
@@ -59,16 +60,33 @@ public sealed class Lakehouse : ITableCatalog
     // (Of a table that was looked up, as whoever asks has read it.)
     FSharpOption<FSharpList<SqlTableColumn>>? ITableCatalog.ColumnsOf(FSharpList<SqlIdentifier> name)
     {
-        if (DirectoryOf(name, isNew: false) is not { } directory || TableAsk.Latest(_directory.Table(directory)) is not DeltaBatchSource table) return null;
+        if (Read(name) is not { } table) return null;
         try
         {
-            return FSharpOption<FSharpList<SqlTableColumn>>.Some(ListModule.OfArray(new DeltaTarget(directory, table.Snapshot).Columns()));
+            return FSharpOption<FSharpList<SqlTableColumn>>.Some(ListModule.OfArray(table.Columns()));
         }
         catch (DeltaException)
         {
             return null; // a default that is not understood: the table is read all the same
         }
     }
+
+    // (What a reader and a writer must know is told as Spark does, among the properties.)
+    FSharpOption<(string, string)[]>? ITableCatalog.PropertiesOf(FSharpList<SqlIdentifier> name)
+    {
+        if (Read(name)?.Snapshot is not { } table) return null;
+        (string, string)[] all =
+        [
+            .. table.Metadata.Configuration.Select(static p => (p.Key, p.Value)),
+            .. (table.Protocol.ReaderFeatures ?? []).Union(table.Protocol.WriterFeatures ?? []).Select(static f => ("delta.feature." + f, "supported")),
+            ("delta.minReaderVersion", table.Protocol.MinReaderVersion.ToString(CultureInfo.InvariantCulture)),
+            ("delta.minWriterVersion", table.Protocol.MinWriterVersion.ToString(CultureInfo.InvariantCulture)),
+        ];
+        return FSharpOption<(string, string)[]>.Some([.. all.OrderBy(static p => p.Item1, StringComparer.Ordinal)]);
+    }
+
+    private DeltaTarget? Read(FSharpList<SqlIdentifier> name) =>
+        DirectoryOf(name, isNew: false) is { } directory && TableAsk.Latest(_directory.Table(directory)) is DeltaBatchSource table ? new(directory, table.Snapshot) : null;
 
     bool ITableCatalog.Knows(string table) => _directory.Knows(table);
 

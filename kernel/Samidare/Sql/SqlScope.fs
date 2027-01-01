@@ -63,6 +63,8 @@ type internal ITableCatalog =
     abstract ListAsync: name: SqlName * async: bool * cancellationToken: CancellationToken -> ValueTask<struct (string * string) array>
     /// The columns of a table that SQL made, with their defaults; None for another.
     abstract ColumnsOf: name: SqlName -> SqlTableColumn list option
+    /// The properties of a table that was read, in order; None for one that has none to have.
+    abstract PropertiesOf: name: SqlName -> struct (string * string) array option
     /// Whether a table of this name is known of without IO.
     abstract Knows: table: string -> bool
 
@@ -169,6 +171,11 @@ type SqlCatalog() =
         match this.Find name.Head, name.Tail with
         | [ _, SqlTable.Made(columns, _) ], [] -> Some columns
         | [ _, SqlTable.Catalog catalog ], _ :: _ -> catalog.ColumnsOf name
+        | _ -> None
+
+    member internal this.PropertiesOf(name: SqlName) : struct (string * string) array option =
+        match this.Find name.Head, name.Tail with
+        | [ _, SqlTable.Catalog catalog ], _ :: _ -> catalog.PropertiesOf name
         | _ -> None
 
     /// Removes the tables of a name, ignoring case; whether there was one.

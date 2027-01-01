@@ -756,4 +756,5 @@ module internal SqlChanges =
         | SqlStatement.Query _
         | SqlStatement.ShowTables _
         | SqlStatement.Describe _
+        | SqlStatement.ShowProperties _
         | SqlStatement.Explain _ -> failwith "[Samidare Bug] The statement is not one of a table alone."

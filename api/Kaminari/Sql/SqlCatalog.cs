@@ -378,6 +378,7 @@ public sealed partial class SqlCatalog : IDisposable
     {
         if (statement.ShowsTables) return Shown(SqlFrontend.Listed(_tables));
         if (statement.Describes) return Told(["column_name", "column_type", "null", "default", "comment"], [.. SqlFrontend.Described(reading, statement).Select(static c => (string?[])[c.Item1, c.Item2, c.Item3 ? "YES" : "NO", c.Item4, c.Item5])]);
+        if (statement.ShowsProperties) return Told(["key", "value"], [.. SqlFrontend.Properties(reading, statement).Select(static p => (string?[])[p.Item1, p.Item2])]);
         if (statement.Explained?.Value is { } explained) return Told(["plan"], [.. Explained(reading, explained).Split('\n').Select(static line => (string?[])[line])]);
         return SqlFrontend.Table(reading, statement);
     }
