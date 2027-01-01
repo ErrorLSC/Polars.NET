@@ -77,7 +77,7 @@ internal static class ExpireSnapshots
             int branchMinimum = r.MinSnapshotsToKeep ?? minimum;
             int keptHere = 0;
             bool keeping = true;
-            for (Snapshot? s = byId.GetValueOrDefault(r.SnapshotId); s is not null; s = s.ParentSnapshotId is long p ? byId.GetValueOrDefault(p) : null)
+            foreach (Snapshot s in m.Ancestors(byId.GetValueOrDefault(r.SnapshotId)))
             {
                 reached.Add(s.SnapshotId);
                 keeping &= keptHere < branchMinimum || s.TimestampMs >= branchCutoff;

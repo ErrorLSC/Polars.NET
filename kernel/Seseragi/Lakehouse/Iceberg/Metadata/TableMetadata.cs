@@ -129,5 +129,18 @@ internal sealed record TableMetadata
     /// <summary>The snapshot of id <paramref name="snapshotId"/>; null when the table keeps none of that id.</summary>
     public Snapshot? FindSnapshot(long snapshotId) => Snapshots.FirstOrDefault(s => s.SnapshotId == snapshotId);
 
+    /// <summary>
+    /// The snapshot <paramref name="from"/> and its ancestors, newest first, as far as the table keeps them; each once
+    /// (parents that form a circle, which no writer makes, end it).
+    /// </summary>
+    public IEnumerable<Snapshot> Ancestors(Snapshot? from)
+    {
+        if (from is null) yield break;
+        Dictionary<long, Snapshot> left = new(Snapshots.Count);
+        foreach (Snapshot s in Snapshots) left.TryAdd(s.SnapshotId, s);
+        left.Remove(from.SnapshotId);
+        for (Snapshot? s = from; s is not null; s = s.ParentSnapshotId is long p && left.Remove(p, out Snapshot? parent) ? parent : null) yield return s;
+    }
+
     public Snapshot? CurrentSnapshot => CurrentSnapshotId is long id ? FindSnapshot(id) : null;
 }

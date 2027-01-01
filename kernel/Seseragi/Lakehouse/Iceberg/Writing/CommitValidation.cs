@@ -26,11 +26,15 @@ internal static class CommitValidation
         if (change.ConflictsWith is null && change.Required is null && change.MustExist is null && change.ConflictsWithDeletes is null && change.VectorsFor is null) return;
         // The snapshots committed to the change's branch since the base: the branch's snapshot's ancestors after it.
         HashSet<long> newer = [];
-        Snapshot? s = SnapshotProducer.Head(now, change.Branch, name);
-        for (; s is not null && s.SnapshotId != change.BaseSnapshotId; s = s.ParentSnapshotId is long p ? now.FindSnapshot(p) : null)
+        bool descends = false;
+        foreach (Snapshot s in now.Ancestors(SnapshotProducer.Head(now, change.Branch, name)))
+        {
+            descends = s.SnapshotId == change.BaseSnapshotId;
+            if (descends) break;
             newer.Add(s.SnapshotId);
+        }
         // The branch was pointed at a snapshot that does not descend from the one the change read: what changed is not known.
-        if (s is null && change.BaseSnapshotId is long based && now.FindSnapshot(based) is not null)
+        if (!descends && change.BaseSnapshotId is long based && now.FindSnapshot(based) is not null)
             throw new IcebergCommitConflictException($"The branch '{change.Branch}' of the table {name} was moved to a snapshot that does not descend from the one this change read.");
         if (newer.Count == 0) return;
         if (change.MustExist is { Count: > 0 } mustExist)

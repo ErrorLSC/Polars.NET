@@ -35,7 +35,7 @@ internal static class Wap
     {
         if (Holding(m, wapId) is not { } holding) return;
         // Published: a copy names it, or main reached the staged snapshot itself (a fast-forward).
-        HashSet<long> main = [.. CherryPick.Ancestors(m, m.CurrentSnapshot).Select(static s => s.SnapshotId)];
+        HashSet<long> main = [.. m.Ancestors(m.CurrentSnapshot).Select(static s => s.SnapshotId)];
         bool published = m.Snapshots.Any(s => PublishedId(s) == wapId || (StagedId(s) == wapId && main.Contains(s.SnapshotId)));
         throw new IcebergException($"The snapshot {holding.SnapshotId} of the table {name} has the write-audit-publish id '{wapId}' already "
                                    + $"({(published ? "published" : "staged")}): stage this write under another id.");
@@ -125,7 +125,7 @@ internal static class CherryPick
     {
         long id = picked.SnapshotId;
         Snapshot? current = m.CurrentSnapshot;
-        List<Snapshot> history = Ancestors(m, current);
+        List<Snapshot> history = [.. m.Ancestors(current)];
         if (history.Any(s => s.SnapshotId == id))
             throw new IcebergException($"The snapshot {id} is in the history of main already (the table {name}'s current snapshot or one of its "
                                        + "ancestors): there is nothing to cherry-pick.");
@@ -156,15 +156,6 @@ internal static class CherryPick
         return new Pick(fastForward, replaces);
 
         static string Text(long? id) => id?.ToString(CultureInfo.InvariantCulture) ?? "(none)";
-    }
-
-    /// <summary>The snapshot <paramref name="from"/> and its ancestors, newest first, as far as the table keeps them.</summary>
-    internal static List<Snapshot> Ancestors(TableMetadata m, Snapshot? from)
-    {
-        List<Snapshot> found = [];
-        for (Snapshot? s = from; s is not null && found.Count <= m.Snapshots.Count; s = s.ParentSnapshotId is long p ? m.FindSnapshot(p) : null)
-            found.Add(s);
-        return found;
     }
 
     /// <summary>
@@ -208,7 +199,7 @@ internal static class CherryPick
     private static async ValueTask CheckReplacedAsync(IWritableFileSystem files, TableLocations locations, TableMetadata m, Snapshot picked,
         HashSet<(int, string)> replaced, string name, bool async, CancellationToken cancellationToken)
     {
-        foreach (Snapshot s in Ancestors(m, m.CurrentSnapshot))
+        foreach (Snapshot s in m.Ancestors(m.CurrentSnapshot))
         {
             if (s.SnapshotId == picked.ParentSnapshotId) return;
             (List<ContentFile> added, _) = await OwnDataFilesAsync(files, locations, m, s, async, cancellationToken).ConfigureAwait(false);

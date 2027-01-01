@@ -58,6 +58,14 @@ public sealed class IcebergMaintenanceTests
     }
 
     [Fact]
+    public void Parents_that_form_a_circle_end_a_branchs_ancestors()
+    {
+        TableMetadata m = Table([At(1, 2, 10_000), At(2, 1, 20_000)], [Branch("main", 2)]);
+        Assert.Equal([2, 1], m.Ancestors(m.CurrentSnapshot).Select(static s => s.SnapshotId));
+        Assert.Equal([1], Removed(m, TimeSpan.Zero, 1));
+    }
+
+    [Fact]
     public void A_branchs_own_retention_wins_over_the_call_and_the_table()
     {
         TableMetadata ownMinimum = Table(Line, [Branch("main", 5, min: 2)]);

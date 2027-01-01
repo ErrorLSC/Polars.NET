@@ -159,10 +159,7 @@ public static class IcebergKernelDetail
             new Apache.Arrow.Field("snapshot_id", Apache.Arrow.Types.Int64Type.Default, true),
             new Apache.Arrow.Field("parent_id", Apache.Arrow.Types.Int64Type.Default, true),
             new Apache.Arrow.Field("is_current_ancestor", Apache.Arrow.Types.BooleanType.Default, true)], null);
-        HashSet<long> ancestors = [];
-        for (Snapshot? s = metadata.CurrentSnapshot; s is not null && ancestors.Add(s.SnapshotId); s = s.ParentSnapshotId is long p ? metadata.FindSnapshot(p) : null)
-        {
-        }
+        HashSet<long> ancestors = [.. metadata.Ancestors(metadata.CurrentSnapshot).Select(static s => s.SnapshotId)];
         using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new Apache.Arrow.Types.StructType(schema.FieldsList));
         NativeColumnBuilder[] c = root.Children;
         foreach (SnapshotLogEntry e in metadata.SnapshotLog)

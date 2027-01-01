@@ -134,7 +134,7 @@ internal static partial class TableEditor
             }
             if (r.IsTag) throw Error($"'{branch}' is a tag, not a branch: only a branch is fast-forwarded.");
             if (r.SnapshotId == target.SnapshotId) return;
-            if (!Ancestors(target.SnapshotId).Contains(r.SnapshotId))
+            if (Ancestors(target.SnapshotId).All(s => s.SnapshotId != r.SnapshotId))
                 throw Error($"'{branch}' is not an ancestor of '{to}': it cannot be fast-forwarded (ReplaceBranch moves it to '{to}''s snapshot anyway).");
             _refs[branch] = r with { SnapshotId = target.SnapshotId };
         }
@@ -142,7 +142,7 @@ internal static partial class TableEditor
         private void RollbackTo(long snapshotId)
         {
             Known(snapshotId);
-            if (Main() is not { } main || !Ancestors(main.SnapshotId).Contains(snapshotId))
+            if (Main() is not { } main || Ancestors(main.SnapshotId).All(s => s.SnapshotId != snapshotId))
                 throw Error($"snapshot {snapshotId} is not an ancestor of the current snapshot, so it is not rolled back to (SetCurrentSnapshot makes any snapshot current).");
             SetMain(snapshotId);
         }
@@ -153,9 +153,8 @@ internal static partial class TableEditor
             Snapshot? found = null;
             if (Main() is { } main)
             {
-                foreach (long id in Ancestors(main.SnapshotId))
+                foreach (Snapshot s in Ancestors(main.SnapshotId))
                 {
-                    Snapshot s = Find(id)!;
                     if (s.TimestampMs < timestampMs && s.TimestampMs > (found?.TimestampMs ?? 0)) found = s;
                 }
             }
@@ -194,13 +193,7 @@ internal static partial class TableEditor
             Find(snapshotId) is null ? throw Error($"it keeps no snapshot {snapshotId} (Iceberg.Snapshots lists those it keeps).") : snapshotId;
 
         /// <summary>The snapshot and its ancestors, as far as the table keeps them.</summary>
-        private List<long> Ancestors(long snapshotId)
-        {
-            List<long> ids = [];
-            for (Snapshot? s = Find(snapshotId); s is not null && ids.Count <= m.Snapshots.Count; s = s.ParentSnapshotId is long p ? Find(p) : null)
-                ids.Add(s.SnapshotId);
-            return ids;
-        }
+        private IEnumerable<Snapshot> Ancestors(long snapshotId) => m.Ancestors(Find(snapshotId));
 
         private void CheckRetention(string name, RefRetention retention, bool tag)
         {

@@ -12,6 +12,7 @@ properties, read from JSON. It knows no other folder of the Iceberg kernel. The 
 | JSON as metadata, or a schema alone | `MetadataParser.Parse`, `MetadataParser.ParseSchema` |
 | A field by its id; the fields down to it, or their dotted path | `IcebergSchema.FindField`; `IcebergSchema.PathTo`, `IcebergSchema.PathOf` |
 | Every field inside a type, with its dotted path | `IcebergType.Descend` |
+| A snapshot with its ancestors | `TableMetadata.Ancestors` |
 | A whole-number property, a bad value refused | `TableProperties.Long`, `TableProperties.Int` |
 | A value as a column's default | `DefaultValues.Json` (read back by `Scan/IcebergDefaults`) |
 | A geometry or geography type to or from GeoArrow | `IcebergGeo` |
