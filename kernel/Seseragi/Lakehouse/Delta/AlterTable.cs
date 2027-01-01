@@ -19,40 +19,7 @@ public static partial class AlterTable
     /// <summary>The operation name recorded in <c>commitInfo</c>, as Spark records it.</summary>
     public const string Operation = "SET TBLPROPERTIES";
 
-    private const string FeaturePrefix = "delta.feature.";
     private const string ConstraintPrefix = Constraints.ConfigurationPrefix;
-    private const string MinReaderVersionKey = "delta.minReaderVersion";
-    private const string MinWriterVersionKey = "delta.minWriterVersion";
-    private const string IgnoreProtocolDefaultsKey = "delta.ignoreProtocolDefaults";
-
-    /// <summary>The table properties Delta defines, by any case, to their canonical spelling.</summary>
-    private static readonly FrozenDictionary<string, string> KnownKeys = ((string[])
-    [
-        TableFeatures.AppendOnlyKey, TableFeatures.EnableDeletionVectorsKey, TableFeatures.ColumnMappingModeKey,
-        SchemaEvolution.MaxColumnIdKey, ChangeFeed.EnableKey, SchemaEvolution.EnableTypeWideningKey,
-        CommitTimeline.InCommitTimestampsKey, CommitTimeline.EnablementVersionKey, CommitTimeline.EnablementTimestampKey,
-        Checkpoints.IntervalKey, Checkpoints.TombstoneRetentionKey, Checkpoints.PolicyKey, LogCleanup.RetentionKey, LogCleanup.EnabledKey, LogCleanup.TruncateHistoryRetentionKey,
-        "delta.checkpointRetentionDuration", "delta.sampleRetentionDuration",
-        CheckpointStatistics.WriteJsonKey, CheckpointStatistics.WriteStructKey, "delta.targetFileSize",
-        "delta.tuneFileSizesForRewrites", FileStatistics.NumIndexedColsKey, FileStatistics.StatsColumnsKey,
-        "delta.isolationLevel", FilePrefixes.RandomizeKey, FilePrefixes.LengthKey, "delta.setTransactionRetentionDuration",
-        "delta.compatibility.symlinkFormatManifest.enabled", "delta.autoOptimize.optimizeWrite", "delta.autoOptimize.autoCompact",
-        RowTracking.EnableKey, RowTracking.SuspendedKey, TableFeatures.RequireCheckpointProtectionBeforeVersionKey, IcebergCompat.EnableV1Key, IcebergCompat.EnableV2Key, IcebergCompat.EnableV3Key, IcebergCompat.EnabledFormatsKey, IcebergCompat.AtomicConversionKey,
-    ]).ToFrozenDictionary(static k => k, StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>Properties that turn a feature on: true brings the feature into the protocol.</summary>
-    private static readonly FrozenDictionary<string, string> EnablingKeys = new Dictionary<string, string>(StringComparer.Ordinal)
-    {
-        [TableFeatures.AppendOnlyKey] = TableFeatures.AppendOnly,
-        [TableFeatures.EnableDeletionVectorsKey] = TableFeatures.DeletionVectors,
-        [ChangeFeed.EnableKey] = TableFeatures.ChangeDataFeed,
-        [SchemaEvolution.EnableTypeWideningKey] = TableFeatures.TypeWidening,
-        [CommitTimeline.InCommitTimestampsKey] = TableFeatures.InCommitTimestamp,
-        [RowTracking.EnableKey] = RowTracking.Feature,
-        [IcebergCompat.EnableV1Key] = IcebergCompat.V1Feature,
-        [IcebergCompat.EnableV2Key] = IcebergCompat.V2Feature,
-        [IcebergCompat.EnableV3Key] = IcebergCompat.V3Feature,
-    }.ToFrozenDictionary(StringComparer.Ordinal);
 
     /// <summary>
     /// The features that <see cref="AddFeatures"/> also turns on, since adding them is asking to use them: the
@@ -118,10 +85,10 @@ public static partial class AlterTable
         bool any = false;
         foreach (var (key, value) in configuration)
         {
-            if (key.StartsWith(FeaturePrefix, StringComparison.OrdinalIgnoreCase)) features.Add(FeatureOf(key, value));
-            else if (key.Equals(MinReaderVersionKey, StringComparison.OrdinalIgnoreCase)) reader = Math.Max(reader ?? 0, Version(key, value, 1, TableFeatures.MaxReaderVersion));
-            else if (key.Equals(MinWriterVersionKey, StringComparison.OrdinalIgnoreCase)) writer = Math.Max(writer ?? 0, Version(key, value, 2, TableFeatures.MaxWriterVersion));
-            else if (!key.Equals(IgnoreProtocolDefaultsKey, StringComparison.OrdinalIgnoreCase))
+            if (key.StartsWith(DeltaProperties.FeaturePrefix, StringComparison.OrdinalIgnoreCase)) features.Add(DeltaProperties.FeatureNamed(key, value));
+            else if (key.Equals(DeltaProperties.MinReaderVersionKey, StringComparison.OrdinalIgnoreCase)) reader = Math.Max(reader ?? 0, DeltaProperties.Version(key, value, 1, TableFeatures.MaxReaderVersion));
+            else if (key.Equals(DeltaProperties.MinWriterVersionKey, StringComparison.OrdinalIgnoreCase)) writer = Math.Max(writer ?? 0, DeltaProperties.Version(key, value, 2, TableFeatures.MaxWriterVersion));
+            else if (!key.Equals(DeltaProperties.IgnoreProtocolDefaultsKey, StringComparison.OrdinalIgnoreCase))
             {
                 kept[key] = value;
                 continue;
@@ -129,30 +96,6 @@ public static partial class AlterTable
             any = true;
         }
         return any ? TableFeatures.Normalized(TableFeatures.WithFeatures(TableFeatures.WithVersions(protocol, reader, writer), features)) : protocol;
-    }
-
-    /// <summary>The feature a <c>delta.feature.&lt;name&gt;</c> property adds; its value must be <c>supported</c>.</summary>
-    private static string FeatureOf(string key, string value) =>
-        value.Equals("supported", StringComparison.OrdinalIgnoreCase) || value.Equals("enabled", StringComparison.OrdinalIgnoreCase)
-            ? FeatureToAdd(key[FeaturePrefix.Length..])
-            : throw new DeltaException($"The property {key} takes 'supported', not '{value}'.");
-
-    private static int Version(string key, string value, int lowest, int highest) =>
-        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int version) && version >= lowest && version <= highest
-            ? version
-            : throw new DeltaException($"The property {key} takes a version from {lowest} to {highest}, not '{value}'.");
-
-    /// <summary>
-    /// The feature a name given to add stands for. Refused: one this kernel does not know, and IcebergCompatV1, which it
-    /// reads and keeps on tables upgraded from it but does not write.
-    /// </summary>
-    private static string FeatureToAdd(string name)
-    {
-        string feature = TableFeatures.SupportedFeatureNamed(name)
-                         ?? throw new DeltaException($"The table feature '{name}' is unknown or not supported by this kernel.");
-        return feature == IcebergCompat.V1Feature
-            ? throw new DeltaException($"The table feature '{name}' (IcebergCompatV1) is not written by this kernel: use {IcebergCompat.V2Feature} or {IcebergCompat.V3Feature}.")
-            : feature;
     }
 
     /// <summary>
@@ -182,8 +125,8 @@ public static partial class AlterTable
         List<KeyValuePair<string, string>> recorded = [];
         foreach (string name in features)
         {
-            string feature = FeatureToAdd(name);
-            recorded.Add(new(FeaturePrefix + feature.ToLowerInvariant(), "supported"));
+            string feature = DeltaProperties.FeatureToAdd(name);
+            recorded.Add(new(DeltaProperties.FeaturePrefix + feature.ToLowerInvariant(), "supported"));
             change.Features.Add(feature);
             if (TurnedOnWhenAdded.TryGetValue(feature, out string? key) && !table.Metadata.Configuration.ContainsKey(key))
                 recorded.Add(new(change.Apply(key, "true", refuseUnknown: true), "true"));
@@ -234,8 +177,8 @@ public static partial class AlterTable
         if (table.ColumnMappingMode == ColumnMappingMode.None) properties.Add(new(TableFeatures.ColumnMappingModeKey, "name"));
         if (current is int old) properties.Add(new($"delta.enableIcebergCompatV{old}", "false"));
         properties.Add(new(TableFeatures.EnableDeletionVectorsKey, "false"));
-        if (table.Protocol.MinWriterVersion < 7) properties.Add(new(MinWriterVersionKey, "7"));
-        if (table.Protocol.MinReaderVersion < 3) properties.Add(new(MinReaderVersionKey, "3"));
+        if (table.Protocol.MinWriterVersion < 7) properties.Add(new(DeltaProperties.MinWriterVersionKey, "7"));
+        if (table.Protocol.MinReaderVersion < 3) properties.Add(new(DeltaProperties.MinReaderVersionKey, "3"));
 
         var change = new Change(table);
         List<KeyValuePair<string, string>> recorded = [];
@@ -292,79 +235,33 @@ public static partial class AlterTable
         /// <summary>Takes in one property; returns the key as recorded in the commit.</summary>
         public string Apply(string key, string value, bool refuseUnknown)
         {
-            if (key.StartsWith(FeaturePrefix, StringComparison.OrdinalIgnoreCase))
+            if (key.StartsWith(DeltaProperties.FeaturePrefix, StringComparison.OrdinalIgnoreCase))
             {
-                Features.Add(FeatureOf(key, value));
+                Features.Add(DeltaProperties.FeatureNamed(key, value));
                 return key.ToLowerInvariant(); // as Spark records it
             }
-            if (key.StartsWith(ConstraintPrefix, StringComparison.OrdinalIgnoreCase))
-                throw new DeltaException(ConstraintPropertyRefused(key));
-            if (key.Equals(MinReaderVersionKey, StringComparison.OrdinalIgnoreCase))
+            if (key.Equals(DeltaProperties.MinReaderVersionKey, StringComparison.OrdinalIgnoreCase))
             {
-                _readerVersion = Math.Max(_readerVersion ?? 0, Version(key, value, 1, TableFeatures.MaxReaderVersion));
-                return MinReaderVersionKey;
+                _readerVersion = Math.Max(_readerVersion ?? 0, DeltaProperties.Version(key, value, 1, TableFeatures.MaxReaderVersion));
+                return DeltaProperties.MinReaderVersionKey;
             }
-            if (key.Equals(MinWriterVersionKey, StringComparison.OrdinalIgnoreCase))
+            if (key.Equals(DeltaProperties.MinWriterVersionKey, StringComparison.OrdinalIgnoreCase))
             {
-                _writerVersion = Math.Max(_writerVersion ?? 0, Version(key, value, 2, TableFeatures.MaxWriterVersion));
-                return MinWriterVersionKey;
+                _writerVersion = Math.Max(_writerVersion ?? 0, DeltaProperties.Version(key, value, 2, TableFeatures.MaxWriterVersion));
+                return DeltaProperties.MinWriterVersionKey;
             }
 
-            string? known = KnownKeys.GetValueOrDefault(key);
-            if (known is null)
-            {
-                if (refuseUnknown && key.StartsWith("delta.", StringComparison.OrdinalIgnoreCase))
-                    throw new DeltaException($"The table property '{key}' is not one Delta defines: check its spelling, or pass refuseUnknown: false to store it as given.");
-                _configuration[key] = value;
-                return key;
-            }
-
-            if (EnablingKeys.TryGetValue(known, out string? feature))
-            {
-                if (!bool.TryParse(value, out bool on))
-                    throw new DeltaException($"The property {known} takes true or false, not '{value}'.");
-                if (on)
-                {
-                    if (!TableFeatures.SupportedWriterFeatures.Contains(feature))
-                        throw new DeltaException($"The property {known} turns on the table feature '{feature}', which this kernel does not support.");
-                    Features.Add(feature);
-                }
-            }
-            else if (known == RowTracking.SuspendedKey)
-            {
-                if (!bool.TryParse(value, out _)) throw new DeltaException($"The property {known} takes true or false, not '{value}'.");
-            }
-            else if (known == TableFeatures.ColumnMappingModeKey)
-            {
-                MappingMode(value);
-            }
-            else if (known is FilePrefixes.RandomizeKey or FilePrefixes.LengthKey)
-            {
-                FilePrefixes.Validate(known, value);
-            }
-            else if (Intervals.Keys.Contains(known))
-            {
-                Intervals.Validate(known, value);
-            }
-            else if (known == Checkpoints.PolicyKey)
-            {
-                if (value == "v2") Features.Add(TableFeatures.V2Checkpoint);
-                else if (value != "classic") throw new DeltaException($"The property {known} takes 'classic' or 'v2', not '{value}'.");
-            }
-            _configuration[known] = value;
-            return known;
+            string stored = DeltaProperties.Checked(key, value, refuseUnknown);
+            if (stored == TableFeatures.ColumnMappingModeKey) MappingMode(value);
+            else if (DeltaProperties.FeatureOf(stored, value) is { } feature) Features.Add(feature);
+            _configuration[stored] = value;
+            return stored;
         }
 
         private void MappingMode(string value)
         {
             ColumnMappingMode from = table.ColumnMappingMode;
-            ColumnMappingMode to = value switch
-            {
-                "none" => ColumnMappingMode.None,
-                "name" => ColumnMappingMode.Name,
-                "id" => ColumnMappingMode.Id,
-                _ => throw new DeltaException($"The property {TableFeatures.ColumnMappingModeKey} takes none, name or id, not '{value}'."),
-            };
+            ColumnMappingMode to = TableFeatures.ModeNamed(value)!.Value; // (checked)
             if (from == to) return;
             // Spark allows none → name only (name → none rewrites every file, which this kernel does not do).
             if (from != ColumnMappingMode.None || to != ColumnMappingMode.Name)

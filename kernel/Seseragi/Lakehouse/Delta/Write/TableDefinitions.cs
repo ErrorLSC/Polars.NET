@@ -1,4 +1,3 @@
-using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -18,37 +17,16 @@ internal static class TableDefinitions
 
     private static ProtocolAction TypesAndProperties(StructType schema, IReadOnlyDictionary<string, string> configuration)
     {
-        bool On(string key) => TableFeatures.IsTrue(configuration, key);
-        bool ntz = SchemaEvolution.HasNtz(schema);
-        bool vectors = On(TableFeatures.EnableDeletionVectorsKey);
-        bool changeFeed = On(ChangeFeed.EnableKey);
-        bool mapping = TableFeatures.ColumnMappingModeOf(configuration) != ColumnMappingMode.None;
-        bool widening = On(SchemaEvolution.EnableTypeWideningKey);
-        bool inCommitTimestamps = On(Log.CommitTimeline.InCommitTimestampsKey);
-        bool v2Checkpoint = configuration.TryGetValue(Checkpoints.PolicyKey, out string? policy) && policy == "v2";
-        bool rowTracking = On(RowTracking.EnableKey);
-        string[] compat = [.. IcebergCompat.RequiredFeatures(configuration)];
-
-        if (!ntz && !vectors && !widening && !inCommitTimestamps && !v2Checkpoint && !rowTracking && compat.Length == 0)
-            return mapping
+        string[] brought = [.. DeltaProperties.FeaturesOf(configuration).Union(IcebergCompat.RequiredFeatures(configuration), StringComparer.Ordinal)];
+        bool ntz = SchemaEvolution.HasNtz(schema), changeFeed = brought.Contains(TableFeatures.ChangeDataFeed);
+        if (!ntz && brought.All(static f => f is TableFeatures.AppendOnly or TableFeatures.ChangeDataFeed or TableFeatures.ColumnMapping))
+            return brought.Contains(TableFeatures.ColumnMapping)
                 ? new ProtocolAction { MinReaderVersion = 2, MinWriterVersion = 5 } // column mapping implies the change data feed's writer 4
                 : new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = changeFeed ? 4 : 2 };
 
         // A feature no legacy version implies: table features, listed from 1/2 up as an ALTER would list them
-        // (writer-only features keep reader 1, column mapping alone reader 2).
-        List<string> features = [];
-        if (changeFeed) features.Add(TableFeatures.ChangeDataFeed);
-        if (ntz) features.Add(TableFeatures.TimestampNtz);
-        if (vectors) features.Add(TableFeatures.DeletionVectors);
-        if (mapping) features.Add(TableFeatures.ColumnMapping);
-        if (widening) features.Add(TableFeatures.TypeWidening);
-        if (inCommitTimestamps) features.Add(TableFeatures.InCommitTimestamp);
-        if (v2Checkpoint) features.Add(TableFeatures.V2Checkpoint);
-        if (rowTracking) features.Add(RowTracking.Feature);
-        foreach (string feature in compat)
-        {
-            if (!features.Contains(feature)) features.Add(feature);
-        }
+        // (writer-only features keep reader 1, column mapping alone reader 2); timestampNtz behind the change data feed.
+        IEnumerable<string> features = [.. changeFeed ? (string[])[TableFeatures.ChangeDataFeed] : [], .. ntz ? (string[])[TableFeatures.TimestampNtz] : [], .. brought];
         return TableFeatures.WithFeatures(new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, features);
     }
 
@@ -59,30 +37,30 @@ internal static class TableDefinitions
     /// </summary>
     /// <param name="schema">The columns.</param>
     /// <param name="partitions">The partition columns.</param>
-    /// <param name="configuration">The table properties.</param>
-    /// <param name="replaced">The metadata of the table this one replaces: its column ids go on (and are kept for
-    /// unchanged columns), and its constraints, carried in <paramref name="configuration"/>, are allowed; null for a
-    /// new table, whose properties hold no constraint.</param>
-    /// <param name="id">The table id; null for a new one.</param>
+    /// <param name="given">The table properties as they were given: checked here (<see cref="DeltaProperties"/>).</param>
+    /// <param name="refuseUnknown">Whether a <c>delta.</c> property Delta does not define is refused, as the engine's ALTER does, or stored as given.</param>
+    /// <param name="replaced">The metadata of the table this one replaces: what it keeps (<see cref="Carried"/>) is not checked anew, and its column ids go on (and are kept for unchanged
+    /// columns); null for a new table.</param>
+    /// <param name="catalogOwned">Whether a catalog manages the table that is replaced, which then keeps its id too.</param>
+    /// <exception cref="DeltaException">A property is refused, or no table can be so.</exception>
     public static (MetadataAction Metadata, StructType Schema, ProtocolAction Protocol) MetadataOf(
-        StructType schema, string[] partitions, IReadOnlyDictionary<string, string>? configuration,
-        MetadataAction? replaced = null, string? id = null)
+        StructType schema, string[] partitions, IReadOnlyDictionary<string, string>? given, bool refuseUnknown,
+        MetadataAction? replaced = null, bool catalogOwned = false)
     {
-        if (replaced is null) RefuseConstraintProperties(configuration);
+        IReadOnlyDictionary<string, string> configuration = DeltaProperties.Checked(given, refuseUnknown);
+        if (replaced is not null) configuration = Carried(replaced.Configuration, configuration, catalogOwned);
         // IcebergCompat brings what it needs and was not given (column mapping by name, row tracking for version 3).
-        configuration = IcebergCompat.ForNewTable(configuration ?? FrozenDictionary<string, string>.Empty, replaced?.Configuration);
+        configuration = IcebergCompat.ForNewTable(configuration, replaced?.Configuration);
         ProtocolAction protocol = ProtocolFor(schema, configuration, out Dictionary<string, string> kept);
         CheckPartitionColumns(schema, partitions);
         var metadata = new MetadataAction
         {
-            Id = id ?? Guid.NewGuid().ToString(),
+            Id = catalogOwned ? replaced!.Id : Guid.NewGuid().ToString(),
             SchemaString = schema.ToJson(),
             PartitionColumns = partitions,
             Configuration = WithRowTrackingNames(kept),
             CreatedTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
-        FilePrefixes.Validate(metadata.Configuration);
-        Intervals.ValidateSet(metadata.Configuration);
         if (TableFeatures.ColumnMappingModeOf(metadata) != ColumnMappingMode.None)
         {
             // Column mapping from the start: every column gets an id and a physical name.
@@ -92,16 +70,6 @@ internal static class TableDefinitions
             schema = StructType.Parse(metadata.SchemaString);
         }
         return (metadata, schema, protocol);
-    }
-
-    /// <summary>
-    /// Refuses a constraint given as a table property: it would not be checked (Spark stores it so); AddConstraint
-    /// checks it.
-    /// </summary>
-    public static void RefuseConstraintProperties(IReadOnlyDictionary<string, string>? configuration)
-    {
-        if (configuration?.Keys.FirstOrDefault(k => k.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase)) is { } constraint)
-            throw new DeltaException(AlterTable.ConstraintPropertyRefused(constraint));
     }
 
     /// <summary>A new table's properties: with row tracking on, the names of its materialized columns too (as Spark).</summary>
@@ -132,7 +100,7 @@ internal static class TableDefinitions
     /// tracking turned on (and the row tracking column names, so that the ids go on); a catalog-managed table keeps
     /// every <c>delta.*</c> property and its catalog's table id.
     /// </summary>
-    public static Dictionary<string, string> Carried(IReadOnlyDictionary<string, string> old, IReadOnlyDictionary<string, string>? given, bool catalogOwned)
+    private static Dictionary<string, string> Carried(IReadOnlyDictionary<string, string> old, IReadOnlyDictionary<string, string> given, bool catalogOwned)
     {
         string[] keptKeys = [TableFeatures.EnableDeletionVectorsKey, RowTracking.EnableKey, RowTracking.MaterializedRowIdKey, RowTracking.MaterializedRowCommitVersionKey];
         var configuration = old
@@ -140,7 +108,7 @@ internal static class TableDefinitions
                 ? p.Key.StartsWith("delta.", StringComparison.Ordinal) || p.Key == CatalogTableIdKey
                 : keptKeys.Contains(p.Key, StringComparer.Ordinal))
             .ToDictionary(StringComparer.Ordinal);
-        foreach (var (key, value) in given ?? FrozenDictionary<string, string>.Empty) configuration[key] = value;
+        foreach (var (key, value) in given) configuration[key] = value;
         return configuration;
     }
 

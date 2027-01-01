@@ -73,7 +73,7 @@ public static partial class AlterTable
                 $"The property {key} cannot be removed: drop column mapping with Delta.DropFeature(\"columnMapping\"), which rewrites the files under their column names.",
             _ when key.StartsWith(ConstraintPrefix, StringComparison.OrdinalIgnoreCase) =>
                 $"The property {key} cannot be removed: drop CHECK constraints with Delta.DropConstraint.",
-            _ when key.StartsWith(FeaturePrefix, StringComparison.OrdinalIgnoreCase) || Is(MinReaderVersionKey) || Is(MinWriterVersionKey) =>
+            _ when key.StartsWith(DeltaProperties.FeaturePrefix, StringComparison.OrdinalIgnoreCase) || Is(DeltaProperties.MinReaderVersionKey) || Is(DeltaProperties.MinWriterVersionKey) =>
                 $"The property {key} cannot be removed: the protocol is not lowered this way; drop table features with Delta.DropFeature.",
             _ when Is(SchemaEvolution.MaxColumnIdKey) || Is(RowTracking.MaterializedRowIdKey) || Is(RowTracking.MaterializedRowCommitVersionKey)
                    || Is(CommitTimeline.EnablementVersionKey) || Is(CommitTimeline.EnablementTimestampKey)

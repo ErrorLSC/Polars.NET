@@ -73,15 +73,17 @@ public static class TableFeatures
     public static ColumnMappingMode ColumnMappingModeOf(IReadOnlyDictionary<string, string> configuration)
     {
         if (!configuration.TryGetValue(ColumnMappingModeKey, out string? mode)) return ColumnMappingMode.None;
-        // In any case, as Spark reads the mode.
-        return mode.ToLowerInvariant() switch
-        {
-            "none" => ColumnMappingMode.None,
-            "name" => ColumnMappingMode.Name,
-            "id" => ColumnMappingMode.Id,
-            _ => throw new DeltaProtocolException($"Unknown column mapping mode '{mode}' in {ColumnMappingModeKey}: it takes none, name or id."),
-        };
+        return ModeNamed(mode) ?? throw new DeltaProtocolException($"Unknown column mapping mode '{mode}' in {ColumnMappingModeKey}: it takes none, name or id.");
     }
+
+    /// <summary>The column mapping mode of a name, in any case, as Spark reads it; null for none.</summary>
+    internal static ColumnMappingMode? ModeNamed(string name) => name.ToLowerInvariant() switch
+    {
+        "none" => ColumnMappingMode.None,
+        "name" => ColumnMappingMode.Name,
+        "id" => ColumnMappingMode.Id,
+        _ => null,
+    };
 
     /// <summary>The highest reader protocol version this kernel understands.</summary>
     public const int MaxReaderVersion = 3;

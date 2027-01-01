@@ -146,7 +146,7 @@ internal static class DeltaKernelWrite
                 partitions = partitionBy ?? [];
                 MetadataAction metadata;
                 ProtocolAction protocol;
-                (metadata, schema, protocol) = TableDefinitions.MetadataOf(incoming, partitions, configuration);
+                (metadata, schema, protocol) = TableDefinitions.MetadataOf(incoming, partitions, configuration, refuseUnknown: false);
                 created = metadata;
                 List<StructField[]> clustered = Clustering.Resolve(schema, clusterBy ?? [], partitions, metadata.Configuration);
                 if (clustered.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [Clustering.Feature]);

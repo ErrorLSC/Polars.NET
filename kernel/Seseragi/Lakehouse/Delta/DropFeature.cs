@@ -479,7 +479,7 @@ public static class DropFeature
             m.Configuration.TryGetValue(TableFeatures.ColumnMappingModeKey, out string? mode) && !string.Equals(mode, "none", StringComparison.OrdinalIgnoreCase),
         (TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview, MetadataAction m) =>
             HasTypeChanges(m),
-        (TableFeatures.V2Checkpoint, MetadataAction m) => Is(m.Configuration, Checkpoints.PolicyKey, "v2"),
+        (TableFeatures.V2Checkpoint, MetadataAction m) => Checkpoints.IsV2(m.Configuration),
         (TableFeatures.V2Checkpoint, CheckpointMetadataAction or SidecarAction) => true,
         _ => false,
     };
@@ -572,7 +572,7 @@ public static class DropFeature
         IReadOnlyDictionary<string, string> configuration = table.Metadata.Configuration;
         return feature switch
         {
-            TableFeatures.V2Checkpoint when Is(configuration, Checkpoints.PolicyKey, "v2") => "the v2 checkpoint policy",
+            TableFeatures.V2Checkpoint when Checkpoints.IsV2(configuration) => "the v2 checkpoint policy",
             TableFeatures.InCommitTimestamp when TableFeatures.IsTrue(configuration, CommitTimeline.InCommitTimestampsKey)
                 || configuration.ContainsKey(CommitTimeline.EnablementVersionKey) || configuration.ContainsKey(CommitTimeline.EnablementTimestampKey) =>
                 "in-commit timestamps turned on",

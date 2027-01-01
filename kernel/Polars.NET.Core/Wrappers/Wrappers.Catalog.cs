@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Catalog;
 using Kaminari.Seseragi.Lakehouse.Catalog.Unity;
+using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
@@ -796,12 +797,13 @@ public readonly partial struct PolarsWrapper
         string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
     {
         UnityStagingTable staging;
+        IReadOnlyDictionary<string, string> given = DeltaProperties.Checked(properties, refuseUnknown: false); // before the catalog stages anything
         Dictionary<string, string> configuration;
         IReadOnlyList<string> features;
         try
         {
             staging = await handle.Client.CreateStagingTableCore(catalogName, schemaName, tableName, async, cancellationToken).ConfigureAwait(false);
-            configuration = staging.TableProperties(properties);
+            configuration = staging.TableProperties(given);
             features = staging.Features();
         }
         catch (CatalogException e)

@@ -1,4 +1,3 @@
-using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -68,12 +67,7 @@ internal static class DeltaKernelClone
             var configuration = snapshot.Metadata.Configuration
                 .Where(p => p.Key is not (Kaminari.Seseragi.Lakehouse.Delta.Log.CommitTimeline.EnablementVersionKey or Kaminari.Seseragi.Lakehouse.Delta.Log.CommitTimeline.EnablementTimestampKey))
                 .ToDictionary(StringComparer.Ordinal);
-            foreach (var (key, value) in properties ?? FrozenDictionary<string, string>.Empty)
-            {
-                if (key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase))
-                    throw new DeltaException(AlterTable.ConstraintPropertyRefused(key));
-                configuration[key] = value;
-            }
+            foreach (var (key, value) in DeltaProperties.Checked(properties, refuseUnknown: false)) configuration[key] = value;
             // The source's protocol, raised for what the properties turn on.
             ProtocolAction needed = TableDefinitions.ProtocolFor(snapshot.Schema, configuration, out Dictionary<string, string> kept);
             ProtocolAction protocol = TableDefinitions.AtLeast(snapshot.Protocol, needed);

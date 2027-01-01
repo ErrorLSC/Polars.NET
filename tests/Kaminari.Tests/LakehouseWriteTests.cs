@@ -715,6 +715,7 @@ public sealed class LakehouseWriteTests : IDisposable
     [InlineData("CREATE TABLE lake.n (t UBIGINT)", "'t' is a UBIGINT", "DECIMAL(20, 0)")]
     [InlineData("CREATE TABLE lake.n AS SELECT 1 AS \"a b\"", "'a b' has a character", "columnMapping")]
     [InlineData("CREATE TABLE lake.n (a INTEGER) PARTITIONED BY (b)", "'b'", "")]
+    [InlineData("CREATE TABLE lake.n (a INTEGER) TBLPROPERTIES ('delta.enableDeletionVectors' = 'yes')", "takes true or false, not 'yes'", "")]
     [InlineData("CREATE TABLE lake.n (a INTEGER) PARTITIONED BY (a)", "beside those", "")]
     public void WhatNoDeltaTableHolds_IsNamed(string sql, string reason, string instead)
     {

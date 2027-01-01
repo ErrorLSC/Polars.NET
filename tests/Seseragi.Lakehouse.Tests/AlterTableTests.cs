@@ -188,6 +188,25 @@ public class AlterTableTests
     }
 
     [Fact]
+    public void ATableThatIsMade_TakesPropertiesAsAnAlterationDoes()
+    {
+        StructType schema = new([new StructField { Name = "id", Type = new PrimitiveType(PrimitiveType.Long) }]);
+        (MetadataAction Metadata, StructType Schema, ProtocolAction Protocol) Made(string key, string value, MetadataAction? replaced = null) =>
+            TableDefinitions.MetadataOf(schema, [], new Dictionary<string, string> { [key] = value }, refuseUnknown: true, replaced);
+
+        Assert.Equal("The property delta.enableDeletionVectors takes true or false, not 'yes'.",
+            Assert.Throws<DeltaException>(() => Made("delta.enableDeletionVectors", "yes")).Message);
+
+        var (metadata, _, protocol) = Made("DELTA.enabledeletionvectors", "true");
+        Assert.Equal(["delta.enableDeletionVectors"], metadata.Configuration.Keys);
+        Assert.Equal(["deletionVectors"], protocol.ReaderFeatures);
+
+        // What the table there is keeps is not looked at again.
+        var old = new MetadataAction { Id = "t", SchemaString = schema.ToJson(), Configuration = new Dictionary<string, string> { ["delta.enableDeletionVectors"] = "yes" } };
+        Assert.Equal("yes", Made("my.owner", "me", old).Metadata.Configuration["delta.enableDeletionVectors"]);
+    }
+
+    [Fact]
     public void SetProperties_ColumnMappingByName_KeepsTheNamesAsPhysicalNames()
     {
         MemoryFileSystem fs = Table();

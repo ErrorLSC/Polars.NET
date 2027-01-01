@@ -26,6 +26,12 @@ public static class Checkpoints
     /// <summary>The table property choosing classic or V2 checkpoints.</summary>
     public const string PolicyKey = "delta.checkpointPolicy";
 
+    /// <summary>Whether the table's properties ask for V2 checkpoints.</summary>
+    internal static bool IsV2(IReadOnlyDictionary<string, string> configuration) => configuration.TryGetValue(PolicyKey, out string? policy) && IsV2(policy);
+
+    /// <summary>Whether this is the policy of V2 checkpoints.</summary>
+    internal static bool IsV2(string policy) => policy.Equals("v2", StringComparison.OrdinalIgnoreCase);
+
     private const int DefaultInterval = 10;
 
     /// <summary>
@@ -67,7 +73,7 @@ public static class Checkpoints
         // V2 checkpoints only under the v2 policy (Spark): a table keeping the feature with the classic policy (as while
         // the feature is being dropped) gets classic ones.
         bool v2 = (snapshot.Protocol.WriterFeatures ?? []).Contains(TableFeatures.V2Checkpoint)
-            && snapshot.Metadata.Configuration.TryGetValue(PolicyKey, out string? policy) && policy == "v2";
+            && IsV2(snapshot.Metadata.Configuration);
 
         // The file goes to the store as it is written (in parts on object stores); it appears whole at commit, and an
         // exception on the way leaves nothing.

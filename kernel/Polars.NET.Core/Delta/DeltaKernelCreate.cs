@@ -146,14 +146,7 @@ internal static class DeltaKernelCreate
             // A catalog stages an empty location for a new table.
             if (existing is not null && features is not null)
                 throw new DeltaException($"A table already exists at {tablePath}, the location the catalog staged for a new table.");
-            // Replaced, the table keeps the properties Spark keeps (the given ones win); a catalog-managed table also
-            // keeps its id, as Spark keeps it.
             bool catalogOwned = existing is not null && CatalogManaged.IsCatalogManaged(existing.Protocol);
-            if (existing is not null)
-            {
-                TableDefinitions.RefuseConstraintProperties(configuration);
-                configuration = TableDefinitions.Carried(existing.Metadata.Configuration, configuration, catalogOwned);
-            }
 
             // The identity columns are declared on the schema first; column mapping (if on) then maps it whole.
             var declared = new Dictionary<string, KernelIdentityColumn>(StringComparer.Ordinal);
@@ -169,7 +162,7 @@ internal static class DeltaKernelCreate
             StructType declaredSchema = DeclareExpressions(new StructType(fields), declared.Keys, generated ?? [], defaults ?? []);
 
             var (metadata, tableSchema, protocol) = TableDefinitions.MetadataOf(
-                declaredSchema, partitions, configuration, existing?.Metadata, catalogOwned ? existing!.Metadata.Id : null);
+                declaredSchema, partitions, configuration, refuseUnknown: false, existing?.Metadata, catalogOwned);
             if (declared.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.IdentityColumns]);
             if (generated is { Count: > 0 }) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.GeneratedColumns]);
             if (defaults is { Count: > 0 }) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.AllowColumnDefaults]);
