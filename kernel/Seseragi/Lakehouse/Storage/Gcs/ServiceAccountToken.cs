@@ -45,79 +45,69 @@ internal sealed record ServiceAccountKey(string PrivateKeyPem, string PrivateKey
 /// OAuth tokens of a service account without a token server: self-signed JWTs (RS256) with the cloud-platform
 /// scope, as Google accepts them in place of access tokens. A token is reused until five minutes before it expires.
 /// </summary>
-internal sealed class ServiceAccountToken : CredentialSource<string>, IDisposable
+internal static class ServiceAccountToken
 {
     internal const string Scope = "https://www.googleapis.com/auth/cloud-platform";
     private static readonly TimeSpan Lifetime = TimeSpan.FromHours(1);
-    private static readonly TimeSpan Renewal = TimeSpan.FromMinutes(5);
 
-    private readonly RSA _rsa;
-    private readonly string _keyId;
-    private readonly string _email;
-    private readonly Func<DateTimeOffset> _clock;
-    private readonly object _lock = new();
-    private string? _token;
-    private DateTimeOffset _expires;
-
-    private ServiceAccountToken(RSA rsa, string keyId, string email, Func<DateTimeOffset> clock)
+    /// <summary>The process's one token source of a key, or null with the reason when its private key cannot be read.</summary>
+    public static CachedCredential<string>? Shared(ServiceAccountKey key, out string? reason)
     {
-        _rsa = rsa;
-        _keyId = keyId;
-        _email = email;
-        _clock = clock;
+        try
+        {
+            reason = null;
+            return SharedCredentials<string>.Get(["gcp-account", key.PrivateKeyId, key.ClientEmail, key.PrivateKeyPem], () => Of(key));
+        }
+        catch (Exception e) when (e is ArgumentException or CryptographicException)
+        {
+            reason = "the service account's private key is not an RSA key in PEM";
+            return null;
+        }
     }
 
-    /// <summary>The token source of a key, or null with the reason when its private key cannot be read.</summary>
-    public static ServiceAccountToken? Create(ServiceAccountKey key, out string? reason, Func<DateTimeOffset>? clock = null)
+    /// <summary>A token source of its own for a key.</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="clock">The current time (tests move it).</param>
+    /// <exception cref="ArgumentException">The private key is not in PEM.</exception>
+    /// <exception cref="CryptographicException">It is not an RSA key.</exception>
+    internal static CachedCredential<string> Of(ServiceAccountKey key, Func<DateTimeOffset>? clock = null)
     {
+        clock ??= static () => DateTimeOffset.UtcNow;
         var rsa = RSA.Create();
         try
         {
             rsa.ImportFromPem(key.PrivateKeyPem);
         }
-        catch (Exception e) when (e is ArgumentException or CryptographicException)
+        catch
         {
             rsa.Dispose();
-            reason = "the service account's private key is not an RSA key in PEM";
-            return null;
+            throw;
         }
-        reason = null;
-        return new ServiceAccountToken(rsa, key.PrivateKeyId, key.ClientEmail, clock ?? (() => DateTimeOffset.UtcNow));
-    }
-
-    /// <inheritdoc/>
-    public override string Get()
-    {
-        lock (_lock)
+        return new(() =>
         {
-            DateTimeOffset now = _clock();
-            if (_token is null || now >= _expires - Renewal)
-            {
-                _token = Jwt(now);
-                _expires = now + Lifetime;
-            }
-            return _token;
-        }
+            DateTimeOffset now = clock();
+            return new Temporary<string>(Jwt(key, rsa, now), now + Lifetime);
+        }, clock: clock);
     }
 
-    private string Jwt(DateTimeOffset now)
+    private static string Jwt(ServiceAccountKey key, RSA rsa, DateTimeOffset now)
     {
         string header = Segment(writer =>
         {
             writer.WriteString("alg", "RS256");
             writer.WriteString("typ", "JWT");
-            writer.WriteString("kid", _keyId);
+            writer.WriteString("kid", key.PrivateKeyId);
         });
         string claims = Segment(writer =>
         {
-            writer.WriteString("iss", _email);
-            writer.WriteString("sub", _email);
+            writer.WriteString("iss", key.ClientEmail);
+            writer.WriteString("sub", key.ClientEmail);
             writer.WriteString("scope", Scope);
             writer.WriteNumber("iat", now.ToUnixTimeSeconds());
             writer.WriteNumber("exp", (now + Lifetime).ToUnixTimeSeconds());
         });
         string message = header + "." + claims;
-        byte[] signature = _rsa.SignData(Encoding.ASCII.GetBytes(message), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        byte[] signature = rsa.SignData(Encoding.ASCII.GetBytes(message), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         return message + "." + Base64Url(signature);
     }
 
@@ -135,6 +125,4 @@ internal sealed class ServiceAccountToken : CredentialSource<string>, IDisposabl
 
     private static string Base64Url(byte[] bytes) =>
         Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-
-    public void Dispose() => _rsa.Dispose();
 }

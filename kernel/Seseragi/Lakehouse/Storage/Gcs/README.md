@@ -9,7 +9,7 @@ Google Cloud Storage: the client of a bucket, the settings read from configurati
 | A table on Google Cloud Storage | `CloudStorage.TryOpen` (in the folder above), which uses all of this |
 | The settings from keys, environment and key files | `GcsSettings.Resolve` |
 | Requests to one bucket | `GcsClient` |
-| A token from a service account key | `ServiceAccountKey.Parse`, `ServiceAccountToken.Create` |
+| A token from a service account key | `ServiceAccountKey.Parse`, `ServiceAccountToken.Shared` |
 | A token from the metadata server or a gcloud user | `GcsCredentialSources.MetadataServer`, `AuthorizedUser` |
 
 ## Files

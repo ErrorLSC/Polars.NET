@@ -39,7 +39,7 @@ public class GcsClientTests
     {
         var now = new DateTimeOffset(2026, 11, 11, 9, 0, 0, TimeSpan.Zero);
         ServiceAccountKey key = ServiceAccountKey.Parse(Key(), out _)!;
-        using ServiceAccountToken tokens = ServiceAccountToken.Create(key, out _, () => now)!;
+        CachedCredential<string> tokens = ServiceAccountToken.Of(key, () => now);
 
         string token = tokens.Get();
         string[] parts = token.Split('.');
@@ -136,6 +136,24 @@ public class GcsClientTests
         Assert.Equal("gcloud user of client cid.apps",
             Assert.IsType<CachedCredential<string>>(Resolve(new() { ["application_credentials"] = "/user-ok" }, files: files)!.Token).Origin);
         Assert.Contains("cannot be read", Reason(new() { ["application_credentials"] = "/missing" }, files: files));
+    }
+
+    [Fact]
+    public void AServiceAccount_HasOneTokenSource_ForEveryStoreOpenedWithItsKey()
+    {
+        CredentialSource<string> Source(string keyId) => Resolve(new() { ["service_account_key"] = Key(keyId: keyId) })!.Token!;
+        Assert.Same(Source("shared"), Source("shared"));
+        Assert.NotSame(Source("shared"), Source("other"));
+    }
+
+    [Fact]
+    public void AGcloudUser_WhoseSecretWasCorrected_IsAskedForAnew()
+    {
+        CredentialSource<string> Source(string secret) => Resolve(new() { ["application_credentials"] = "/user" }, files: new()
+        {
+            ["/user"] = $$"""{"type":"authorized_user","client_id":"cid","client_secret":"{{secret}}","refresh_token":"1//corrected"}""",
+        })!.Token!;
+        Assert.NotSame(Source("wrong"), Source("right"));
     }
 
     [Fact]

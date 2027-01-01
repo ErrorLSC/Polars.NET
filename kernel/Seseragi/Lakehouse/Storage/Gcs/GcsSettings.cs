@@ -145,7 +145,7 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
         // Unsigned requests are reads only: as in the engine's object store, uploads and deletes keep the token.
         if (account is not null && !account.DisableOAuth)
         {
-            token = ServiceAccountToken.Create(account, out reason);
+            token = ServiceAccountToken.Shared(account, out reason);
             if (token is null) return null;
         }
         else if (account is not null)
@@ -189,7 +189,7 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
             return null;
         }
         reason = null;
-        return SharedCredentials<string>.Get(["gcp-user", id, refresh, http.Key], () => GcsCredentialSources.AuthorizedUser(id, secret, refresh, retry, http: http));
+        return SharedCredentials<string>.Get(["gcp-user", id, secret, refresh, http.Key], () => GcsCredentialSources.AuthorizedUser(id, secret, refresh, retry, http: http));
     }
 
     // The connection options while reading the credentials (invalid ones are refused later, before any request).
