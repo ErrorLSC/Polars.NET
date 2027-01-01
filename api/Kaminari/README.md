@@ -137,6 +137,9 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
   open, and there is nothing to dispose. An order a Parquet file declares of its rows is trusted. Of any format, and of rows in memory, the caller may say the order they are
   stored in, as the query that would sort them so (`Query.ScanCsv<Entry>("logs/*.csv", sortedBy: rows => rows.OrderBy(r => r.Time))`): a query then sorts no more by it, reads the last rows from the end where the format
   has one, and groups and joins by it as the rows come. It is believed without a look: where the rows do not come so, results are wrong. Rows in memory and files, of any formats, go together in one query.
+  * **Delta tables**: `Query.ScanDelta<T>("lake/sales")` reads the table in a directory of this machine, in SQL `delta_scan('lake/sales')`. Each run reads the newest version there is then, and the log again only where there is a newer one; `new() { Version = 12 }` and
+    `new() { AsOf = time }` (`version := 12`, `as_of := '2026-12-31 18:00:00+09:00'`) name one. Files that the log rules out by a filter on a partition column, or by their statistics, are not opened. Deletion vectors, mapped columns (renamed or dropped), widened types and columns added
+    since are read as they are meant; a table with a `VARIANT` column, and one in an object store, is refused for now.
   * **Excel**: `Query.ScanExcel<T>("book.xlsx")` reads one sheet of one workbook (`.xlsx`, `.xlsb`, `.xls`, `.ods`), no directory and no glob: the first one, or that of `new() { SheetName = "Sales" }`, or a table of it (`TableName`). `SkipRows = 4` passes over a title above a header in row 5. The values are read as the members'
     types, as those of CSV are, and a cell that is none fails the query by its name (`Cell B7`), or is a null with `IgnoreErrors`. A row is one where any column has a value. Each run reads the sheet from its start: a filter saves nothing, a `Take` ends the read early.
 * **Text of full and half width, letters with marks**: `s.Normalize(NormalizationForm.FormKC)` and `s.IsNormalized()` are .NET's own, in SQL `NORMALIZE(s, NFKC)` and
@@ -365,7 +368,7 @@ record Sale(string Region, decimal Amount, DateOnly Day, bool Paid);
 
 | File | What it holds |
 |---|---|
-| `Query.Scan.cs` | `Query.Scan...`: the entries over rows in memory and files (the tables: `RowsSource.cs`, `kernel/Inazuma.Files`) |
+| `Query.Scan.cs` | `Query.Scan...`: the entries over rows in memory and files (the tables: `RowsSource.cs`, `kernel/Inazuma.Files`, `kernel/Inazuma.Lakehouse`) |
 | `Query.Untyped.cs` | `Query`: a query whose columns are known when it is made (files without a row type, SQL), and the ways its rows are read |
 | `DataFrame.cs`, `DataFrameOfT.cs` | The frames; the rows they hold and share: `HeldRows.cs`; a query's columns as the members of a type: `FrameColumns.cs` |
 | `TableSchema.cs`, `ColumnInfo.cs`, `ValueNames.cs` | Columns as the caller sees them, and the names of single values |

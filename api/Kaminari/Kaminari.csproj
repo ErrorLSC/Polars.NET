@@ -29,6 +29,7 @@
     <ProjectReference Include="..\..\kernel\Samidare\Samidare.fsproj" />
     <ProjectReference Include="..\..\kernel\Inazuma\Inazuma.csproj" />
     <ProjectReference Include="..\..\kernel\Inazuma.Files\Inazuma.Files.csproj" />
+    <ProjectReference Include="..\..\kernel\Inazuma.Lakehouse\Inazuma.Lakehouse.csproj" />
     <ProjectReference Include="..\..\kernel\Seseragi\Files\Seseragi.Files.csproj" />
   </ItemGroup>
 

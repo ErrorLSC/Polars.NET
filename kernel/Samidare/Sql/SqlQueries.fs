@@ -1904,7 +1904,7 @@ module internal SqlQueries =
             let hint =
                 match SqlNames.suggest name.Text t.Catalog.FunctionNames with
                 | Some near when call.Name.Length = 1 -> $"Did you mean {near}?"
-                | _ -> "Those that give rows are range(...), generate_series(...), UNNEST(...), json_each(...), json_tree(...), the functions added to the catalog, and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...), read_xlsx(...)."
+                | _ -> "Those that give rows are range(...), generate_series(...), UNNEST(...), json_each(...), json_tree(...), the functions added to the catalog, and those that read files: read_parquet(...), read_csv(...), read_json(...), read_arrow(...), read_avro(...), read_orc(...), read_xlsx(...), delta_scan(...)."
             fail t name.Span $"There is no function {shown} that gives rows" (Some hint)
         let binder = listsBinder t env relations $"{shown} in FROM"
         let v =

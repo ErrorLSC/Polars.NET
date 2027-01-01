@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Tables of a lakehouse (Delta) as tables of the managed query engine. In development: not packed, used by tests alone. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AssemblyName>Kaminari.Inazuma.Lakehouse</AssemblyName>
+    <RootNamespace>Kaminari.Inazuma.Lakehouse</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kaminari" />
+    <InternalsVisibleTo Include="Kaminari.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Inazuma.Files\Inazuma.Files.csproj" />
+    <ProjectReference Include="..\Seseragi\Lakehouse\Seseragi.Lakehouse.csproj" />
+  </ItemGroup>
+
+</Project>

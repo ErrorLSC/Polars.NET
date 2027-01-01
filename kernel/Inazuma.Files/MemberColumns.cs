@@ -102,15 +102,15 @@ internal static class MemberColumns
     /// <param name="dataset">The dataset's columns.</param>
     /// <param name="files">Those of them from files.</param>
     /// <param name="partitions">Those of them from paths.</param>
-    /// <param name="options">How the dataset was opened.</param>
-    /// <param name="path">Where the files are, for messages.</param>
+    /// <param name="options">How the dataset was opened; null for a table, which has all its columns and whose values are never approximated.</param>
+    /// <param name="source">What the columns are of, for messages (<see cref="FilesAt"/>).</param>
     /// <exception cref="ArgumentException">A member has no column, or one whose values it cannot hold.</exception>
-    public static (TableColumn[] Columns, Schema? Retyped) Match(Type rows, RowMember[] members, Schema dataset, Schema files, Schema? partitions, DatasetOptions options, string path)
+    public static (TableColumn[] Columns, Schema? Retyped) Match(Type rows, RowMember[] members, Schema dataset, Schema files, Schema? partitions, DatasetOptions? options, string source)
     {
-        bool mayLack = options.AllowMissingColumns || options.Schema is null && options.SchemaMode == DatasetSchemaMode.UnionByName;
-        string?[] found = Find(rows, members, dataset, FilesAt(path));
-        if (!options.AllowMissingColumns && members.Where((m, i) => found[i] is null && m.IsNeeded).Select(static m => m.Name).ToArray() is { Length: > 0 } lacking)
-            throw Missing(rows, lacking, dataset, FilesAt(path), $" ({options.Name}.AllowMissingColumns reads a member without a column as nulls.)");
+        bool mayLack = options is { AllowMissingColumns: true } or { Schema: null, SchemaMode: DatasetSchemaMode.UnionByName };
+        string?[] found = Find(rows, members, dataset, source);
+        if (options is not { AllowMissingColumns: true } && members.Where((m, i) => found[i] is null && m.IsNeeded).Select(static m => m.Name).ToArray() is { Length: > 0 } lacking)
+            throw Missing(rows, lacking, dataset, source, options is null ? "" : $" ({options.Name}.AllowMissingColumns reads a member without a column as nulls.)");
         List<TableColumn> columns = [];
         Field[] fields = [.. files.FieldsList];
         List<Field> added = [];
@@ -127,7 +127,7 @@ internal static class MemberColumns
                 continue;
             }
             Field field = dataset.GetFieldByName(column);
-            IArrowType? read = ReadAs(field, member, new ArrowConversionRules(options.AllowLossyCasts, mayLack, Narrow: true));
+            IArrowType? read = ReadAs(field, member, new ArrowConversionRules(options is { AllowLossyCasts: true }, mayLack, Narrow: true));
             int place = partitions?.GetFieldIndex(column) >= 0 ? -1 : files.GetFieldIndex(column);
             // (The path of a file, the numbers of its rows and the values of its path come in the types they have.)
             if (read is null || place < 0 && !ReferenceEquals(read, field.DataType))
@@ -142,7 +142,7 @@ internal static class MemberColumns
             fields[place] = ArrowFields.Retyped(fields[place], read);
             retyped = true;
         }
-        if (unfit.Count > 0) throw new ArgumentException($"Columns of the files at '{path}' have values that the members of {rows.Name} read from them cannot all hold: {string.Join("; ", unfit)}.");
+        if (unfit.Count > 0) throw new ArgumentException($"Columns of the {source} have values that the members of {rows.Name} read from them cannot all hold: {string.Join("; ", unfit)}.");
         return ([.. columns], retyped || added.Count > 0 ? new Schema([.. fields, .. added], files.Metadata) : null);
     }
 

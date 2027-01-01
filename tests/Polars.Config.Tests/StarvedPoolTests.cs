@@ -88,7 +88,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, a LINQ query scans parquet files", "managed engine, a LINQ query scans csv files", "managed engine, a LINQ query scans json files", "managed engine, a LINQ query scans ipc files", "managed engine, a LINQ query scans orc files", "managed engine, a LINQ query scans avro files", "managed engine, a LINQ query scans an xlsx file",
         "a LINQ query written to parquet", "a LINQ query written to csv", "a LINQ query written to json", "a LINQ query written to ipc", "a LINQ query written to avro", "a LINQ query written to excel",
         "a LINQ query written as a dataset, partitioned",
-        "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader", "managed engine, a SQL query of files its text names, read as objects",
+        "managed engine, a SQL query read as objects", "managed engine, a SQL query read by a data reader", "managed engine, a SQL query of files its text names, read as objects", "managed engine, a SQL query of a Delta table",
         "managed engine, a frame of a data reader's rows",
     ];
 
@@ -1172,6 +1172,20 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     int read = 0;
                     while (rows.Read()) read++;
                     Assert.Equal(59_000, read);
+                };
+            }
+            case "managed engine, a SQL query of a Delta table":
+            {
+                // The log looked for and read, and files opened side by side, one of them with a deletion vector, read as the file is opened.
+                string lake = At("lake");
+                using (var frame = DataFrame.From<Row>([.. Enumerable.Range(0, Rows).Select(static i => new Row(i, $"p{i % 4}", i, ""))]))
+                    frame.WriteDelta(lake, partitionBy: "Part", mkdir: true);
+                Delta.SetTableProperties(lake, new() { ["delta.enableDeletionVectors"] = "true" });
+                Delta.Delete(lake, Col("Id") == Lit(1));
+                return () =>
+                {
+                    using Kaminari.Sql.SqlCatalog catalog = new() { AllowFileReads = true };
+                    Assert.Equal([Rows - 1L], catalog.Query("SELECT count(*) FROM delta_scan('" + lake + "') WHERE Id >= 0").ToList<long>());
                 };
             }
             case "managed engine, a frame of a data reader's rows":

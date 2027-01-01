@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Kaminari.Inazuma.Files" />
+    <InternalsVisibleTo Include="Kaminari.Inazuma.Lakehouse" />
     <InternalsVisibleTo Include="Kaminari" />
     <InternalsVisibleTo Include="Kaminari.Tests" />
     <InternalsVisibleTo Include="Inazuma.Tests" />

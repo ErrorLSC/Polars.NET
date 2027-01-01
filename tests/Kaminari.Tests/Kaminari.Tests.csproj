@@ -21,6 +21,7 @@
     <None Include="refused.tsv" CopyToOutputDirectory="PreserveNewest" />
     <None Include="unbound.tsv" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../Seseragi.Files.Tests/TestData/excel/*.*" Exclude="../Seseragi.Files.Tests/TestData/excel/*.py" LinkBase="TestData/excel" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Seseragi.Lakehouse.Tests/TestData/table-with-dv-small/**;../Seseragi.Lakehouse.Tests/TestData/app-txn-checkpoint/**" LinkBase="TestData/delta" Link="TestData/delta/$([System.String]::new('%(FullPath)').Substring($([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../Seseragi.Lakehouse.Tests/TestData/').Length)))" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

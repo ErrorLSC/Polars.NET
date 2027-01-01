@@ -2,9 +2,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
+using Kaminari.Inazuma.Lakehouse;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
@@ -27,7 +29,7 @@ internal sealed class FileRead
     private readonly SqlFilesText _files;
     private readonly FilePaths _paths;
     private readonly Dictionary<string, SqlOptionText> _given = [];
-    private readonly object _options; // those of the format's dataset, or of a workbook's reader
+    private readonly object _options; // those of the format's dataset, of a workbook's reader, or of a Delta table
 
     public FileRead(SqlFilesText files)
     {
@@ -37,7 +39,7 @@ internal sealed class FileRead
         {
             if (path.Text.Length == 0) throw files.Error(path.Span, "The path is empty", null!);
             if (path.Text.Contains("://", StringComparison.Ordinal))
-                throw files.Error(path.Span, "A query's text reads files of this machine", IsContent(files.Function) ? null! : "Those of a store are added with it: catalog.Add(\"sales\", Query.ScanParquet(path, new() { Store = store })).");
+                throw files.Error(path.Span, "A query's text reads files of this machine", IsContent(files.Function) || files.Function == "delta_scan" ? null! : "Those of a store are added with it: catalog.Add(\"sales\", Query.ScanParquet(path, new() { Store = store })).");
         }
         _paths = new([.. files.Paths.Select(static p => p.Text)]);
         foreach (SqlOptionText option in files.Options)
@@ -57,6 +59,7 @@ internal sealed class FileRead
             "read_orc" => "orc",
             "read_xlsx" or "read_excel" => "xlsx",
             "read_arrow" or "read_ipc" or "read_feather" => "arrow",
+            "delta_scan" => "delta",
             var function when IsContent(function) => "content",
             _ => "json",
         };
@@ -70,15 +73,19 @@ internal sealed class FileRead
             "avro" => Common(new AvroDatasetOptions(), "Avro"),
             "orc" => Common(new OrcDatasetOptions(), "ORC"),
             "content" => Content(files.Function!),
+            "delta" => Delta(),
             _ => Excel(),
         };
     }
 
     /// <summary>Finds the files and reads what tells their columns, now and again each time the table is looked up.</summary>
-    public ValueTask<FileTable> OpenAsync(bool async, CancellationToken cancellationToken) => _options is DatasetOptions dataset
-        ? FileTable.OpenAsync(_paths, dataset, OpenAsync, async, cancellationToken)
-        : _options is FileContentOptions content ? FileTable.OpenAsync(_paths, content, async, cancellationToken)
-        : FileTable.OpenAsync(_paths.All[0], (async, ct) => OpenAsync(_options, async, ct), async, cancellationToken);
+    public async ValueTask<OutsideTable> OpenAsync(bool async, CancellationToken cancellationToken) => _options switch
+    {
+        DeltaOptions delta => await DeltaTable.OpenAsync(_paths.All[0], delta.Version, delta.AsOf, async, cancellationToken).ConfigureAwait(false),
+        DatasetOptions dataset => await FileTable.OpenAsync(_paths, dataset, OpenAsync, async, cancellationToken).ConfigureAwait(false),
+        FileContentOptions content => await FileTable.OpenAsync(_paths, content, async, cancellationToken).ConfigureAwait(false),
+        _ => await FileTable.OpenAsync(_paths.All[0], (async, ct) => OpenAsync(_options, async, ct), async, cancellationToken).ConfigureAwait(false),
+    };
 
     private async ValueTask<ILogicalTableSource> OpenAsync(object options, bool async, CancellationToken cancellationToken)
     {
@@ -232,6 +239,22 @@ internal sealed class FileRead
         if (Sample() is var (rows, isGiven) && isGiven) options = options with { InferSchemaLength = rows };
         if (_given.TryGetValue("ignore_errors", out SqlOptionText? errors)) options = options with { IgnoreErrors = errors.Truth() };
         return options;
+    }
+
+    private DeltaOptions Delta()
+    {
+        if (_files.Paths.Length > 1) throw _files.Error(_files.Paths[1].Span, "Delta tables are read one at a time", "SELECT * FROM delta_scan('a') UNION ALL BY NAME SELECT * FROM delta_scan('b')");
+        foreach (var (name, option) in _given)
+        {
+            if (name is not ("version" or "as_of")) throw _files.Error(option.Span, $"{option.Name} is no option of reading a Delta table", "Those are version, as_of.");
+        }
+        DeltaOptions options = new();
+        if (_given.TryGetValue("version", out SqlOptionText? version)) options = options with { Version = version.Whole(0, int.MaxValue) };
+        if (!_given.TryGetValue("as_of", out SqlOptionText? time)) return options;
+        if (version is not null) throw time.Wrong("does not go with version", "A version is named by its number or by a time.");
+        return SparkDates.TryParseTimestamp(time.One(), out long micros)
+            ? options with { AsOf = DateTimeOffset.UnixEpoch.AddTicks(micros * TimeSpan.TicksPerMicrosecond) }
+            : throw time.Wrong("is a time", "as_of := '2026-12-31 18:00:00+09:00'. Without an offset it is one in UTC.");
     }
 
     private ExcelReadOptions Excel()

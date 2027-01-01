@@ -24,7 +24,7 @@ module internal SqlParser =
     /// The functions of FROM that read files.
     let fileFunctions =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
-            [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc"; "read_xlsx"; "read_excel"
+            [ "read_parquet"; "parquet_scan"; "read_csv"; "read_csv_auto"; "read_json"; "read_json_auto"; "read_ndjson"; "read_ndjson_auto"; "read_arrow"; "read_ipc"; "read_feather"; "read_avro"; "read_orc"; "read_xlsx"; "read_excel"; "delta_scan"
               "glob"; "read_text"; "read_blob"; "read_json_objects"; "read_json_objects_auto"; "read_ndjson_objects" ],
             StringComparer.OrdinalIgnoreCase)
 

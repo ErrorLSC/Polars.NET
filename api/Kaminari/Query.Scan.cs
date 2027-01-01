@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Files;
+using Kaminari.Inazuma.Lakehouse;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
@@ -170,7 +171,40 @@ public sealed partial class Query
     public static async Task<Query<T>> ScanExcelAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ExcelReadOptions? options = null, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy = null, CancellationToken cancellationToken = default) =>
         await ExcelAsync(path, options, sortedBy, async: true, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>
+    /// A query over the rows of a Delta table: each run reads the newest version there is then, unless the options name one. The files that the table's log rules out by the query's
+    /// filters, by their partition values or statistics, are not opened.
+    /// </summary>
+    /// <typeparam name="T">The type of the rows: a record, class or struct with a member for each column wanted.</typeparam>
+    /// <param name="path">The table's directory, which holds its log (<c>_delta_log</c>), on this machine.</param>
+    /// <param name="options">Which version is read; null for the newest.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaTableNotFoundException">There is no Delta table.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaException">There is no such version, or the table's log is damaged or asks for what is not supported.</exception>
+    /// <exception cref="ArgumentException">A member of <typeparamref name="T"/> has no column, or one whose values it cannot hold; or the options name both a version and a time.</exception>
+    /// <exception cref="NotSupportedException">The table has a column of a type that is not read yet (<c>VARIANT</c>), or is in an object store.</exception>
+    public static Query<T> ScanDelta<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, DeltaOptions? options = null) => DualMode.Sync(DeltaAsync<T>(path, options, async: false, default));
+
+    /// <inheritdoc cref="ScanDelta{T}(string, DeltaOptions)"/>
+    public static async Task<Query<T>> ScanDeltaAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, DeltaOptions? options = null, CancellationToken cancellationToken = default) =>
+        await DeltaAsync<T>(path, options, async: true, cancellationToken).ConfigureAwait(false);
+
     // Without a row type: every column of the files, under its name and in its type.
+
+    /// <summary>
+    /// A query over the rows of a Delta table: each run reads the newest version there is then, unless the options name one. The files that the table's log rules out by the query's
+    /// filters, by their partition values or statistics, are not opened.
+    /// </summary>
+    /// <param name="path">The table's directory, which holds its log (<c>_delta_log</c>), on this machine.</param>
+    /// <param name="options">Which version is read; null for the newest.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaTableNotFoundException">There is no Delta table.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaException">There is no such version, or the table's log is damaged or asks for what is not supported.</exception>
+    /// <exception cref="ArgumentException">The options name both a version and a time.</exception>
+    /// <exception cref="NotSupportedException">The table has a column of a type that is not read yet (<c>VARIANT</c>), or is in an object store.</exception>
+    public static Query ScanDelta(string path, DeltaOptions? options = null) => DualMode.Sync(DeltaAsync(path, options, async: false, default));
+
+    /// <inheritdoc cref="ScanDelta(string, DeltaOptions)"/>
+    public static async Task<Query> ScanDeltaAsync(string path, DeltaOptions? options = null, CancellationToken cancellationToken = default) =>
+        await DeltaAsync(path, options, async: true, cancellationToken).ConfigureAwait(false);
 
     /// <summary>A query over the rows of Parquet files. An order the files declare of their rows is trusted.</summary>
     /// <param name="path">A file, a directory or a glob.</param>
@@ -264,52 +298,70 @@ public sealed partial class Query
     // The files of each format, looked up anew each time the query runs.
 
     private static ValueTask<Query<T>> ParquetAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ParquetDatasetOptions? options, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy, bool async, CancellationToken cancellationToken) =>
-        OfAsync<T>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.ParquetAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
+        OfAsync<T, FileTable>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.ParquetAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query> ParquetAsync(string path, ParquetDatasetOptions? options, string? sortedBy, bool async, CancellationToken cancellationToken) =>
         OfAsync(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => Ordered(await FileTables.ParquetAsync(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query<T>> CsvAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, CsvDatasetOptions? options, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy, bool async, CancellationToken cancellationToken) =>
-        OfAsync<T>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.CsvAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
+        OfAsync<T, FileTable>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.CsvAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query> CsvAsync(string path, CsvDatasetOptions? options, string? sortedBy, bool async, CancellationToken cancellationToken) =>
         OfAsync(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => Ordered(await FileTables.CsvAsync(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query<T>> JsonAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, JsonDatasetOptions? options, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy, bool async, CancellationToken cancellationToken) =>
-        OfAsync<T>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.JsonAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
+        OfAsync<T, FileTable>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.JsonAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query> JsonAsync(string path, JsonDatasetOptions? options, string? sortedBy, bool async, CancellationToken cancellationToken) =>
         OfAsync(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => Ordered(await FileTables.JsonAsync(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query<T>> IpcAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IpcDatasetOptions? options, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy, bool async, CancellationToken cancellationToken) =>
-        OfAsync<T>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.IpcAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
+        OfAsync<T, FileTable>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.IpcAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query> IpcAsync(string path, IpcDatasetOptions? options, string? sortedBy, bool async, CancellationToken cancellationToken) =>
         OfAsync(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => Ordered(await FileTables.IpcAsync(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query<T>> OrcAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, OrcDatasetOptions? options, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy, bool async, CancellationToken cancellationToken) =>
-        OfAsync<T>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.OrcAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
+        OfAsync<T, FileTable>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.OrcAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query> OrcAsync(string path, OrcDatasetOptions? options, string? sortedBy, bool async, CancellationToken cancellationToken) =>
         OfAsync(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => Ordered(await FileTables.OrcAsync(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query<T>> AvroAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, AvroDatasetOptions? options, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy, bool async, CancellationToken cancellationToken) =>
-        OfAsync<T>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.AvroAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
+        OfAsync<T, FileTable>(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => StoredOrder.Of(await FileTables.AvroAsync<T>(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query> AvroAsync(string path, AvroDatasetOptions? options, string? sortedBy, bool async, CancellationToken cancellationToken) =>
         OfAsync(FileTable.OpenAsync(path, options ?? new(), async (o, a, ct) => Ordered(await FileTables.AvroAsync(path, o, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query<T>> ExcelAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, ExcelReadOptions? options, Func<IQueryable<T>, IOrderedQueryable<T>>? sortedBy, bool async, CancellationToken cancellationToken) =>
-        OfAsync<T>(FileTable.OpenAsync(path, async (a, ct) => StoredOrder.Of(await FileTables.ExcelAsync<T>(path, options, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
+        OfAsync<T, FileTable>(FileTable.OpenAsync(path, async (a, ct) => StoredOrder.Of(await FileTables.ExcelAsync<T>(path, options, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
     private static ValueTask<Query> ExcelAsync(string path, ExcelReadOptions? options, string? sortedBy, bool async, CancellationToken cancellationToken) =>
         OfAsync(FileTable.OpenAsync(path, async (a, ct) => Ordered(await FileTables.ExcelAsync(path, options, a, ct).ConfigureAwait(false), sortedBy), async, cancellationToken));
 
-    private static async ValueTask<Query<T>> OfAsync<T>(ValueTask<FileTable> table) => new(new QueryProvider(await table.ConfigureAwait(false), null), null);
-
-    private static async ValueTask<Query> OfAsync(ValueTask<FileTable> files)
+    private static ValueTask<Query<T>> DeltaAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, DeltaOptions? options, bool async, CancellationToken cancellationToken)
     {
-        FileTable table = await files.ConfigureAwait(false);
+        Check(options);
+        return OfAsync<T, DeltaTable>(DeltaTable.OpenAsync<T>(path, options?.Version, options?.AsOf, async, cancellationToken));
+    }
+
+    private static ValueTask<Query> DeltaAsync(string path, DeltaOptions? options, bool async, CancellationToken cancellationToken)
+    {
+        Check(options);
+        return OfAsync(DeltaTable.OpenAsync(path, options?.Version, options?.AsOf, async, cancellationToken));
+    }
+
+    private static void Check(DeltaOptions? options)
+    {
+        if (options is { Version: not null, AsOf: not null }) throw new ArgumentException("A version is named by its number or by a time, not by both.", nameof(options));
+        if (options is { Version: < 0 }) throw new ArgumentOutOfRangeException(nameof(options), options.Version, "Versions are numbered from 0.");
+    }
+
+    private static async ValueTask<Query<T>> OfAsync<T, TTable>(ValueTask<TTable> table) where TTable : OutsideTable => new(new QueryProvider(await table.ConfigureAwait(false), null), null);
+
+    private static async ValueTask<Query> OfAsync<TTable>(ValueTask<TTable> files) where TTable : OutsideTable
+    {
+        TTable table = await files.ConfigureAwait(false);
         return new((PlannedTable)LiveTable.Of(() => TableAsk.Latest(table)));
     }
 

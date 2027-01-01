@@ -24,7 +24,7 @@ internal static class FileTables
         RowMember[] members = MemberColumns.Of<T>();
         options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         ParquetDataset dataset = async ? await ParquetDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : ParquetDataset.Open(path, options);
-        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
+        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, MemberColumns.FilesAt(path));
         return new ParquetBatchSource(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns: columns);
     }
 
@@ -33,7 +33,7 @@ internal static class FileTables
         RowMember[] members = MemberColumns.Of<T>();
         options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         IpcDataset dataset = async ? await IpcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : IpcDataset.Open(path, options);
-        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
+        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, MemberColumns.FilesAt(path));
         return ReaderBatchSource.Of(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns);
     }
 
@@ -42,7 +42,7 @@ internal static class FileTables
         RowMember[] members = MemberColumns.Of<T>();
         options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         OrcDataset dataset = async ? await OrcDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : OrcDataset.Open(path, options);
-        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
+        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, MemberColumns.FilesAt(path));
         return ReaderBatchSource.Of(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns);
     }
 
@@ -51,7 +51,7 @@ internal static class FileTables
         RowMember[] members = MemberColumns.Of<T>();
         options = (options ?? new()) with { MemberTypes = MemberColumns.Types(members), Given = [] };
         AvroDataset dataset = async ? await AvroDataset.OpenAsync(path, options, cancellationToken).ConfigureAwait(false) : AvroDataset.Open(path, options);
-        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, path);
+        var (columns, retyped) = MemberColumns.Match(typeof(T), members, dataset.Schema, dataset.FileSchema, dataset.PartitionSchema, options, MemberColumns.FilesAt(path));
         return ReaderBatchSource.Of(NameOf(path), retyped is null ? dataset : dataset.Retyped(retyped), columns);
     }
 
