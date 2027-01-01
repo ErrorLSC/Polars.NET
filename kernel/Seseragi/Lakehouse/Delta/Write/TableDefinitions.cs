@@ -171,14 +171,15 @@ internal static class TableDefinitions
             : configuration;
 
     /// <summary>
-    /// Refuses columns no table can have: two whose names differ only in case, partition columns the data lacks or whose type
+    /// Refuses columns no table can have: two whose names differ only in case, fields of one struct too, partition columns the data lacks or whose type
     /// cannot partition a table, and partition columns alone.
     /// </summary>
     /// <exception cref="DeltaException">The columns are so.</exception>
     public static void CheckColumns(StructType schema, string[] partitions)
     {
-        if (schema.Fields.GroupBy(static f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(static g => g.Count() > 1) is { } twins)
-            throw new DeltaException($"Two columns are named {string.Join(" and ", twins.Select(static f => $"'{f.Name}'"))} (case does not tell names apart): give one of them another name.");
+        // (A struct's fields come behind it: of two structs that are twins themselves their own names are told.)
+        if (schema.AllFields().Select(static f => f.Path).GroupBy(static path => string.Join('\0', path), StringComparer.OrdinalIgnoreCase).FirstOrDefault(static g => g.Count() > 1) is { } twins)
+            throw new DeltaException($"Two {(twins.First().Length == 1 ? "columns" : "fields")} are named {string.Join(" and ", twins.Select(static path => $"'{string.Join('.', path)}'"))} (case does not tell names apart): give one of them another name.");
         foreach (string column in partitions)
         {
             StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");

@@ -437,12 +437,16 @@ public class DeltaTableOperationTests
 
     private sealed record SameNames(int Id, int ID);
 
+    private sealed record SameFields(int Id, SameNames S);
+
     [Fact]
     public void Columns_no_table_can_have_are_refused_where_it_is_made() => InDirectory("nocolumns", path =>
     {
         const string SameName = "Two columns are named 'Id' and 'ID' (case does not tell names apart): give one of them another name.";
         const string NoneLeft = "A table needs a column beside those it is partitioned by (Id, S), which its files do not hold: leave one of them out of the partition columns.";
         Assert.Equal(SameName, Assert.Throws<DeltaException>(() => Delta.CreateTable(path, PolarsSchema.From<SameNames>())).Message);
+        Assert.Equal("Two fields are named 'S.Id' and 'S.ID' (case does not tell names apart): give one of them another name.",
+            Assert.Throws<DeltaException>(() => Delta.CreateTable(path, PolarsSchema.From<SameFields>())).Message);
         Assert.Equal(NoneLeft, Assert.Throws<DeltaException>(() => Delta.CreateTable(path, PolarsSchema.From<Row>(), partitionBy: ["Id", "S"])).Message);
         using DataFrame twins = DataFrame.From<SameNames>([new(1, 2)]), rows = DataFrame.From<Row>([new(1, "a")]);
         Assert.Equal(SameName, Assert.Throws<DeltaException>(() => twins.Lazy().SinkDelta(path)).Message);
