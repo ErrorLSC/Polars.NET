@@ -31,7 +31,7 @@ module internal DotNetText =
     let isTextType (t: Type) =
         let t = core t
         t = typeof<double> || t = typeof<float32> || t = typeof<decimal> || t = typeof<bool> || isInteger t
-        || t = typeof<DateTime> || t = typeof<DateOnly> || t = typeof<TimeOnly>
+        || t = typeof<DateTime> || t = typeof<DateTimeOffset> || t = typeof<DateOnly> || t = typeof<TimeOnly>
 
     /// The culture an IFormatProvider argument names, when it is a constant culture.
     let tryCultureOf (provider: Expression) : CultureInfo option =
@@ -177,6 +177,7 @@ module internal DotNetText =
         | "O" | "o" when not time -> invariant "yyyy-MM-dd"
         | "O" | "o" when not date -> invariant "HH:mm:ss.fffffff"
         | "O" | "o" when t = typeof<DateTime> -> invariant "yyyy-MM-ddTHH:mm:ss.fffffff"
+        | "O" | "o" -> invariant "yyyy-MM-ddTHH:mm:ss.fffffffzzz"
         | _ when format.Length = 1 -> None
         | _ -> own format
 
@@ -193,7 +194,7 @@ module internal DotNetText =
     /// The translated value `s`, of type `t`, as .NET's ToString() writes it under `culture`, for a string
     /// concatenation, string.Format or ToString: floating values as .NET lays out their shortest round-trip digits;
     /// integers and decimals with the culture's signs and separator (a decimal keeps its column's scale, where .NET keeps
-    /// each value's own); booleans as "True" / "False"; dates and times by the culture's general patterns (G, d, t).
+    /// each value's own); booleans as "True" / "False"; dates and times by the culture's general patterns (G, d, t; a DateTimeOffset's with its offset).
     /// A callback writes the text the engine cannot (a TimeSpan, a Guid, a DateTimeOffset, a culture's own calendar or
     /// names); None where callbacks are disallowed. Values of other types are left as they are.
     let asDotNetText (culture: CultureInfo) (t: Type) (s: ScalarExpr) : ScalarExpr option =
@@ -225,7 +226,9 @@ module internal DotNetText =
             dated culture.DateTimeFormat.ShortDatePattern
         elif t = typeof<TimeOnly> then
             dated culture.DateTimeFormat.ShortTimePattern
-        elif t = typeof<TimeSpan> || t = typeof<DateTimeOffset> || t = typeof<Guid> then
+        elif t = typeof<DateTimeOffset> then
+            dated (culture.DateTimeFormat.ShortDatePattern + " " + culture.DateTimeFormat.LongTimePattern + " zzz")
+        elif t = typeof<TimeSpan> || t = typeof<Guid> then
             textByCallback culture t s
         else
             Some s

@@ -519,13 +519,13 @@ internal sealed unsafe class DateStep(int target, int times, TimestampType type,
 }
 
 /// <summary>Times counted in one unit as counted in another.</summary>
-internal sealed unsafe class TimeUnitStep(int target, int times, TimeUnit from, TimeUnit to, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+internal sealed unsafe class TimeUnitStep(int target, int times, TimeUnit from, TimeUnit to, ActiveRows? active, ScalarExpr shown, bool isLength = false) : CheckedStep(target, active, shown)
 {
     protected override int[] Inputs => [times];
 
     protected override ColumnBlock Compute(Worker worker, out ulong* failed) => TemporalBlocks.InUnit(worker.Registers[times], from, to, worker.Scratch, out failed);
 
-    protected override string Failure(Worker worker, int row) => $"The time {Text(worker, times, 0, row)} {from}s from 1970-01-01 has no count in {to}s that 64 bits hold";
+    protected override string Failure(Worker worker, int row) => $"The {(isLength ? "length of time" : "time")} {Text(worker, times, 0, row)} {from}s{(isLength ? "" : " from 1970-01-01")} has no count in {to}s that 64 bits hold";
 }
 
 /// <summary>Decimals without their last <paramref name="places"/> digits, rounded away.</summary>

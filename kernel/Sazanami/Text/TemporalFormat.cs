@@ -90,6 +90,10 @@ internal sealed class TemporalFormat
         return format.Contains('%', StringComparison.Ordinal) ? Chrono(format, target) : Net(format, target);
     }
 
+    /// <summary>The same of a .NET custom format alone: one letter is no standard format (<c>d</c> is the day), and a '%' stands before a specifier as .NET has it.</summary>
+    /// <exception cref="FormatException">The format has a specifier that does not fit the target, or is not one of .NET.</exception>
+    public static TemporalFormat CompileCustom(string format, TemporalTarget target) => Custom(format, format, target, utc: false);
+
     // ---------------------------------------------------------------- chrono (strftime)
 
     private static TemporalFormat Chrono(string format, TemporalTarget target)
@@ -243,13 +247,26 @@ internal sealed class TemporalFormat
             utc = target == TemporalTarget.Zoned && format[0] is 'u' or 'r' or 'R';
             pattern = expanded!;
         }
+        return Custom(format, pattern, target, utc);
+    }
+
+    // The custom format `pattern`, which `format` stands for.
+    private static TemporalFormat Custom(string format, string pattern, TemporalTarget target, bool utc)
+    {
         List<Op> ops = [];
         var literal = new StringBuilder();
         for (int i = 0; i < pattern.Length;)
         {
             char c = pattern[i];
             int count = 1;
-            while (i + count < pattern.Length && pattern[i + count] == c) count++;
+            // One specifier by itself: %d, whatever is behind it.
+            bool isAlone = c == '%';
+            if (isAlone)
+            {
+                if (i + 1 >= pattern.Length || pattern[i + 1] is '%' or '\'' or '"' or '\\') throw Refuse(format, "%", "no specifier is behind it");
+                c = pattern[++i];
+            }
+            while (!isAlone && i + count < pattern.Length && pattern[i + count] == c) count++;
             switch (c)
             {
                 case '\'' or '"':

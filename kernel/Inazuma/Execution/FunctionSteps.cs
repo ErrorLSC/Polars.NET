@@ -28,6 +28,17 @@ internal sealed class OffsetMonthsStep(int target, int dates, int months) : Step
     public override void Run(Worker worker) => worker.Registers[target] = TemporalBlocks.OffsetMonths(worker.Registers[dates], worker.Registers[months], worker.Scratch);
 }
 
+/// <summary>Counts of time of one register and those of another added up, or the second taken from the first; null beyond <paramref name="range"/>.</summary>
+internal sealed class MovedTimeStep(int target, int times, int lengths, bool isLess, (long Least, long Most) range) : Step
+{
+    public override IEnumerable<int> Reads => [times, lengths];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) =>
+        worker.Registers[target] = TemporalBlocks.Moved(worker.Registers[times], worker.Registers[lengths], isLess, range.Least, range.Most, worker.Scratch);
+}
+
 /// <summary>The values of a register as those of another type that stores them the same way (a date as its days, a time as its count).</summary>
 internal sealed class SameStorageStep(int target, int input) : Step
 {

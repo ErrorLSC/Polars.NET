@@ -49,7 +49,8 @@ public class LinqValueConstructionTests
         // As a key it is one value for each row, which .NET may make; not the columns of its arguments.
         Assert.Equal([1, 2], rows.DistinctBy(r => new TimeSpan(r.Hour, r.Day, 0)).Select(r => r.Id).ToArray());
         Assert.Equal([1], rows.DistinctBy(r => new TimeSpan(r.Hour * 0, r.Day * 0, 1)).Select(r => r.Id).ToArray());
-        Assert.Throws<PolarsPushdownException>(() => rows.Select(r => new DateTimeOffset(r.Stamp, r.Span)).Distinct().ToArray());
+        // An offset of the row's: the engine's own arithmetic.
+        Assert.Equal(Rows.Select(r => new DateTimeOffset(r.Stamp, r.Span)).Distinct().Order(), rows.Select(r => new DateTimeOffset(r.Stamp, r.Span)).Distinct().OrderBy(t => t).ToArray());
     }
 
     [Theory]

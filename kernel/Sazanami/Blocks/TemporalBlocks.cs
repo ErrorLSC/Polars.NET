@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -27,6 +28,15 @@ internal enum DatePart : byte
 
     /// <summary>The whole seconds of the minute.</summary>
     Second,
+
+    /// <summary>What is behind the second, in whole milliseconds: 0 to 999. This and the two behind it are counted since the second.</summary>
+    Millisecond,
+
+    /// <summary>0 to 999999.</summary>
+    Microsecond,
+
+    /// <summary>0 to 999999999.</summary>
+    Nanosecond,
 }
 
 /// <summary>Kernels over blocks of dates and times.</summary>
@@ -91,7 +101,7 @@ internal static unsafe class TemporalBlocks
 
     /// <summary>
     /// A part of each value of <paramref name="type"/> (one that has it: <see cref="HasPart"/>), as integers of
-    /// <paramref name="storage"/> (Int8, Int16 or Int32: every part fits the smallest but the day of the year).
+    /// <paramref name="storage"/> (Int8, Int16 or Int32: every part fits the smallest but the day of the year and the parts of a second).
     /// </summary>
     public static ColumnBlock Parts(in ColumnBlock block, IArrowType type, DatePart part, StorageType storage, BlockScratch scratch)
     {
@@ -111,7 +121,9 @@ internal static unsafe class TemporalBlocks
         {
             long perSecond = ArrowTypes.UnitsPerSecond(counted);
             bool isShort = type is Time32Type;
-            for (int i = 0; i < length; i++) parts[i] = OfClock((int)((isShort ? ((int*)flat.Values)[i] : ((long*)flat.Values)[i]) / perSecond), part);
+            if (part >= DatePart.Millisecond)
+                for (int i = 0; i < length; i++) parts[i] = OfSecond((isShort ? ((int*)flat.Values)[i] : ((long*)flat.Values)[i]) % perSecond, perSecond, part);
+            else for (int i = 0; i < length; i++) parts[i] = OfClock((int)((isShort ? ((int*)flat.Values)[i] : ((long*)flat.Values)[i]) / perSecond), part);
         }
         else
         {
@@ -122,6 +134,12 @@ internal static unsafe class TemporalBlocks
             else if (part == DatePart.Day) EachTime<DayPart>(values, unit, parts, length);
             else if (part == DatePart.OrdinalDay) EachTime<OrdinalDayPart>(values, unit, parts, length);
             else if (part == DatePart.Weekday) EachTime<WeekdayPart>(values, unit, parts, length);
+            else if (part >= DatePart.Millisecond)
+                for (int i = 0; i < length; i++)
+                {
+                    _ = IsoTemporal.FloorSeconds(values[i], perSecond, out long rest);
+                    parts[i] = OfSecond(rest, perSecond, part);
+                }
             else for (int i = 0; i < length; i++)
             {
                 _ = Days(values[i], perSecond, out int second);
@@ -156,6 +174,64 @@ internal static unsafe class TemporalBlocks
         DatePart.Minute => second % 3600 / 60,
         _ => second % 60,
     };
+
+    // What lies behind a second, counted in the unit of which it has so many.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int OfSecond(long rest, long perSecond, DatePart part) => (int)(rest * (1_000_000_000 / perSecond) / part switch
+    {
+        DatePart.Millisecond => 1_000_000,
+        DatePart.Microsecond => 1000,
+        _ => 1,
+    });
+
+    /// <summary>The counts that a <see cref="DateTime"/> (of a timestamp type) or a <see cref="TimeSpan"/> (of a duration type) has in the unit of <paramref name="type"/>; of nanoseconds those 64 bits hold.</summary>
+    public static (long Least, long Most) DotNetRange(IArrowType type)
+    {
+        bool isTime = type is TimestampType;
+        long perSecond = ArrowTypes.UnitsPerSecond(isTime ? ((TimestampType)type).Unit : ((DurationType)type).Unit);
+        if (perSecond > TimeSpan.TicksPerSecond) return (long.MinValue, long.MaxValue);
+        long each = TimeSpan.TicksPerSecond / perSecond;
+        return isTime ? (-EpochUnits.UnixEpochTicks / each, (DateTime.MaxValue.Ticks - EpochUnits.UnixEpochTicks) / each) : (TimeSpan.MinValue.Ticks / each, TimeSpan.MaxValue.Ticks / each);
+    }
+
+    /// <summary>
+    /// The sums of two blocks of counts in one unit (Int64), or what is left of the first (<paramref name="isLess"/>): a time and a length of time, or two such lengths.
+    /// Null where that is not among <paramref name="least"/> to <paramref name="most"/>, and so where 64 bits do not hold it.
+    /// </summary>
+    public static ColumnBlock Moved(in ColumnBlock times, in ColumnBlock lengths, bool isLess, long least, long most, BlockScratch scratch)
+    {
+        if (times.Length != lengths.Length) throw new ArgumentException($"Blocks of {times.Length} and {lengths.Length} rows.");
+        ColumnBlock a = BlockKernels.Flatten(times, StorageType.Int64, scratch), b = BlockKernels.Flatten(lengths, StorageType.Int64, scratch);
+        int length = a.Length;
+        long* moved = scratch.RentPointer<long>(length); // every row is written
+        long* from = (long*)a.Values, by = (long*)b.Values;
+        ulong* valid = BlockKernels.ValidInBoth(a, b, scratch);
+        Vector<long> beyond = Vector<long>.Zero, low = new(least), high = new(most);
+        int i = 0;
+        for (; i <= length - Vector<long>.Count; i += Vector<long>.Count)
+        {
+            Vector<long> x = Vector.Load(from + i), y = Vector.Load(by + i), sum = isLess ? x - y : x + y;
+            // (Below zero where the sign is not the one the result has.)
+            Vector<long> wrapped = isLess ? (x ^ y) & (x ^ sum) : (x ^ sum) & (y ^ sum);
+            beyond |= Vector.LessThan(wrapped, Vector<long>.Zero) | Vector.LessThan(sum, low) | Vector.GreaterThan(sum, high);
+            sum.Store(moved + i);
+        }
+        bool fits = beyond == Vector<long>.Zero;
+        for (; i < length; i++) fits &= TryMove(from[i], by[i], out moved[i]);
+        ColumnBlock result = ColumnBlock.Flat(StorageType.Int64, moved, valid, length);
+        if (fits) return result;
+        // Some row's is none, or what lies under a null.
+        ulong* failed = null;
+        for (i = 0; i < length; i++)
+            if (!TryMove(from[i], by[i], out _)) Fail(ref failed, moved, valid, i, length, scratch);
+        return failed == null ? result : DecimalBlocks.Without(result, failed, scratch);
+
+        bool TryMove(long time, long length, out long sum)
+        {
+            sum = unchecked(isLess ? time - length : time + length);
+            return (isLess ? (time ^ length) & (time ^ sum) : (time ^ sum) & (length ^ sum)) >= 0 && sum >= least && sum <= most;
+        }
+    }
 
     /// <summary>The times of day of times of <paramref name="type"/> (one that <see cref="HasYears"/> takes), in nanoseconds since midnight.</summary>
     public static ColumnBlock TimesOfDay(in ColumnBlock block, TimestampType type, BlockScratch scratch)

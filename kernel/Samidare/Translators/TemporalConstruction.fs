@@ -428,7 +428,7 @@ module internal TemporalConstruction =
         | _ -> None
 
     /// `new DateTimeOffset(dateTime)`, the date-time taken as UTC as by a cast to DateTimeOffset, and
-    /// `new DateTimeOffset(dateTime, offset)` and `new DateTimeOffset(year, ..., second, offset)` with a constant offset
+    /// `new DateTimeOffset(dateTime, offset)` and `new DateTimeOffset(year, ..., second, offset)` with an offset
     /// that .NET accepts: the instant.
     and private translateInstant (eval: ScalarExprEvaluator) (ctx: TranslationContext) (arguments: Expression list) : ScalarExpr option =
         let utc (wallClock: Expression) =
@@ -437,7 +437,16 @@ module internal TemporalConstruction =
             match PartialEvaluator.tryEvaluate offset with
             | Some(:? TimeSpan as o) when o.Ticks % TimeSpan.TicksPerMinute = 0L && o.Duration() <= TimeSpan.FromHours 14.0 ->
                 utc (Expression.Subtract(wallClock, Expression.Constant o))
-            | _ -> None
+            | Some _ -> None
+            // A row's offset: null where .NET throws (not of whole minutes, or more than 14 hours).
+            | None ->
+                Option.map2
+                    (fun instant offset ->
+                        let micros = asInt64 (ScalarExpr.Cast(offset, LogicalTypes.Duration, false))
+                        let most = TimeSpan.FromHours(14.0).Ticks / 10L
+                        nullUnless [ micros, -most, most; ScalarExpr.Binary(BinaryOp.Modulo, micros, number 60_000_000L), 0L, 0L ] LogicalTypes.DatetimeUtc instant)
+                    (utc (Expression.Subtract(wallClock, offset)))
+                    (eval ctx offset)
         match arguments with
         | [ dateTime ] when dateTime.Type = typeof<DateTime> -> utc dateTime
         | [ dateTime; offset ] when dateTime.Type = typeof<DateTime> -> at dateTime offset

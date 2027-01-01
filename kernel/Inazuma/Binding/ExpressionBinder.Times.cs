@@ -20,8 +20,10 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func.IsDtYear: true, args: [var time], returnType: LogicalType.Arrow { arrowType: Int32Type } } when TypeOf(time) is { } type && TemporalBlocks.HasYears(type):
                 return Mapped(e, time, Int32Type.Default, node, (in block, scratch) => TemporalBlocks.Years(block, type, scratch));
             case ScalarExpr.Function { func: var f, args: [var time] } when PartOf(f) is { } part && TypeOf(time) is { } type && TemporalBlocks.HasPart(type, part)
-                && TypeOf(e) is (Int8Type or Int16Type or Int32Type) and var counted && !(part == DatePart.OrdinalDay && counted is Int8Type):
+                && TypeOf(e) is (Int8Type or Int16Type or Int32Type) and var counted && !(part is DatePart.OrdinalDay or DatePart.Millisecond && counted is Int8Type || part > DatePart.Millisecond && counted is not Int32Type):
                 return Mapped(e, time, counted, node, (in block, scratch) => TemporalBlocks.Parts(block, type, part, StorageTypes.Of(counted), scratch));
+            case ScalarExpr.Function { func: var f, args: var of } when PartOf(f) is not null && TypeOf(e) is Int64Type:
+                return Bind(ScalarExpr.NewCast(ScalarExpr.NewFunction(f, of, LogicalTypes.Int32), LogicalTypes.Int64, false), node);
             // Guids and UUIDs: the same bytes in two orders.
             case ScalarExpr.Function { func: { IsUuidOfGuid: true } or { IsGuidOfUuid: true } or { IsGuidOrderKey: true }, args: [var guid] } f when TypeOf(guid) is { } own && (own is BinaryType or BinaryViewType || ArrowTypes.IsUuid(own)):
                 return Mapped(e, guid, f.func.IsUuidOfGuid ? UuidType : BinaryViewType.Default, node, TextBlocks.GuidsTurned);
@@ -62,6 +64,18 @@ internal sealed partial class ExpressionBinder
                 // Only a finer unit may have no count for a time.
                 return Failing(e, to, [times], c.isStrict, to.Unit > from.Unit, 0, node, (target, active, shown) => new TimeUnitStep(target, times, from.Unit, to.Unit, active, shown));
             }
+            // A length of time in a coarser unit is cut toward zero, as the parts of a TimeSpan are.
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: DurationType to } } c when TypeOf(c.expr) is DurationType from && from.Unit != to.Unit:
+            {
+                if (from.Unit > to.Unit)
+                {
+                    ScalarExpr by = ScalarExpr.NewLiteral(LiteralValue.NewInt64(ArrowTypes.UnitsPerSecond(from.Unit) / ArrowTypes.UnitsPerSecond(to.Unit)));
+                    return Bind(ScalarExpr.NewCast(ScalarExpr.NewBinary(BinaryOp.TruncatedDivide, ScalarExpr.NewCast(c.expr, LogicalTypes.Int64, false), by), c.targetType, false), node);
+                }
+                int lengths = Bind(c.expr, node);
+                if (lengths == None) return None;
+                return Failing(e, to, [lengths], c.isStrict, true, 0, node, (target, active, shown) => new TimeUnitStep(target, lengths, from.Unit, to.Unit, active, shown, isLength: true));
+            }
             // (Instants are counted in UTC whatever zone their type names, and a time without one is taken for UTC's.)
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: TimestampType to } } c when TypeOf(c.expr) is TimestampType from && !ValueTypes.Same(from, to):
                 return Mapped(e, c.expr, to, node, static (target, input) => new SameStorageStep(target, input));
@@ -78,6 +92,9 @@ internal sealed partial class ExpressionBinder
                 && (from, to) is (Date32Type, Int32Type) or (Int32Type, Date32Type) or (Time32Type, Int32Type) or (Int32Type, Time32Type)
                     or (Time64Type or TimestampType or DurationType, Int64Type) or (Int64Type, Time64Type or TimestampType or DurationType):
                 return Mapped(e, c.expr, to, node, static (target, input) => new SameStorageStep(target, input));
+            // The months are a date's and fit 32 bits, or the query fails.
+            case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var moved, var months] } f when TypeOf(months) is Int64Type:
+                return Bind(ScalarExpr.NewFunction(f.func, ListModule.OfArray([moved, ScalarExpr.NewCast(months, LogicalTypes.Int32, true)]), f.returnType), node);
             case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var date, var months] } when TypeOf(date) is Date32Type && TypeOf(months) is Int32Type && TypeOf(e) is Date32Type:
             {
                 int dates = Bind(date, node), by = Bind(months, node);
@@ -85,7 +102,7 @@ internal sealed partial class ExpressionBinder
                 return Made(e, Date32Type.Default, [dates, by], target => new OffsetMonthsStep(target, dates, by));
             }
             // Of a time: its day moved, and the time of day behind it.
-            case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var time, var months] } when TypeOf(time) is TimestampType { Timezone: null or "" } moved && TemporalBlocks.HasYears(moved) && TypeOf(months) is Int32Type:
+            case ScalarExpr.Function { func.IsDtOffsetMonths: true, args: [var time, var months] } when TypeOf(time) is TimestampType moved && TemporalBlocks.HasYears(moved) && TypeOf(months) is Int32Type:
             {
                 int times = Bind(time, node), by = Bind(months, node);
                 if (times == None || by == None) return None;
@@ -102,27 +119,57 @@ internal sealed partial class ExpressionBinder
                 TemporalFormat format = TemporalFormat.Compile(written, TemporalTarget.Naive);
                 return Mapped(e, time, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.TimesShown(block, shownTime.Unit, format, scratch, memo, wanted));
             }
-            // .NET's text of a date or a time, where its culture writes it as the invariant one does. (Of a date by a format of dates alone, which its midnight is written by as well.)
-            case ScalarExpr.Function { func: ScalarFunction.DtToText { format: var written, culture: var culture }, args: [var time] } when TypeOf(time) is Date32Type or TimestampType { Timezone: null or "" } && IsInvariant(written, culture):
+            // .NET's text of a date, a time, an instant (on the clocks of UTC) or a time of day, where its culture writes it as the invariant one does. (Of a date by a format of dates alone, which its midnight is written by as well.)
+            case ScalarExpr.Function { func: ScalarFunction.DtToText { format: var written, culture: var culture }, args: [var time] } when TypeOf(time) is { } type && (type is TimeType || TemporalBlocks.HasYears(type)) && IsInvariant(written, culture):
             {
-                bool isDate = TypeOf(time) is Date32Type;
                 TemporalFormat format;
                 try
                 {
-                    format = TemporalFormat.Compile(written, isDate ? TemporalTarget.Date : TemporalTarget.Naive);
+                    format = TemporalFormat.CompileCustom(written, type switch
+                    {
+                        Date32Type => TemporalTarget.Date,
+                        TimeType => TemporalTarget.Time,
+                        TimestampType { Timezone: "UTC" } => TemporalTarget.Zoned,
+                        _ => TemporalTarget.Naive,
+                    });
                 }
                 catch (FormatException)
                 {
                     return null;
                 }
-                TimeUnit unit = TypeOf(time) is TimestampType stamped ? stamped.Unit : TimeUnit.Microsecond;
-                return Mapped(e, isDate ? ScalarExpr.NewCast(time, LogicalTypes.Datetime, false) : time, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.TimesShown(block, unit, format, scratch, memo, wanted));
+                // (A time of day is that of the day counts begin at.)
+                (ScalarExpr counted, TimeUnit unit) = type switch
+                {
+                    Date32Type => (ScalarExpr.NewCast(time, LogicalTypes.Datetime, false), TimeUnit.Microsecond),
+                    Time32Type => (ScalarExpr.NewCast(time, LogicalTypes.Time, false), TimeUnit.Nanosecond),
+                    Time64Type ofDay => (time, ofDay.Unit),
+                    _ => (time, ((TimestampType)type).Unit),
+                };
+                return Mapped(e, counted, StringViewType.Default, node, (in block, scratch, memo, wanted) => TextBlocks.TimesShown(block, unit, format, scratch, memo, wanted));
             }
-            // The time between two times, in the unit of both.
-            case ScalarExpr.Binary { op.IsSubtract: true } between when TypeOf(between.left) is TimestampType later && TypeOf(between.right) is TimestampType earlier && later.Unit == earlier.Unit:
+            // Times and lengths of time. (What they are say the registers: the type the plan gives the time between two times is that of a time.)
+            case ScalarExpr.Binary { op: { IsAdd: true } or { IsSubtract: true } } b when TypeOf(b.left) is TimestampType or DurationType && TypeOf(b.right) is TimestampType or DurationType:
             {
-                ScalarExpr length = ScalarExpr.NewBinary(BinaryOp.Subtract, ScalarExpr.NewCast(between.left, LogicalTypes.Int64, false), ScalarExpr.NewCast(between.right, LogicalTypes.Int64, false));
-                return Bind(ScalarExpr.NewCast(length, LogicalType.NewArrow(DurationType.FromTimeUnit(later.Unit)), false), node);
+                int left = Bind(b.left, node), right = Bind(b.right, node);
+                if (left == None || right == None) return None;
+                // In the unit of both; of two units in microseconds, those of .NET's values here.
+                if (UnitOf(left) != UnitOf(right) && ((left = InMicroseconds(left)) == None || (right = InMicroseconds(right)) == None)) return None;
+                TimeUnit unit = UnitOf(left);
+                if (TypeOf(right) is TimestampType)
+                {
+                    if (!b.op.IsSubtract || TypeOf(left) is not TimestampType) return null;
+                    ScalarExpr length = ScalarExpr.NewBinary(BinaryOp.Subtract, ScalarExpr.NewCast(Name(left), LogicalTypes.Int64, false), ScalarExpr.NewCast(Name(right), LogicalTypes.Int64, false));
+                    return Bind(ScalarExpr.NewCast(length, LogicalType.NewArrow(DurationType.FromTimeUnit(unit)), false), node);
+                }
+                return Moved(left, right, b.op.IsSubtract);
+            }
+            case ScalarExpr.Unary { op.IsNegate: true } negated when TypeOf(negated.expr) is TimestampType or DurationType:
+            {
+                int length = Bind(negated.expr, node);
+                if (length == None) return None;
+                if (TypeOf(length) is not DurationType type) return null;
+                int zero = Bind(ScalarExpr.NewCast(ScalarExpr.NewLiteral(LiteralValue.NewInt64(0)), LogicalType.NewArrow(type), false), node);
+                return zero == None ? None : Moved(zero, length, isLess: true);
             }
             case ScalarExpr.Function { func: ScalarFunction.StrPTime { format: var written }, args: [var text] } when IsText(text):
             {
@@ -139,10 +186,9 @@ internal sealed partial class ExpressionBinder
                 return null;
         }
 
-        // Whether a culture writes what a custom format asks for as the invariant one does. (A '%' is .NET's too, and strftime's here.)
+        // Whether a culture writes what a custom format asks for as the invariant one does.
         static bool IsInvariant(string format, string culture)
         {
-            if (format.Contains('%')) return false;
             if (culture.Length == 0) return true;
             System.Globalization.DateTimeFormatInfo own = System.Globalization.CultureInfo.GetCultureInfo(culture).DateTimeFormat, plain = System.Globalization.CultureInfo.InvariantCulture.DateTimeFormat;
             return own.Calendar is System.Globalization.GregorianCalendar && !format.Contains('g')
@@ -162,8 +208,23 @@ internal sealed partial class ExpressionBinder
             { IsDtHour: true } => DatePart.Hour,
             { IsDtMinute: true } => DatePart.Minute,
             { IsDtSecond: true } => DatePart.Second,
+            { IsDtMillisecond: true } => DatePart.Millisecond,
+            { IsDtMicrosecond: true } => DatePart.Microsecond,
+            { IsDtNanosecond: true } => DatePart.Nanosecond,
             _ => null,
         };
+
+        TimeUnit UnitOf(int register) => TypeOf(register) is TimestampType time ? time.Unit : ((DurationType)TypeOf(register)).Unit;
+
+        int InMicroseconds(int register) => UnitOf(register) == TimeUnit.Microsecond ? register
+            : Bind(ScalarExpr.NewCast(Name(register), LogicalType.NewArrow(TypeOf(register) is TimestampType time ? new TimestampType(TimeUnit.Microsecond, time.Timezone) : DurationType.Microsecond), false), node);
+
+        // A time or a length of time moved by a length of its unit: null beyond what .NET's type holds, where .NET throws.
+        int Moved(int times, int lengths, bool isLess)
+        {
+            IArrowType type = TypeOf(times);
+            return Made(e, type, [times, lengths], target => new MovedTimeStep(target, times, lengths, isLess, TemporalBlocks.DotNetRange(type)));
+        }
 
         // The dates of times: only those in seconds or milliseconds reach days that no date counts, which fail a strict cast on the rows of its branch and are null otherwise.
         int Dated(ScalarExpr time, TimestampType type, bool strict)
