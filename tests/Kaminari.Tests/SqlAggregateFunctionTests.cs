@@ -62,6 +62,7 @@ public sealed class SqlAggregateFunctionTests
     [InlineData("map_values(histogram(x, [2, 3]) OVER (ORDER BY x))", "[1, 0]/[2, 0]/[2, 1]/[2, 1, 1]")]
     [InlineData("kurtosis_pop(x) OVER (PARTITION BY x % 2)", "-2/-2/-2/-2")]
     [InlineData("count(DISTINCT x // 2) OVER (ORDER BY x ROWS 1 PRECEDING)", "1/2/1/2")]
+    [InlineData("count(DISTINCT 7) OVER (ORDER BY x ROWS 1 PRECEDING)", "1/1/1/1")]
     [InlineData("sum(DISTINCT x // 2) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)", "3/3/3/2")]
     [InlineData("avg(DISTINCT x // 2) OVER (ORDER BY x ROWS 2 PRECEDING)", "0/0.5/0.5/1.5")]
     [InlineData("quantile_disc(x, 0.7) OVER (ORDER BY x ROWS 2 PRECEDING EXCLUDE CURRENT ROW)", "NULL/1/2/3")]

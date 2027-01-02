@@ -27,8 +27,8 @@ internal sealed partial class ExpressionBinder
         if (SpanOf(frame, orderBy, keys) is not var (span, reversed, distances)) return Refused();
         if (function is ScalarExpr.Aggregation { expr: var over } aggregation)
         {
-            // How many rows have a value that all have is how many there are.
-            if (aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
+            // How many rows have a value that all have is how many there are; counted once it is one.
+            if (!once && aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
             if (Aggregate(aggregation, scope, node, whole, where, steps, mayBeNarrow: true) is not { } aggregate) return null;
             if (aggregate.Lists && aggregate.Steps.Length > 0) return Refused();
             WindowFunction ofFrame = new(WindowKind.Aggregate, aggregate with { Distinct = aggregate.Distinct || once }) { Frame = distances ?? DistancesOf(span, reversed) };
