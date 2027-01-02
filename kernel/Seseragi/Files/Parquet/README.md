@@ -77,8 +77,10 @@ A read is planned when its enumeration starts, then decoded row group by row gro
 * **Row filters** (`Filter` in Samidare's IR, with `FilterRows`): late materialization. The filter is lowered into a
   Sazanami `FilterProgram` over the columns as read; its columns are decoded first (string columns as dictionaries
   where their chunks are, decimals where the chunk's dictionary is small: each entry is tested once), the program
-  evaluated batch by batch (parts that compare other decimals behind the rest, their columns read for the rows the rest
-  keeps, where the file is at hand and not fetched), then the other selected columns are read for the
+  evaluated batch by batch. Where the file is at hand and not fetched, it is evaluated in two parts, the second's columns
+  read for the rows the first keeps: the parts of a column of whole numbers or dates that leaves few rows by its
+  statistics (`Pruning/FilterShare`) come before all others, else those that compare other decimals behind the rest.
+  Then the other selected columns are read for the
   rows kept only: masked (their readers append only the rows kept) when nearly every page holds a kept row, else by
   row ranges, passing over the pages without one. A selected column the filter read is not read again: the others
   are then read in the filter's batches, either way, and lie beside it. Row groups keeping no row deliver

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
@@ -154,9 +155,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         IRowTest? ahead = tests.FirstOrDefault(static t => t.ComesFirst);
         if (tests.Length > 0 && ahead is null && _columns.All(c => c.IsFlat && (Filtered(c.Field.Name) || tests.Any(t => t.Columns.Contains(c.Field.Name)))))
             tests = _columns.All(c => Filtered(c.Field.Name)) ? [] : [.. tests.Where(t => t.Columns.All(Filtered))];
-        // The comparisons of decimals (checked as they are decoded, in 128 bits twice as wide as other numbers) behind the filter's other parts, for the rows those keep.
-        // Not where chunks are fetched: a pass of reads more is a round trip more.
-        if (program is not null && !_fetch && Split(options.Filter!, all, HasEntries) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
+        // What costs more behind the filter's other parts, for the rows those keep: all but the column that leaves few rows, or the comparisons of decimals (checked as
+        // they are decoded, in 128 bits twice as wide as other numbers). Not where chunks are fetched: a pass of reads more is a round trip more.
+        if (program is not null && !_fetch && Split(options.Filter!, all, HasEntries, ValuesOf) is (var first, var behind)) (program, tests) = (first, [behind, .. tests]);
         // The filter behind a test of another column that leaves out nearly every row (which row groups are read is the filter's statistics' to say all the same).
         if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
             (program, tests) = (Everything(ahead), [ahead, new ProgramTest(program), .. tests.Where(t => t != ahead)]);
@@ -177,6 +178,28 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         // Whether the decimals of a column are few in every row group read: tested once an entry, they cost the filter's first pass little.
         bool HasEntries(ColumnMapping column) => column.Read.Leaf is { } leaf && rowGroups.All(g => file.Thrift.RowGroups[g].Columns[leaf.LeafIndex].MetaData is { } meta && HasSmallDictionary(leaf, meta));
 
+        // The least and the greatest value of a column of whole numbers or dates in the row groups read, where each of them says so.
+        (long From, long To)? ValuesOf(ColumnMapping column)
+        {
+            if (column.Read.Leaf is not { } leaf || column.Field.DataType is not (Int8Type or Int16Type or Int32Type or Int64Type or Date32Type) || leaf.Element.Type is not (ParquetType.Int32 or ParquetType.Int64)) return null;
+            Pruning.BoundOrder order = new(leaf.Element.Type == ParquetType.Int32 ? StoredBounds.Int32 : StoredBounds.Int64);
+            (long From, long To)? values = null;
+            foreach (int g in rowGroups)
+            {
+                if (_bounds.Pick(file.Thrift.RowGroups[g].Columns[leaf.LeafIndex].MetaData?.Statistics, leaf.LeafIndex, order) is not ({ } least, { } greatest)
+                    || Whole(least) is not { } from || Whole(greatest) is not { } to) return null;
+                values = values is var (low, high) ? (Math.Min(low, from), Math.Max(high, to)) : (from, to);
+            }
+            return values;
+
+            static long? Whole(byte[] bound) => bound.Length switch
+            {
+                sizeof(int) => BinaryPrimitives.ReadInt32LittleEndian(bound),
+                sizeof(long) => BinaryPrimitives.ReadInt64LittleEndian(bound),
+                _ => null,
+            };
+        }
+
         // Whether the filter reads the column, whole.
         bool Filtered(string name) => program is not null && program.Columns.Any(p => p.Path.Length == 1 && p.Path[0] == name);
 
@@ -193,18 +216,27 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// A filter in two: the parts that read no decimal, and those that do, of flat columns alone, but for decimals that
-    /// <paramref name="hasEntries"/> says are few; null where either is none (a part that is not lowered is in neither, as it is not in the whole).
+    /// A filter in two, the second for the rows the first keeps. Where a column of whole numbers or dates leaves few rows (<see cref="FewFrom"/>), by what
+    /// <paramref name="valuesOf"/> says it has: the parts of that column alone, and the others of flat columns. Else the parts that read no decimal, and those
+    /// that do, of flat columns alone, but for decimals that <paramref name="hasEntries"/> says are few. Null where either is none (a part that is not
+    /// lowered is in neither, as it is not in the whole).
     /// </summary>
-    private static (FilterProgram First, ProgramTest Decimals)? Split(ScalarExpr filter, ColumnMapping[] all, Func<ColumnMapping, bool> hasEntries)
+    private static (FilterProgram First, ProgramTest Behind)? Split(ScalarExpr filter, ColumnMapping[] all, Func<ColumnMapping, bool> hasEntries, Func<ColumnMapping, (long From, long To)?> valuesOf)
     {
-        ILookup<bool, ScalarExpr> parts = FilterShapes.conjuncts(filter).ToLookup(part =>
+        (ScalarExpr Part, ColumnMapping[] Read)[] conjuncts = [.. FilterShapes.conjuncts(filter).Select(part =>
+            (part, (ColumnMapping[])[.. ScalarExprOps.collectColumns(part).Select(name => System.Array.Find(all, a => a.Field.Name == name)).OfType<ColumnMapping>()]))];
+        ColumnMapping? few = null;
+        double least = FewFrom;
+        foreach (var parts in conjuncts.Where(static c => c.Read is [{ IsFlat: true }]).GroupBy(static c => c.Read[0]))
         {
-            ColumnMapping[] read = [.. ScalarExprOps.collectColumns(part).Select(name => System.Array.Find(all, a => a.Field.Name == name)).OfType<ColumnMapping>()];
-            return read.All(static c => c.IsFlat) && read.Any(c => c.Field.DataType is Decimal64Type or Decimal128Type && !hasEntries(c));
-        });
-        // (The decimals first: most filters have none, and the rest may list many values, not to be lowered again for nothing.)
-        return Lowered(parts[true]) is { } decimals && Lowered(parts[false]) is { } first ? (first, new ProgramTest(decimals)) : null;
+            if (parts.Count() == conjuncts.Length || valuesOf(parts.Key) is not { } values) continue;
+            double share = Pruning.FilterShare.Of(parts.Select(static c => c.Part), parts.Key.Field.DataType, values);
+            if (share <= least) (few, least) = (parts.Key, share);
+        }
+        ILookup<bool, ScalarExpr> split = conjuncts.ToLookup(c => c.Read.All(static r => r.IsFlat)
+            && (few is not null ? c.Read is not [var only] || only != few : c.Read.Any(r => r.Field.DataType is Decimal64Type or Decimal128Type && !hasEntries(r))), static c => c.Part);
+        // (Those behind first: most filters have none, and the rest may list many values, not to be lowered again for nothing.)
+        return Lowered(split[true]) is { } behind && Lowered(split[false]) is { } first ? (first, new ProgramTest(behind)) : null;
 
         FilterProgram? Lowered(IEnumerable<ScalarExpr> parts) =>
             parts.Any() && FilterLowering.lower(new Apache.Arrow.Schema([.. all.Select(c => c.Field)], null),
@@ -281,6 +313,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// work itself, and less of it with the tests at any share.
     /// </summary>
     internal const double LateTestsFrom = 1.0 / 8;
+
+    /// <summary>
+    /// The share of a column's values that a filter asks for at most for its other parts to be asked behind it, of the rows left. Measured over the 99 queries of TPC-DS
+    /// (SF10, 16 threads): the same from a tenth to a half, two of them 11 % faster (Q49, Q66), none slower.
+    /// </summary>
+    internal const double FewFrom = 0.25;
 
     private int _denseUnits, _sparseUnits, _maskedUnits, _scatteredUnits, _testedUnits;
     private long _rowsKept;

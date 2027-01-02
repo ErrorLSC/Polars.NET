@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Files.Parquet.Pruning;
 
 namespace Seseragi.Files.Tests.Parquet;
 
@@ -880,6 +881,44 @@ public sealed class ParquetRowTestsTests : IDisposable
             Assert.Equal(Enumerable.Range(5000, 5000).Select(static i => (long)i).Where(static id => KeyOf(id) is < 300), read.Ids);
             Assert.Equal(first ? 6000 : 5000, key.Asked);
         }
+    }
+
+    /// <summary>
+    /// The part of a filter by the column that leaves few rows, as the statistics have it, comes before its other parts: their columns are read for the rows
+    /// left. Parts that leave most rows are asked all at once.
+    /// </summary>
+    [Theory]
+    [InlineData(100, 149, true)]
+    [InlineData(100, 899, false)]
+    public void ThePartOfAFilterThatLeavesFewRows_IsAskedFirst(long from, long to, bool split)
+    {
+        string path = Write($"few-{from}-{to}.parquet", pageIndex: false);
+        ScalarExpr filter = And(And(Compare(BinaryOp.GtEq, "g", 1), Compare(BinaryOp.GtEq, "k", from)), And(Compare(BinaryOp.LtEq, "k", to), Compare(BinaryOp.Lt, "id", 9000)));
+        Delivery read = Read(path, new ParquetReadOptions { Filter = filter, FilterRows = true, MaxDegreeOfParallelism = 1 });
+        Assert.Equal(Ids().Where(id => id % 10 >= 1 && id < 9000 && KeyOf(id) >= from && KeyOf(id) <= to), read.Ids);
+        Assert.Equal(split, read.Tested > 0);
+
+        static ScalarExpr And(ScalarExpr a, ScalarExpr b) => ScalarExpr.NewBinary(BinaryOp.And, a, b);
+        static ScalarExpr Compare(BinaryOp op, string column, long value) => ScalarExpr.NewBinary(op, ScalarExpr.NewColumn(column), ScalarExpr.NewLiteral(LiteralValue.NewInt64(value)));
+    }
+
+    /// <summary>The share of a column's values from 1 to 100 that the tests of it leave: ranges meet, a list counts its values, what says nothing of either leaves all.</summary>
+    [Fact]
+    public void TheShareOfAColumnsValuesAFilterAsksFor()
+    {
+        ScalarExpr k = ScalarExpr.NewColumn("k");
+        Assert.Equal(0.1, Share(Binary(BinaryOp.Gt, k, 20), Binary(BinaryOp.LtEq, k, 30)), 12);
+        Assert.Equal(0.2, Share(ScalarExpr.NewBinary(BinaryOp.GtEq, ScalarExpr.NewLiteral(LiteralValue.NewInt64(20)), k)), 12);
+        Assert.Equal(0.01, Share(Binary(BinaryOp.Eq, k, 7)), 12);
+        Assert.Equal(0, Share(Binary(BinaryOp.Gt, k, 500)), 12);
+        Assert.Equal(1, Share(Binary(BinaryOp.NotEq, k, 7), ScalarExpr.NewUnary(UnaryOp.IsNotNull, k)), 12);
+        Assert.Equal(0.02, Share(ScalarExpr.NewInList(k, InListSource.NewLiterals(Microsoft.FSharp.Collections.ListModule.OfArray<LiteralValue>([LiteralValue.NewInt64(3), LiteralValue.NewInt64(90)])), false, false)), 12);
+        DateOnly day = new(2001, 12, 1);
+        long first = day.DayNumber - new DateOnly(1970, 1, 1).DayNumber;
+        Assert.Equal(0.1, FilterShare.Of([ScalarExpr.NewBinary(BinaryOp.Lt, k, ScalarExpr.NewLiteral(LiteralValue.NewDate(day.AddDays(1))))], Date32Type.Default, (first, first + 9)), 12);
+
+        static ScalarExpr Binary(BinaryOp op, ScalarExpr column, long value) => ScalarExpr.NewBinary(op, column, ScalarExpr.NewLiteral(LiteralValue.NewInt64(value)));
+        static double Share(params ScalarExpr[] conjuncts) => FilterShare.Of(conjuncts, Int64Type.Default, (1, 100));
     }
 
     [Fact]
