@@ -53,7 +53,9 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
   keeps its rows (`KeepSink`). Its readers then see the same rows in the same order, which numbers given to them rely on.
   What a query's text repeats is found once the plan is optimized (Samidare's `RepeatedSubplans`): subplans that are the same but for their columns' names. Groupings of the same rows by the same keys, and aggregates of all of the same rows, are made one that computes what each of them asks for.
 * **A table a query names several times** is read once, its rows kept for all, where the optimizer reckons that to cost less than
-  reading it for each (`SharedReads` in Samidare): dimensions mostly, not facts of which each reader's joins leave few.
+  reading it for each (`SharedReads` in Samidare): dimensions mostly, and facts
+  that every reader joins with a filtered dimension by the same column, of which the rows with a key of one of these are kept. What a read costs by itself, as of a text file that is gone
+  through from end to end whatever is read of it, the source says.
 * **Strings of small tables as numbers.** Where many rows are grouped by strings of a small table, and windows or joins behind the grouping go on by them, the plan has
   a number in their place, and fetches the strings where their values are first needed (Samidare's `NumberedStrings`).
 * **Joins.** One side ends a stage, which keeps its rows and builds a table of them (`Sazanami/Joining`); the other side's

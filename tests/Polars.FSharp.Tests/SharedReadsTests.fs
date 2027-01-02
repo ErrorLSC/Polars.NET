@@ -21,9 +21,11 @@ module SharedReadsTests =
             member _.EstimatedRows = rows
 
     /// One decoded as it is read, whose rows come in an order it says.
-    type private File(rows: int64 option, schema: LogicalSchema, order: string list) =
+    type private File(rows: int64 option, schema: LogicalSchema, order: string list, rowCost: float) =
         inherit Held(rows, schema)
-        interface ISourceDecoding
+        new(rows, schema, order) = File(rows, schema, order, 0.0)
+        interface ISourceDecoding with
+            member _.RowCost = rowCost
         interface ISourceOrdering with
             member _.RowOrder = order |> List.map (fun c -> { Column = c; Descending = false; NullsLast = ValueNone })
 
@@ -55,7 +57,7 @@ module SharedReadsTests =
         look plan
         found.Values |> List.ofSeq
 
-    let private sharedOf sources plan = shared (SharedReads.apply sources plan)
+    let private sharedOf sources plan = shared (SharedReads.apply true sources plan)
 
     /// The names of those who bought something, of two kinds of rows.
     let private named how = union (select [ "name"; "city" ] (join (filter (eq "v" 1L) sales) (how people) "who" "id")) (select [ "name"; "city" ] (join (filter (eq "w" 1L) sales) (how people) "who" "id"))
@@ -71,7 +73,8 @@ module SharedReadsTests =
         let anyOrder left right = join left right "who" "id"
         let inOrder left right = LogicalPlan.Join(left, right, [ col "who" ], [ col "id" ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
         Assert.DoesNotContain(people, sharedOf (tables 1_000_000L) (union (few anyOrder) (few anyOrder)))
-        Assert.Contains(people, sharedOf (tables 1_000_000L) (union (few inOrder) (few inOrder)))
+        // (Where the joins would read it whole, those few rows are read once for both.)
+        Assert.Contains(sharedOf (tables 1_000_000L) (union (few inOrder) (few inOrder)), fun body -> match body with LogicalPlan.Join(read, _, _, _, JoinKind.Semi, _, _, _, _) -> read = people | _ -> false)
 
     /// What a table is that is not read once: in memory, of rows nobody counted, in an order it says, more than is to be kept.
     [<Fact>]
@@ -105,7 +108,7 @@ module SharedReadsTests =
     let ``Readers keep their filters`` () =
         let plan = union (select [ "name" ] (filter (eq "born" 1L) people)) (select [ "name" ] (filter (eq "born" 2L) people))
         let read = LogicalPlan.Shared(1, filter (either (eq "born" 1L) (eq "born" 2L)) people)
-        Assert.Equal(union (select [ "name" ] (filter (eq "born" 1L) read)) (select [ "name" ] (filter (eq "born" 2L) read)), SharedReads.apply (tables 100_000L) plan)
+        Assert.Equal(union (select [ "name" ] (filter (eq "born" 1L) read)) (select [ "name" ] (filter (eq "born" 2L) read)), SharedReads.apply true (tables 100_000L) plan)
 
     /// Many different tests of one row each cost more than reading the rows again.
     [<Fact>]
@@ -119,3 +122,27 @@ module SharedReadsTests =
         let checked' = ScalarExpr.Binary(BinaryOp.Eq, checkedNarrow LogicalTypes.Int32 (ScalarExpr.Literal(LiteralValue.Bool true)) (col "born"), ScalarExpr.Literal(LiteralValue.Int32 1))
         for body in sharedOf (tables 100_000L) (union (select [ "name" ] (filter checked' people)) (select [ "name" ] (filter (eq "born" 2L) people))) do
             Assert.Equal(people, body)
+
+    let private ofYear year columns = select columns (join sales (filter (eq "year" year) calendar) "day" "d")
+
+    /// Of a file whose rows are gone through from end to end for each reader.
+    [<Fact>]
+    let ``Facts are read once for the keys of every reader where each read costs`` () =
+        let costly = tables 1L |> Array.mapi (fun i other -> if i = 1 then SourceBinding.Table(File(Some 10_000_000L, facts, [], 2.0)) else other)
+        // The same days: kept once. The calendar is read by the filter both have.
+        let same = union (ofYear 2001L [ "v" ]) (ofYear 2001L [ "w" ])
+        Assert.Contains(sharedOf costly same, fun body -> match body with LogicalPlan.Join(read, _, [ ScalarExpr.Column "day" ], _, JoinKind.Semi, _, _, _, _) -> read = sales | _ -> false)
+        // Days of two years: of either.
+        let either' = sharedOf costly (union (ofYear 2001L [ "v" ]) (ofYear 2002L [ "w" ]))
+        Assert.Contains(either', fun body -> match body with LogicalPlan.Join(_, LogicalPlan.Union _, _, _, JoinKind.Semi, _, _, _, _) -> true | _ -> false)
+        // One reader wants them all.
+        Assert.DoesNotContain(sharedOf costly (union (ofYear 2001L [ "v" ]) (select [ "w" ] sales)), fun body -> match body with LogicalPlan.Join _ -> true | _ -> false)
+
+    /// What a window gives a row is of rows the keys would leave out.
+    [<Fact>]
+    let ``Keys do not reach beneath what reads other rows`` () =
+        let costly = tables 1L |> Array.mapi (fun i other -> if i = 1 then SourceBinding.Table(File(Some 10_000_000L, facts, [], 2.0)) else other)
+        let total = ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Sum, Some(col "v"), false), [ col "who" ], [], WindowFrame.Partition)
+        let totals = LogicalPlan.Project(sales, [ "day", col "day"; "t", total ])
+        let plan = union (select [ "t" ] (join totals (filter (eq "year" 2001L) calendar) "day" "d")) (ofYear 2001L [ "w" ])
+        Assert.DoesNotContain(sharedOf costly plan, fun body -> match body with LogicalPlan.Join _ -> true | _ -> false)

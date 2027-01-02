@@ -105,6 +105,9 @@ internal abstract class DatasetBatchSource : INarrowDecimals, ISourceDecoding
         return reader.FiltersExactly;
     }
 
+    /// <summary>What a row costs before a value of it is decoded (<see cref="ISourceDecoding"/>): none in formats that keep a column's values together.</summary>
+    public virtual double RowCost => 0;
+
     public virtual bool ReadsFields => false;
 
     // (One given in another type than the dataset's is converted to that anyway.)

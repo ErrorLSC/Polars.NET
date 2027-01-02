@@ -2058,7 +2058,10 @@ type internal ISourceOrdering =
 
 /// A table source whose values are made as they are read (decoded from a file), each time they are: read twice, it is worked for twice. One that has
 /// them in memory is not such a source.
-type ISourceDecoding = interface end
+type ISourceDecoding =
+    /// What a row costs each time the source is read before any value of it is decoded, a value of 64 bits decoded being 1: none where the columns lie apart, each found at once;
+    /// where rows are text or records one behind another, every column of theirs is gone through to find the next, whatever is read of them and whichever rows are left out.
+    abstract member RowCost: float
 
 /// Statistics a table source may offer the optimizer. They steer plan choices only, never results.
 type ISourceStatistics =

@@ -10,8 +10,13 @@ open Kaminari.Samidare.IR
 /// the values, and goes through the copy for each. So a dimension of names that three branches join (TPC-DS Q38) is read once; a table of facts whose
 /// first reader wants a day's rows and whose second looks two columns up (Q16) is not.
 ///
-/// The costs are of a column's values, told apart by width alone, and rough: they are to tell a read of all from one that leaves out most. It runs behind the
-/// passes that move filters and choose the joins, on tables that are decoded as they are read (ISourceDecoding), of known rows, in no order they say:
+/// The costs are of a column's values, told apart by width alone, and rough: they are to tell a read of all from one that leaves out most. What a row
+/// costs however little of it is read, as in a file of text, which is gone through from end to end by each reader, its source says (ISourceDecoding).
+///
+/// A table of facts whose every reader is joined by one column with a filtered dimension (Q32: a date's rows of some items, and the average of that date's) is read once too: the
+/// rows whose key one of these dimensions has are kept, and the joins stay as they are.
+///
+/// It runs behind the passes that move filters and choose the joins, on tables that are decoded as they are read (ISourceDecoding), of known rows, in no order they say:
 /// rows kept are not merged or grouped as they come.
 module internal SharedReads =
 
@@ -32,6 +37,13 @@ module internal SharedReads =
     /// The most memory the rows kept may take: a query is to hold no large table.
     let private mostBytes = 256.0 * 1024.0 * 1024.0
 
+    /// The column of the keys that the rows kept have.
+    [<Literal>]
+    let private keyColumn = "__read_key"
+
+    /// A join above that leaves out every row whose `Column` is not among the keys that `From`, a table and its filters, gives in `keyColumn`.
+    type private KeySet = { Column: string; From: LogicalPlan }
+
     /// A place that reads a table.
     type private Reader =
         {
@@ -42,6 +54,7 @@ module internal SharedReads =
             /// The columns of the keys by which joins above leave the fewest of its rows, and the share that all of them leave.
             Keys: Set<string>
             Kept: float
+            KeySets: KeySet list
         }
 
     /// What is asked of a node by those above it.
@@ -52,6 +65,8 @@ module internal SharedReads =
             /// The share of the rows left by the join of `Keys`, and by all.
             Least: float
             Kept: float
+            /// The keys that rows without one of are not asked for.
+            KeySets: KeySet list
         }
 
     /// How many comparisons a filter makes of a row.
@@ -64,25 +79,54 @@ module internal SharedReads =
     let private columnsOf (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames |> Set.ofList
     let private readBy (exprs: ScalarExpr seq) = exprs |> Seq.map ScalarExprOps.collectColumns |> Set.unionMany
 
-    let private fromAll (columns: Set<string>) = { Columns = columns; Keys = Set.empty; Least = 1.0; Kept = 1.0 }
+    let private fromAll (columns: Set<string>) = { Columns = columns; Keys = Set.empty; Least = 1.0; Kept = 1.0; KeySets = [] }
+
+    /// The key sets of the columns that `source` finds beneath a node that gives each of its rows by that row alone.
+    let private beneath (source: string -> string option) (sets: KeySet list) =
+        sets |> List.choose (fun set -> source set.Column |> Option.map (fun column -> { set with Column = column }))
+
+    let private copied (made: (string * ScalarExpr) list) (name: string) =
+        made |> List.tryPick (fun (column, e) -> match e with ScalarExpr.Column source when column = name -> Some source | _ -> None)
+
+    let private isRepeatable (e: ScalarExpr) = RepeatedSubplans.isRepeatable e && not (ScalarExprOps.dependsOnOtherRows e || ScalarExprOps.raises e)
+
+    /// The keys a table with filters of its own gives in column `key`, read anew; None for any other plan, and a table whole. Without what names the columns have for
+    /// the join, so that two readers' keys of the same rows are the same plan.
+    let private keysOf (key: string) (plan: LogicalPlan) : LogicalPlan option =
+        let rec isFiltered (plan: LogicalPlan) =
+            match plan with
+            | LogicalPlan.Scan _ -> Some false
+            | LogicalPlan.Filter(input, predicate) when isRepeatable predicate -> isFiltered input |> Option.map (fun _ -> true)
+            | LogicalPlan.Shared(_, input) -> isFiltered input
+            | LogicalPlan.Project(input, made) when made |> List.forall (fun (_, e) -> e.IsColumn) -> isFiltered input
+            | _ -> None
+        let rec named (key: string) (plan: LogicalPlan) =
+            match plan with
+            | LogicalPlan.Project(input, made) -> copied made key |> Option.bind (fun source -> named source input)
+            | _ -> Some(LogicalPlan.Project(plan, [ keyColumn, ScalarExpr.Column key ]))
+        if isFiltered plan = Some true then named key plan else None
 
     /// What is asked of each input of a node; `rows`: how many a plan is estimated to have.
     let private ofInputs (rows: LogicalPlan -> float) (asked: Asked) (node: LogicalPlan) : (LogicalPlan * Asked) list =
         // The columns that some of a node's are made of.
         let madeOf (made: (string * ScalarExpr) list) (names: Set<string>) = made |> List.filter (fun (name, _) -> names.Contains name) |> List.map snd |> readBy
         match node with
-        | LogicalPlan.Filter(input, predicate) -> [ input, { asked with Columns = asked.Columns + ScalarExprOps.collectColumns predicate } ]
+        | LogicalPlan.Filter(input, predicate) ->
+            [ input, { asked with
+                        Columns = asked.Columns + ScalarExprOps.collectColumns predicate
+                        KeySets = (if ScalarExprOps.dependsOnOtherRows predicate then [] else asked.KeySets) } ]
         | LogicalPlan.Project(input, made) when made |> List.forall (snd >> ScalarExprOps.dependsOnOtherRows >> not) ->
-            [ input, { asked with Columns = madeOf made asked.Columns; Keys = madeOf made asked.Keys } ]
+            [ input, { asked with Columns = madeOf made asked.Columns; Keys = madeOf made asked.Keys; KeySets = beneath (copied made) asked.KeySets } ]
         | LogicalPlan.Project(input, made) -> [ input, fromAll (madeOf made asked.Columns) ]
         | LogicalPlan.WithColumns(input, made) ->
             let names = made |> List.map fst |> Set.ofList
-            let beneath (columns: Set<string>) = (columns - names) + madeOf made columns
-            [ input, { asked with Columns = beneath asked.Columns; Keys = beneath asked.Keys } ]
+            let read (columns: Set<string>) = (columns - names) + madeOf made columns
+            let sets = if made |> List.exists (snd >> ScalarExprOps.dependsOnOtherRows) then [] else asked.KeySets
+            [ input, { asked with Columns = read asked.Columns; Keys = read asked.Keys; KeySets = beneath (fun c -> if names.Contains c then copied made c else Some c) sets } ]
         | LogicalPlan.Rename(input, existing, renamed) ->
             let back = List.zip renamed existing |> Map.ofList
-            let beneath = Set.map (fun c -> back.TryFind c |> Option.defaultValue c)
-            [ input, { asked with Columns = beneath asked.Columns; Keys = beneath asked.Keys } ]
+            let original c = back.TryFind c |> Option.defaultValue c
+            [ input, { asked with Columns = Set.map original asked.Columns; Keys = Set.map original asked.Keys; KeySets = beneath (original >> Some) asked.KeySets } ]
         | LogicalPlan.GroupBy(input, keys, aggs, having, _) -> [ input, fromAll (readBy (keys @ List.map snd aggs @ Option.toList having)) ]
         | LogicalPlan.GroupingSets(input, spec) -> [ input, fromAll (readBy (List.map snd (spec.KeyAliases @ spec.Aggs))) ]
         | LogicalPlan.Sort(input, orderings) -> [ input, { asked with Columns = asked.Columns + readBy (orderings |> List.map _.Expr) } ]
@@ -96,11 +140,16 @@ module internal SharedReads =
             let names (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames
             let beside =
                 match names left, names right with
-                | [ one ], [ other ] -> Set.map (fun c -> if c = one then other else c)
+                | [ one ], [ other ] -> fun c -> if c = one then other else c
                 | _ -> id
-            [ left, asked; right, { asked with Columns = beside asked.Columns; Keys = beside asked.Keys } ]
-        | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, _, _, inOrder) ->
+            [ left, asked; right, { asked with Columns = Set.map beside asked.Columns; Keys = Set.map beside asked.Keys; KeySets = beneath (beside >> Some) asked.KeySets } ]
+        | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, _, nullsEqual, inOrder) ->
             let ofLeft = (SchemaInference.inferPlanSchema left).Contains
+            // The key set that the other side is for a side whose every row without a match is left out.
+            let keySet (own: ScalarExpr list) (other: LogicalPlan) (others: ScalarExpr list) =
+                match own, others with
+                | [ ScalarExpr.Column column ], [ ScalarExpr.Column key ] when not nullsEqual -> keysOf key other |> Option.map (fun keys -> { Column = column; From = keys }) |> Option.toList
+                | _ -> []
             let leftKeys = readBy leftOn
             // (A column of the right's whose name the left has too comes out with the suffix.)
             let rightColumns =
@@ -108,7 +157,7 @@ module internal SharedReads =
                 |> List.filter (fun c -> asked.Columns.Contains(if ofLeft c then c + defaultArg suffix "" else c))
                 |> Set.ofList
             let left' =
-                let mine = { asked with Columns = Set.filter ofLeft asked.Columns + leftKeys; Keys = Set.filter ofLeft asked.Keys }
+                let mine = { asked with Columns = Set.filter ofLeft asked.Columns + leftKeys; Keys = Set.filter ofLeft asked.Keys; KeySets = asked.KeySets |> List.filter (fun set -> ofLeft set.Column) }
                 match how with
                 | JoinKind.Inner
                 | JoinKind.Semi ->
@@ -117,12 +166,13 @@ module internal SharedReads =
                     { mine with
                         Keys = (if share < asked.Least then leftKeys else mine.Keys)
                         Least = min share asked.Least
-                        Kept = share * asked.Kept }
+                        Kept = share * asked.Kept
+                        KeySets = keySet leftOn right rightOn @ mine.KeySets }
                 | JoinKind.Left
                 | JoinKind.Anti -> mine
                 | _ -> fromAll mine.Columns
             let right' =
-                let all = fromAll (rightColumns + readBy rightOn)
+                let all = { fromAll (rightColumns + readBy rightOn) with KeySets = (if how.IsInner then keySet rightOn left leftOn @ (asked.KeySets |> List.filter (fun set -> not (ofLeft set.Column) && rightColumns.Contains set.Column)) else []) }
                 // (Of two sides in any order that with more rows is the one that is told the other's keys.)
                 if how.IsInner && not inOrder && rows left < rows right then
                     let share = min 1.0 (rows node / max 1.0 (rows right))
@@ -131,7 +181,12 @@ module internal SharedReads =
             [ left, left'; right, right' ]
         | other -> LogicalPlanOps.getInputs other |> List.map (fun input -> input, fromAll (columnsOf input))
 
-    let apply (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
+    /// `chooseByKeys`: whether rows are kept by the keys of joins. Without it a table for which that would cost the least is left as it is, for a run that may.
+    let apply (chooseByKeys: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
+        let rowCost slot =
+            match sources.[slot] with
+            | SourceBinding.Table(:? ISourceDecoding as table) -> table.RowCost
+            | _ -> 0.0
         let mayShare slot =
             slot >= 0
             && slot < sources.Length
@@ -159,7 +214,7 @@ module internal SharedReads =
                 match node with
                 | LogicalPlan.Scan(LogicalPlanSource.Slot slot, schema) when repeated.Contains slot ->
                     let share = min 1.0 (rows above / max 1.0 (rows node))
-                    let reader = { Needed = asked.Columns; Filters = filters; Keys = asked.Keys; Kept = asked.Kept }
+                    let reader = { Needed = asked.Columns; Filters = filters; Keys = asked.Keys; Kept = asked.Kept; KeySets = asked.KeySets }
                     match readers.TryGetValue slot with
                     | true, known -> known.Add((reader, share, schema))
                     | _ -> readers.[slot] <- ResizeArray [ reader, share, schema ]
@@ -176,7 +231,7 @@ module internal SharedReads =
 
             // The filter of what is kept, where every reader has one: of conjuncts that a row alone decides, and that fail for none.
             let filterOfAll (readers: Reader seq) =
-                let own = readers |> Seq.map (fun reader -> reader.Filters |> List.filter (fun e -> RepeatedSubplans.isRepeatable e && not (ScalarExprOps.dependsOnOtherRows e || ScalarExprOps.raises e))) |> Seq.distinct |> List.ofSeq
+                let own = readers |> Seq.map (fun reader -> reader.Filters |> List.filter isRepeatable) |> Seq.distinct |> List.ofSeq
                 if own |> List.exists List.isEmpty then None
                 else
                     // (What `a AND b` lets through `a` does.)
@@ -186,8 +241,16 @@ module internal SharedReads =
                     |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b))
                     |> Some
 
-            let bodies = Dictionary<int, LogicalPlan>()
-            for KeyValue(slot, readers) in readers do
+            /// The rows kept of a table: its scan with the filter of all, and the keys one of which they have, in the column.
+            let bodies = Dictionary<int, struct (int * LogicalPlan * (string * LogicalPlan) option)>()
+            // A table whose rows are chosen by keys of another one is none that keys are taken from: each could wait for the other.
+            let chosenByKeys = HashSet<int>()
+            let givesKeys = HashSet<int>()
+            let rec tableOf (plan: LogicalPlan) =
+                match plan with
+                | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) -> slot
+                | other -> match LogicalPlanOps.getInputs other with [ input ] -> tableOf input | _ -> -1
+            for KeyValue(slot, readers) in readers |> Seq.sortByDescending (fun table -> estimates.Rows table.Key) do
                 let _, _, schema = readers.[0]
                 let isWide = schema.Fields |> List.map (fun f -> f.Name, (match f.DataType with LogicalType.Arrow(:? Apache.Arrow.Types.FixedWidthType as fixed') -> fixed'.BitWidth > 64 | _ -> true)) |> Map.ofList
                 // Of the columns decoded for a share of the rows alone.
@@ -238,20 +301,67 @@ module internal SharedReads =
                     | Some all, _ -> cost tested + comparing * float (comparisons all)
                 let width = needed |> Seq.sumBy (fun c -> if isWide.TryFind c = Some true then 16.0 else 8.0)
                 let bytes = share * estimates.Rows slot * width
-                let together =
-                    testingAll
-                    + partly share (cost (needed - tested))
-                    + (if filter.IsSome then share * copying * float needed.Count else 0.0)
-                    + share * (holding * width / 8.0) * (max 0.0 (bytes - heldFreely) / max 1.0 bytes)
-                    + share * reading * (readers |> Seq.sumBy (fun (reader, _, _) -> float reader.Needed.Count))
-                if together < apart && bytes <= mostBytes then
+                let base' = match filter with Some filter -> LogicalPlan.Filter(scan, filter) | None -> scan
+                /// The keys every reader's joins want, by the column that leaves the fewest rows, and the share of the rows that these are.
+                let keysOfAll =
+                    let sets = readers |> Seq.map (fun (reader, _, _) -> reader.KeySets |> List.filter (fun set -> let from = tableOf set.From in from <> slot && not (chosenByKeys.Contains from))) |> List.ofSeq
+                    let shareOf (set: KeySet) =
+                        let joined = LogicalPlan.Join(scan, set.From, [ ScalarExpr.Column set.Column ], [ ScalarExpr.Column keyColumn ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, false)
+                        min 1.0 (rows joined / max 1.0 (rows scan))
+                    if givesKeys.Contains slot then None
+                    else
+                        sets.Head
+                        |> List.map _.Column
+                        |> List.distinct
+                        |> List.filter (fun column -> sets |> List.forall (List.exists (fun set -> set.Column = column)))
+                        |> List.map (fun column ->
+                            let chosen = sets |> List.map (List.filter (fun set -> set.Column = column) >> List.map (fun set -> set.From, shareOf set) >> List.minBy snd) |> List.distinctBy fst
+                            column, chosen |> List.map fst, chosen |> List.sumBy snd)
+                        // (Keys of several tables are put one below the other: they are of one type.)
+                        |> List.filter (fun (_, from, share) -> share < 1.0 && (from |> List.distinctBy (fun keys -> (SchemaInference.inferPlanSchema keys).TryFindField keyColumn |> Option.map _.DataType)).Length = 1)
+                        |> function [] -> None | some -> Some(some |> List.minBy (fun (_, _, share) -> share))
+                /// What one read for all costs, of the rows a share of which is kept.
+                let together (keyed: Set<string>) (kept: float) =
+                    let bytes = bytes * kept
+                    let rowsKept = share * kept
+                    if bytes > mostBytes then infinity
+                    else
+                        rowCost slot
+                        + testingAll
+                        + partly share (cost (keyed - tested))
+                        + partly rowsKept (cost (needed - tested - keyed))
+                        + (if filter.IsSome || not keyed.IsEmpty then rowsKept * copying * float needed.Count else 0.0)
+                        + rowsKept * (holding * width / 8.0) * (max 0.0 (bytes - heldFreely) / max 1.0 bytes)
+                        + rowsKept * reading * (readers |> Seq.sumBy (fun (reader, _, _) -> float reader.Needed.Count))
+                let apart = apart + rowCost slot * float readers.Count
+                let whole = together Set.empty 1.0
+                let byKeys = match keysOfAll with Some(column, _, kept) -> together (Set.singleton column) kept | None -> infinity
+                if min whole byKeys < apart && (chooseByKeys || whole <= byKeys) then
                     lastShared <- lastShared + 1
-                    bodies.[slot] <- LogicalPlan.Shared(lastShared, (match filter with Some filter -> LogicalPlan.Filter(scan, filter) | None -> scan))
+                    let keys =
+                        match keysOfAll with
+                        | Some(column, from, _) when byKeys < whole ->
+                            chosenByKeys.Add slot |> ignore
+                            from |> List.iter (fun keys -> givesKeys.Add(tableOf keys) |> ignore)
+                            Some(column, from |> List.reduce (fun a b -> LogicalPlan.Union(a, b, true)))
+                        | _ -> None
+                    bodies.[slot] <- struct (lastShared, base', keys)
             if bodies.Count = 0 then
                 plan
             else
+                let read = Dictionary<int, LogicalPlan>()
                 plan
                 |> LogicalPlanOps.sharedOnce (fun rewrite node ->
                     match node with
-                    | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when bodies.ContainsKey slot -> bodies.[slot]
+                    | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when bodies.ContainsKey slot ->
+                        match read.TryGetValue slot with
+                        | true, body -> body
+                        | _ ->
+                            let struct (id, rows, keys) = bodies.[slot]
+                            let kept =
+                                match keys with
+                                | Some(column, from) -> LogicalPlan.Join(rows, rewrite from, [ ScalarExpr.Column column ], [ ScalarExpr.Column keyColumn ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
+                                | None -> rows
+                            read.[slot] <- LogicalPlan.Shared(id, kept)
+                            read.[slot]
                     | _ -> LogicalPlanOps.mapInputs rewrite node)

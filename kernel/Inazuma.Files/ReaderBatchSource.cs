@@ -34,6 +34,11 @@ internal sealed class ReaderBatchSource(string name, Schema dataset, IReadOnlyLi
         _ => "files",
     };
 
+    /// <summary>
+    /// Of records, each column they have: 64 ms to pass over the 2.9 million rows of 34 columns of a CSV file, 6 to 7 for each column of integers decoded; 565 and some 30 of JSON lines, 115 and 5 of Avro.
+    /// </summary>
+    public override double RowCost { get; } = options is CsvDatasetOptions or JsonDatasetOptions or AvroDatasetOptions ? 0.5 * dataset.FieldsList.Count : 0;
+
     public FSharpOption<long>? EstimatedRows => statistics.EstimatedRows is { } rows ? FSharpOption<long>.Some(rows) : null;
 
     public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => statistics.OfColumn(ColumnOf(column));
