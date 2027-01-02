@@ -1991,13 +1991,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             ColumnMetaData meta = group.Columns[leaf.Leaf!.LeafIndex].MetaData!;
             return chunks is not null
                 ? chunks.IsWhole(l)
-                    ? new PageReader(chunks.Chunk(l), meta.Codec, _options.VerifyChecksums, Buffers)
-                    : new PageReader(chunks.Pieces(l, at[l].Start), at[l].Length, meta.Codec, _options.VerifyChecksums, Buffers)
+                    ? new PageReader(chunks.Chunk(l), meta.Codec, _options.VerifyChecksums, Buffers) { Helpers = _work }
+                    : new PageReader(chunks.Pieces(l, at[l].Start), at[l].Length, meta.Codec, _options.VerifyChecksums, Buffers) { Helpers = _work }
                 : _memory is { } memory
-                    ? new PageReader(memory.Slice((int)at[l].Start, (int)at[l].Length), meta.Codec, _options.VerifyChecksums, Buffers)
+                    ? new PageReader(memory.Slice((int)at[l].Start, (int)at[l].Length), meta.Codec, _options.VerifyChecksums, Buffers) { Helpers = _work }
                     : map is not null && FromMapping(meta, leaf.Leaf)
                         ? Mapped(map.Range(mapStart + at[l].Start, (int)at[l].Length), meta)
-                        : new PageReader(_file.Source, at[l].Start, at[l].Length, meta.Codec, _options.VerifyChecksums, Buffers);
+                        : new PageReader(_file.Source, at[l].Start, at[l].Length, meta.Codec, _options.VerifyChecksums, Buffers) { Helpers = _work };
         }
 
         // A nested column read over its own rows holds the rows kept by its plan, not by masks.
@@ -2325,7 +2325,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private PageReader Mapped(ReadOnlyMemory<byte> chunk, ColumnMetaData meta)
     {
         Interlocked.Increment(ref _mappedChunks);
-        return new PageReader(chunk, meta.Codec, _options.VerifyChecksums, Buffers);
+        return new PageReader(chunk, meta.Codec, _options.VerifyChecksums, Buffers) { Helpers = _work };
     }
 
     /// <summary>

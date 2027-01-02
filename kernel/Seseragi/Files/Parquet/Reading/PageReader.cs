@@ -110,6 +110,9 @@ internal sealed class PageReader : IDisposable, IPageMemory
         _ahead = new Queue<Ahead>(AheadPages);
     }
 
+    /// <summary>The read's threads, those free of which may help to decompress a large page; null: none.</summary>
+    public WorkBudget? Helpers { get; init; }
+
     /// <summary>Whether pages are read ahead (for tests).</summary>
     internal bool ReadsAhead => _ahead is not null;
 
@@ -680,7 +683,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
             DataPagesRead++;
             NextSlicePage();
         }
-        page = new Page(header, BodyOf(header, stored, _codec, this));
+        page = new Page(header, BodyOf(header, stored, _codec, this, Helpers));
         return true;
     }
 
@@ -730,14 +733,14 @@ internal sealed class PageReader : IDisposable, IPageMemory
     }
 
     /// <summary>A page's body as decoders take it (decompressed, a v2 page's levels first) from its stored bytes.</summary>
-    private static ReadOnlyMemory<byte> BodyOf(PageHeader header, ReadOnlyMemory<byte> stored, CompressionCodec codec, IPageMemory memory) => header.Type switch
+    private static ReadOnlyMemory<byte> BodyOf(PageHeader header, ReadOnlyMemory<byte> stored, CompressionCodec codec, IPageMemory memory, WorkBudget? helpers) => header.Type switch
     {
-        PageType.DataPageV2 => BodyV2(header, stored, codec, memory),
-        PageType.DataPage or PageType.DictionaryPage => Decompress(stored, header.UncompressedPageSize, codec, memory),
+        PageType.DataPageV2 => BodyV2(header, stored, codec, memory, helpers),
+        PageType.DataPage or PageType.DictionaryPage => Decompress(stored, header.UncompressedPageSize, codec, memory, helpers),
         _ => ReadOnlyMemory<byte>.Empty, // index pages and page types from the future: skipped by the caller
     };
 
-    private static ReadOnlyMemory<byte> Decompress(ReadOnlyMemory<byte> stored, int uncompressed, CompressionCodec codec, IPageMemory memory)
+    private static ReadOnlyMemory<byte> Decompress(ReadOnlyMemory<byte> stored, int uncompressed, CompressionCodec codec, IPageMemory memory, WorkBudget? helpers)
     {
         if (stored.IsEmpty && uncompressed == 0) return ReadOnlyMemory<byte>.Empty; // an empty page: nothing to decompress
         if (codec == CompressionCodec.Uncompressed)
@@ -747,7 +750,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
             return stored;
         }
         Memory<byte> body = memory.Take(uncompressed);
-        PageCodecs.Decompress(codec, stored.Span, body.Span);
+        PageCodecs.Decompress(codec, stored.Span, body.Span, helpers);
         return body;
     }
 
@@ -760,7 +763,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     }
 
     /// <summary>A data page v2: levels are never compressed; values are unless <c>is_compressed</c> is false or there are none.</summary>
-    private static ReadOnlyMemory<byte> BodyV2(PageHeader header, ReadOnlyMemory<byte> stored, CompressionCodec codec, IPageMemory memory)
+    private static ReadOnlyMemory<byte> BodyV2(PageHeader header, ReadOnlyMemory<byte> stored, CompressionCodec codec, IPageMemory memory, WorkBudget? helpers)
     {
         DataPageHeaderV2 v2 = header.DataPageHeaderV2 ?? throw new ParquetFormatException("A DATA_PAGE_V2 has no data_page_header_v2.");
         int levels = v2.RepetitionLevelsByteLength + v2.DefinitionLevelsByteLength;
@@ -777,7 +780,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
         }
         Memory<byte> body = memory.Take(header.UncompressedPageSize);
         stored.Span[..levels].CopyTo(body.Span);
-        PageCodecs.Decompress(codec, storedValues.Span, body.Span[levels..]);
+        PageCodecs.Decompress(codec, storedValues.Span, body.Span[levels..], helpers);
         return body;
     }
 
@@ -893,7 +896,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
                 if (!_crypto.TryDecrypt(type, _ordinal, stored.Span, plain.Span)) throw _crypto.WrongKey();
                 stored = plain;
             }
-            Body = BodyOf(Header, stored, reader._codec, this);
+            Body = BodyOf(Header, stored, reader._codec, this, reader.Helpers);
         }
 
         private SharedBlock? _block;

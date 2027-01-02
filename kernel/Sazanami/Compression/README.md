@@ -12,6 +12,7 @@ codec, a decompression loop or a checksum of a compressed format of your own.
 | The LZ4 frame format (Arrow IPC's `LZ4_FRAME`), both ways | `Lz4Frame` (`Decompress`, `Compress`, `MaxCompressedLength`) |
 | Zstandard frames, both ways | `ZstdBlock` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`, `DeclaredLength`) |
 | Raw Snappy (Parquet pages, ORC chunks, Avro blocks), decompression | `SnappyBlock` (`Decompress`, `DecompressPrefix`, `UncompressedLength`) |
+| The same of one large block, by the threads that are free | `SnappyParts.TryDecompress` (false: decode it whole) |
 | LZO1X (ORC's and Hadoop's LZO), decompression | `LzoBlock` (`Decompress`) |
 | Raw DEFLATE, no zlib or gzip framing (ORC's ZLIB chunks), both ways | `DeflateBlock` (`Decompress`, `Compress`, `MaxCompressedLength`) |
 | Gzip members (Parquet's `GZIP` pages), both ways | `GzipBlock` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`, `Level`) |
@@ -46,6 +47,8 @@ codec, a decompression loop or a checksum of a compressed format of your own.
   `scripts/measure/run.sh time snappy` (pages of several writers and made-up shapes; on the JIT beside
   the decoder of another commit, then alone under Native AOT), and keep the tests that bracket `FastMargin`
   (`SnappyAfter`, the short literal run into a copy) around what a step of the loop reads and writes.
+* **`SnappyParts`** rests on how compressors write, not on the format: each 64 KB of the output by themselves. It checks that as it goes and returns false
+  where it is not so. It works nearly twice as long in all as one thread does, so it only takes threads its `WorkBudget` has free.
 * **`DeflateBlock`** decompresses one complete DEFLATE stream through the BCL's inflater and compresses one through its
   deflater, at a zlib-style level as `GzipBlock.Level` maps it.
 * **`GzipBlock`** runs over the BCL's `GZipStream`: `Decompress` reads every member of concatenated data (empty data

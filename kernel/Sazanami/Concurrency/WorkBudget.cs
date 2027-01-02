@@ -21,6 +21,9 @@ internal sealed class WorkBudget(int max)
     /// <summary>Whether a slot is left now (a hint: another thread may take it before this one does).</summary>
     public bool HasFree => Volatile.Read(ref _busy) < max;
 
+    /// <summary>How many threads may start work now, as <see cref="HasFree"/> says whether one may.</summary>
+    public int Free => Math.Max(0, max - Volatile.Read(ref _busy));
+
     /// <summary>Whether this thread holds a slot of this budget.</summary>
     public bool HeldHere => t_held is { } held && held.Contains(this);
 

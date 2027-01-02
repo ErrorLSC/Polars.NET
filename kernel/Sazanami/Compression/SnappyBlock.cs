@@ -136,16 +136,32 @@ internal static unsafe class SnappyBlock
         return Decode(source, destination, minimum);
     }
 
+    /// <summary>
+    /// Decodes elements that are a whole by themselves, without a length before them, into exactly <paramref name="destination"/>; false where they are not (a copy from before the
+    /// first of them, more or fewer bytes), the destination then partly written.
+    /// </summary>
+    public static bool TryDecodeElements(ReadOnlySpan<byte> source, Span<byte> destination)
+    {
+        try
+        {
+            return Decode(source, destination, destination.Length, hasLength: false) == destination.Length;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Decodes until at least <paramref name="stop"/> bytes are written (the whole data when it is the destination's length).</summary>
-    private static int Decode(ReadOnlySpan<byte> source, Span<byte> destination, int stop)
+    private static int Decode(ReadOnlySpan<byte> source, Span<byte> destination, int stop, bool hasLength = true)
     {
         fixed (byte* src = source)
         fixed (byte* dst = destination)
         fixed (ulong* table = Table)
         {
             byte* ip = src, iend = src + source.Length;
-            ulong length = 0;
-            for (int shift = 0; ; shift += 7)
+            ulong length = hasLength ? 0 : (ulong)destination.Length;
+            for (int shift = 0; hasLength; shift += 7)
             {
                 if (ip >= iend || shift > 28) throw Damaged();
                 byte b = *ip++;

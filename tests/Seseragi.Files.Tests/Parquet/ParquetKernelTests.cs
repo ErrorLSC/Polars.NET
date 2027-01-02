@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Compression;
@@ -673,6 +674,58 @@ public class ParquetKernelTests
                 }
             }
         }
+    }
+
+    /// <summary>A block in parts gives what it gives whole, damaged or not; one whose 64 KB are not by themselves is left to be decoded whole.</summary>
+    [Fact]
+    public void SnappyParts_DecodeWhatTheWholeBlockHolds_OrNothing()
+    {
+        Random random = new(11);
+        byte[] text = new byte[400_000], parted = new byte[text.Length], whole = new byte[text.Length];
+        for (int i = 0; i < text.Length; i++) text[i] = random.Next(6) > 0 && i > 50 ? text[i - 50] : (byte)random.Next('a', 'z');
+        byte[] compressed = Compressed(text);
+        foreach (int parts in (int[])[1, 3, 5, 16])
+        {
+            parted.AsSpan().Clear();
+            Assert.True(SnappyParts.TryDecompress(compressed, parted, parts, null), $"{parts} parts");
+            Assert.True(parted.AsSpan().SequenceEqual(text), $"{parts} parts");
+        }
+
+        // Damaged: refused, or exactly what the whole block gives.
+        for (int round = 0; round < 300; round++)
+        {
+            byte[] damaged = [.. compressed];
+            damaged[random.Next(3, damaged.Length)] ^= (byte)random.Next(1, 256);
+            ReadOnlySpan<byte> read = damaged.AsSpan(0, round % 3 == 0 ? random.Next(100, damaged.Length) : damaged.Length);
+            if (!SnappyParts.TryDecompress(read, parted, 4, null)) continue;
+            SnappyBlock.Decompress(read, whole);
+            Assert.True(parted.AsSpan().SequenceEqual(whole), $"round {round}");
+        }
+
+        // Written in blocks of another size (two of them one after the other, no element at a boundary), and with copies from before one.
+        byte[] uneven = [.. Length(text.Length), .. Elements(text.AsSpan(0, 100_001)), .. Elements(text.AsSpan(100_001))];
+        Assert.False(SnappyParts.TryDecompress(uneven, parted, 4, null));
+        SnappyBlock.Decompress(uneven, whole);
+        Assert.True(whole.AsSpan().SequenceEqual(text));
+        List<byte> back = [.. Length(6 * 65536)];
+        for (int f = 0; f < 6; f++)
+        {
+            int literal = f == 0 ? 65536 : 65536 - 60;
+            if (f > 0) back.AddRange([59 << 2 | 2, 1000 & 0xFF, 1000 >> 8]);
+            back.AddRange([61 << 2, (byte)(literal - 1), (byte)(literal - 1 >> 8), .. text.AsSpan(f * 1000, literal)]);
+        }
+        Assert.False(SnappyParts.TryDecompress(CollectionsMarshal.AsSpan(back), parted.AsSpan(0, 6 * 65536), 3, null));
+        Assert.Equal(6 * 65536, SnappyBlock.Decompress(CollectionsMarshal.AsSpan(back), whole.AsSpan(0, 6 * 65536)));
+
+        static byte[] Compressed(ReadOnlySpan<byte> plain)
+        {
+            byte[] into = new byte[Snappier.Snappy.GetMaxCompressedLength(plain.Length)];
+            return into[..Snappier.Snappy.Compress(plain, into)];
+        }
+
+        static byte[] Elements(ReadOnlySpan<byte> plain) => Compressed(plain)[Length(plain.Length).Length..];
+
+        static byte[] Length(int n) => [.. n >= 1 << 14 ? (byte[])[(byte)(n | 0x80), (byte)(n >> 7 | 0x80), (byte)(n >> 14)] : throw new ArgumentOutOfRangeException(nameof(n))];
     }
 
     // Bytes after an operation: around the fast loop's margin (80) on both buffers, the operation lands in the fast loop

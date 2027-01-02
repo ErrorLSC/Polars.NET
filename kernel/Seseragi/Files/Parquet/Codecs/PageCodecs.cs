@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using Kaminari.Sazanami.Compression;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Snappier;
 
@@ -29,9 +30,12 @@ internal static class PageCodecs
         _ => $"codec {(int)codec}",
     };
 
-    /// <summary>Decompresses <paramref name="source"/> into all of <paramref name="destination"/>.</summary>
+    /// <summary>
+    /// Decompresses <paramref name="source"/> into all of <paramref name="destination"/>; a large Snappy page together with the threads of <paramref name="helpers"/> that
+    /// have nothing else to do.
+    /// </summary>
     /// <exception cref="ParquetFormatException">The data is damaged, has another size, or the codec is not supported.</exception>
-    public static void Decompress(CompressionCodec codec, ReadOnlySpan<byte> source, Span<byte> destination)
+    public static void Decompress(CompressionCodec codec, ReadOnlySpan<byte> source, Span<byte> destination, WorkBudget? helpers = null)
     {
         int written;
         try
@@ -39,6 +43,7 @@ internal static class PageCodecs
             written = codec switch
             {
                 CompressionCodec.Uncompressed => Copy(source, destination),
+                CompressionCodec.Snappy when helpers is not null && SnappyParts.TryDecompress(source, destination, helpers) => destination.Length,
                 CompressionCodec.Snappy => SnappyBlock.Decompress(source, destination),
                 CompressionCodec.Gzip => GzipBlock.Decompress(source, destination),
                 CompressionCodec.Brotli => BrotliDecoder.TryDecompress(source, destination, out int n) ? n : throw Damaged(codec),
