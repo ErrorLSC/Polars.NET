@@ -56,6 +56,8 @@ public sealed class KeyGroupsBlockTests
             {
                 // Nulls come late at times: codes that had room for none are of no use then.
                 Keyed[] rows = [.. Enumerable.Range(0, random.Next(1, 2000)).Select(_ => Row(random, distinct, longest, b > round % 4))];
+                // Every third time the same key for some rows on end, which are looked up once.
+                for (int i = 1; round % 3 == 0 && i < rows.Length; i++) rows[i] = random.Next(8) == 0 ? rows[i] : rows[i - 1];
                 using ArrowRowBuilder<Keyed> builder = new();
                 builder.AppendRange(rows);
                 using RecordBatch batch = builder.ExportBatch();

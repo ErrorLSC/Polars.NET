@@ -34,6 +34,37 @@ internal sealed partial class KeyGroups
         _codes ??= new();
         if (_codes.TryFind(flat, groups, scratch)) return;
         Adopt();
+        if (_apart < MostApart)
+        {
+            Span<ulong> starts = scratch.RentMask(rows);
+            int most = rows / LeastRun, runs = KeyRuns.Starts(flat, rows, starts, most);
+            _apart = runs > most ? _apart + 1 : 0;
+            if (runs <= most)
+            {
+                foreach (ref ColumnBlock key in flat) key = BlockKernels.Compact(key, starts, runs, scratch);
+                Span<int> ofRuns = scratch.Rent<int>(runs);
+                Look(flat, types, ofRuns, scratch);
+                KeyRuns.Spread(starts, ofRuns, groups);
+                _codes.Learn(groups);
+                return;
+            }
+        }
+        Look(flat, types, groups, scratch);
+        _codes.Learn(groups);
+    }
+
+    /// <summary>The rows a run of equal keys has at least, on average, for one of each to be looked up alone.</summary>
+    private const int LeastRun = 2;
+
+    /// <summary>The blocks on end without such runs before none is looked for.</summary>
+    private const int MostApart = 4;
+
+    private int _apart; // blocks on end without them
+
+    // The group of each row of flat key columns whose codes say none.
+    private void Look(ReadOnlySpan<ColumnBlock> flat, ReadOnlySpan<IArrowType> types, Span<int> groups, BlockScratch scratch)
+    {
+        int rows = groups.Length;
         try
         {
             for (int c = 0; c < flat.Length; c++) Prepare(c, flat[c], types[c]);
@@ -51,7 +82,6 @@ internal sealed partial class KeyGroups
         {
             System.Array.Clear(_batch);
         }
-        _codes.Learn(groups);
     }
 
     /// <summary>

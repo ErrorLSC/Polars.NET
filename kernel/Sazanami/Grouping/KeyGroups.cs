@@ -242,6 +242,7 @@ internal sealed partial class KeyGroups : IDisposable
         _packed = _layout is not null;
         _codes?.Clear();
         _places?.Clear();
+        _apart = 0;
     }
 
     /// <summary>The native bytes it holds.</summary>
