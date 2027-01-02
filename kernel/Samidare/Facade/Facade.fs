@@ -89,8 +89,9 @@ module internal QueryPlans =
 
     /// `plan` optimized, and the slots of the sources whose said order it leans on, where the backend has them check it.
     /// With `repeats` a subplan the plan holds more than once is one shared by its readers: LINQ writes a query out wherever it is used, where a text says
-    /// what it names (WITH). With `rowsAlone` its rows are asked for in any order: its joins may build whichever side.
-    let private optimizeWith (rowsAlone: bool) (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+    /// what it names (WITH). With `rowsAlone` its rows are asked for in any order: its joins may build whichever side. With `looseTies` rows a Sort
+    /// leaves tied may come in any order.
+    let private optimizeWith (rowsAlone: bool) (looseTies: bool) (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
         LogicalPlanOps.expectDepth plan
         // The SQL frontend shares a common table expression's plan among its references; their filters move down to it
         // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
@@ -111,7 +112,7 @@ module internal QueryPlans =
             |> ConstantFilterFolding.apply
             |> CommonSubplanSharing.applyToNumbered backend sources
             |> SharedConsumerFilters.apply
-        let unstable = Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
+        let unstable = looseTies || Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
         let statistics = Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
         let optimized, inOrder =
             LogicalOptimizer.complete rowsAlone unstable statistics backend.ChecksSourceOrder sources prepared
@@ -132,18 +133,21 @@ module internal QueryPlans =
 
     /// `optimizeWith`, the plan's rows in their order.
     let optimize (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
-        optimizeWith false repeats backend sources plan
+        optimizeWith false false repeats backend sources plan
+
+    let private rowsOf (looseTies: bool) (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
+        LogicalPlanOps.expectDepth plan
+        let struct (optimized, inOrder) = optimizeWith true looseTies repeats backend sources (GroupOrderRelaxation.applyToRowsAlone plan)
+        struct (GroupOrderRelaxation.applyToRowsAlone optimized, inOrder)
 
     /// `optimizeWith`, the plan's rows in any order.
     /// (Not for a plan whose own last Sort is asked for: it is one nothing observes.)
     let optimizeRows (repeats: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
-        LogicalPlanOps.expectDepth plan
-        let struct (optimized, inOrder) = optimizeWith true repeats backend sources (GroupOrderRelaxation.applyToRowsAlone plan)
-        struct (GroupOrderRelaxation.applyToRowsAlone optimized, inOrder)
+        rowsOf false repeats backend sources plan
 
-    /// A SQL query's plan: its rows in their order where an ORDER BY says one, else in any.
+    /// A SQL query's plan: its rows in their order where an ORDER BY says one, else in any; those an ORDER BY leaves tied in any too (LINQ's OrderBy is stable, SQL's is not).
     let optimizeSql (inAnyOrder: bool) (backend: IQueryBackend) (sources: SourceBinding array) (plan: LogicalPlan) : struct (LogicalPlan * int array) =
-        (if inAnyOrder then optimizeRows else optimize) false backend sources plan
+        (if inAnyOrder then rowsOf true else optimizeWith false true) false backend sources plan
 
 /// The LINQ frontend for C# backends: compiling a query's expression into an optimized pipeline, translating a lone
 /// expression (part of Samidare's facade; see IrOps).

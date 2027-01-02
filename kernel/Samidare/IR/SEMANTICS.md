@@ -644,7 +644,7 @@ skipped.
 - `Reverse` gives the rows from the last to the first, `SkipLast` all but the last `count` (none, where there are no more).
 - `HorizontalConcat` puts the first rows of its inputs side by side, then the second ones and so on; the columns of an
   input that has ended are null. No two of its inputs have a column of the same name.
-- `Sort` is stable. `NullsLast` places nulls. With `AllowUnstableOrdering`, the order of tied rows is unspecified, so the order of a sort's input is not
+- `Sort` is stable. `NullsLast` places nulls. With `AllowUnstableOrdering`, and in every query of SQL, whose `ORDER BY` leaves ties open, the order of tied rows is unspecified, so the order of a sort's input is not
   observed and the optimizer may reorder the joins and groupings beneath it.
 - `Union` lists the left rows, then the right. Its inputs have the same column names, which a backend matches by
   name; only single-column inputs are matched by position. A column of two number types takes one that holds the

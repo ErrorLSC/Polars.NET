@@ -373,4 +373,13 @@ public sealed class SqlCatalogTests : IDisposable
         var (plan, _) = SqlFrontend.Optimize(query.Table, EngineBackend.Instance);
         Assert.Equal(isOrdered, IrOps.Format(plan).Contains("Sort"));
     }
+
+    /// <summary>Rows an ORDER BY leaves tied come in any order, so the joins beneath it keep none.</summary>
+    [Fact]
+    public void RowsAnOrderByLeavesTied_ComeInAnyOrder()
+    {
+        Query query = Catalog().Query("SELECT o.id FROM orders o JOIN orders p ON o.id = p.id ORDER BY o.customer");
+        var (plan, _) = SqlFrontend.Optimize(query.Table, EngineBackend.Instance);
+        Assert.Contains("unordered", IrOps.Format(plan));
+    }
 }

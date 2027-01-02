@@ -274,6 +274,37 @@ module internal JoinReordering =
         | LogicalPlan.Join(left, right, _, _, JoinKind.Inner, _, _, _, _) -> keyRangeOf sources left key |> Option.orElseWith (fun () -> keyRangeOf sources right key)
         | _ -> columnOf key |> Option.bind (sourceColumn plan) |> Option.bind (fun (slot, column) -> sources.KeyRange slot column)
 
+    /// The least and the greatest value a join key of a relation can have, read through what gives no others: the keys of a grouping, inner joins, a number added
+    /// (`week = week_a_year_later - 52`, both of groups).
+    let rec keyBounds (sources: SourceEstimates) (plan: LogicalPlan) (key: ScalarExpr) : (float * float) option =
+        let has (plan: LogicalPlan) column = (SchemaInference.inferPlanSchema plan).ColumnNames |> List.contains column
+        match key with
+        | ScalarExpr.Cast(inner, _, _) -> keyBounds sources plan inner
+        | ScalarExpr.Binary((BinaryOp.Add | BinaryOp.Subtract as op), inner, by) ->
+            Option.map2
+                (fun (low, high) by -> if op = BinaryOp.Add then low + by, high + by else low - by, high - by)
+                (keyBounds sources plan inner)
+                (literalOf by |> Option.bind literalNumber)
+        | ScalarExpr.Column column ->
+            match plan with
+            | LogicalPlan.Filter(input, _)
+            | LogicalPlan.Shared(_, input) -> keyBounds sources input key
+            | LogicalPlan.Project(input, projections) ->
+                projections |> List.tryFind (fun (name, _) -> name = column) |> Option.bind (fun (_, source) -> keyBounds sources input source)
+            | LogicalPlan.GroupBy(input, keys, _, _, _) ->
+                keys
+                |> List.tryPick (function
+                    | ScalarExpr.Alias(source, name) when name = column -> Some source
+                    | ScalarExpr.Column name as source when name = column -> Some source
+                    | _ -> None)
+                |> Option.bind (keyBounds sources input)
+            | LogicalPlan.Join(left, right, _, _, JoinKind.Inner, _, _, _, _) ->
+                if has left column then keyBounds sources left key
+                elif has right column then keyBounds sources right key
+                else None
+            | _ -> sourceColumn plan column |> Option.bind (fun (slot, column) -> sources.KeyRange slot column)
+        | _ -> None
+
     /// Whether `ofAll` is a disjunction, one of whose parts `predicates` hold; or several, where they ask for one of several themselves (`year = 2000 OR year = 2001`).
     let private isOneOf (ofAll: ScalarExpr) (predicates: ScalarExpr list) =
         let parts = FilterShapes.disjuncts ofAll |> List.map FilterShapes.conjuncts
@@ -723,22 +754,20 @@ module internal JoinReordering =
                     let rows i = fst measures.[i]
                     let tableRows i = snd measures.[i]
 
-                    let knownRanges = Dictionary<struct (int * string), (float * float) option>()
+                    let knownRanges = Dictionary<struct (int * ScalarExpr), (float * float) option>()
 
-                    /// The range of a join key, when the relation reads it straight from a table.
+                    /// A key as its relation has it.
+                    let ofRelation (key: ScalarExpr) = ScalarExprOps.substitute (tokenColumn >> ScalarExpr.Column >> Some) key
+
+                    /// The range of a join key, where its values are those of a table's column.
                     let keyRange (relation: int) (key: ScalarExpr) =
-                        match columnOf key with
-                        | None -> None
-                        | Some token ->
-                            let cacheKey = struct (relation, token)
-                            match knownRanges.TryGetValue cacheKey with
-                            | true, range -> range
-                            | _ ->
-                                let range =
-                                    sourceColumn relations.[relation] (tokenColumn token)
-                                    |> Option.bind (fun (slot, column) -> estimates.KeyRange slot column)
-                                knownRanges.[cacheKey] <- range
-                                range
+                        let cacheKey = struct (relation, key)
+                        match knownRanges.TryGetValue cacheKey with
+                        | true, range -> range
+                        | _ ->
+                            let range = keyBounds estimates relations.[relation] (ofRelation key)
+                            knownRanges.[cacheKey] <- range
+                            range
 
                     /// The rows of relation `x` whose key can match relation `y`: a dimension can span far more values
                     /// than the fact table uses (200 years of dates for 5 years of sales).
@@ -751,9 +780,9 @@ module internal JoinReordering =
                     /// The most values a key of whole numbers or dates can have in relation `x`, those of its range, when both
                     /// sides' ranges are known: with one alone, only that side's rows would count as spread over it.
                     let keyValues (x: int) (key: ScalarExpr) (y: int) (keyY: ScalarExpr) =
-                        match columnOf key |> Option.map typeOf with
-                        | Some _ when (keyRange y keyY).IsNone -> infinity
-                        | Some(LogicalType.Arrow(:? Int8Type | :? Int16Type | :? Int32Type | :? Int64Type | :? UInt8Type | :? UInt16Type | :? UInt32Type | :? UInt64Type | :? Date32Type)) ->
+                        match SchemaInference.inferScalarType schemas.[x] (ofRelation key) with
+                        | _ when (keyRange y keyY).IsNone -> infinity
+                        | LogicalType.Arrow(:? Int8Type | :? Int16Type | :? Int32Type | :? Int64Type | :? UInt8Type | :? UInt16Type | :? UInt32Type | :? UInt64Type | :? Date32Type) ->
                             keyRange x key |> Option.map (fun (low, high) -> high - low + 1.0) |> Option.defaultValue infinity
                         | _ -> infinity
 

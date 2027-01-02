@@ -66,6 +66,17 @@ module ColumnStatisticsTests =
     [<Fact>]
     let ``A frequent value keeps its share`` () = close 970.0 (rowsOf (LogicalPlan.Filter(table, equals "country" (lit "US"))))
 
+    /// A key of groups, a year later: as many years as the table's column has.
+    [<Fact>]
+    let ``The bounds of a key are those of the column it is read from`` () =
+        let known = { estimates with KeyRange = (fun _ column -> if column = "year" then Some(1900.0, 2100.0) else None) }
+        let groups = LogicalPlan.Shared(1, LogicalPlan.GroupBy(table, [ ScalarExpr.Alias(col "year", "y"); col "note" ], [ "n", ScalarExpr.Aggregation(AggKind.Len, None, false) ], None, false))
+        let boundsOf key = JoinReordering.keyBounds known groups key
+        Assert.Equal(Some(1900.0, 2100.0), boundsOf (col "y"))
+        Assert.Equal(Some(1899.0, 2099.0), boundsOf (ScalarExpr.Binary(BinaryOp.Subtract, col "y", lit 1)))
+        Assert.Equal(None, boundsOf (col "note"))
+        Assert.Equal(None, boundsOf (col "n"))
+
     [<Fact>]
     let ``A comparison with NaN has the fixed share`` () =
         for op in [ BinaryOp.Lt; BinaryOp.GtEq ] do
