@@ -271,10 +271,17 @@ module internal JoinReordering =
         | LogicalPlan.Join(left, right, _, _, JoinKind.Inner, _, _, _, _) -> keyRangeOf sources left key |> Option.orElseWith (fun () -> keyRangeOf sources right key)
         | _ -> columnOf key |> Option.bind (sourceColumn plan) |> Option.bind (fun (slot, column) -> sources.KeyRange slot column)
 
-    /// Whether `ofAll` is a disjunction, one of whose parts `predicates` hold.
+    /// Whether `ofAll` is a disjunction, one of whose parts `predicates` hold; or several, where they ask for one of several themselves (`year = 2000 OR year = 2001`).
     let private isOneOf (ofAll: ScalarExpr) (predicates: ScalarExpr list) =
+        let parts = FilterShapes.disjuncts ofAll |> List.map FilterShapes.conjuncts
+        let holdsOne (held: ScalarExpr list) = parts |> List.exists (List.forall (fun conjunct -> held |> List.contains conjunct))
         let held = predicates |> List.collect FilterShapes.conjuncts
-        FilterShapes.disjuncts ofAll |> List.exists (FilterShapes.conjuncts >> List.forall (fun conjunct -> held |> List.contains conjunct))
+        holdsOne held
+        || held
+           |> List.exists (fun conjunct ->
+               match FilterShapes.disjuncts conjunct with
+               | [ _ ] -> false
+               | either -> either |> List.forall (fun one -> holdsOne (FilterShapes.conjuncts one @ held)))
 
     /// How many distinct values a column of the plan has at most, by what its source says of the column it is read from: as many as it counted, or as there are whole numbers or days
     /// between the least and the greatest.

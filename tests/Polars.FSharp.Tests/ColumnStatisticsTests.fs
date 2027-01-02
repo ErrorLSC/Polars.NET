@@ -54,6 +54,15 @@ module ColumnStatisticsTests =
     let private equals column value = ScalarExpr.Binary(BinaryOp.Eq, col column, value)
     let private close (expected: float) (actual: float) = Assert.Equal(expected, actual, 6)
 
+    /// Rows read once for two readers: of one day of a year, and of four years.
+    [<Fact>]
+    let ``A filter that is a part of the one rows were read by once counts once`` () =
+        let years = [ 2000; 2001; 2002; 2003 ] |> List.map (fun y -> equals "year" (lit y)) |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b))
+        let other = ScalarExpr.Binary(BinaryOp.And, equals "year" (lit 2000), equals "country" (lit "US"))
+        let once = LogicalPlan.Shared(1, LogicalPlan.Filter(table, ScalarExpr.Binary(BinaryOp.Or, other, years)))
+        for wanted in [ years; other; equals "year" (lit 2001) ] do
+            close (rowsOf (LogicalPlan.Filter(table, wanted))) (rowsOf (LogicalPlan.Filter(once, wanted)))
+
     [<Fact>]
     let ``A frequent value keeps its share`` () = close 970.0 (rowsOf (LogicalPlan.Filter(table, equals "country" (lit "US"))))
 
