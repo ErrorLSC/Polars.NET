@@ -506,13 +506,13 @@ internal static unsafe class AggregateKernels
     }
 
     /// <summary>Adds one to the count of each row's group.</summary>
-    public static void Count(int* groups, int rows, long* counts)
+    public static void Count<T>(int* groups, int rows, T* counts) where T : unmanaged, IBinaryInteger<T>
     {
         for (int i = 0; i < rows; i++) counts[groups[i]]++;
     }
 
     /// <summary>Adds one to the count of the group of each row of <paramref name="block"/> that is null; <paramref name="groups"/> null: all rows are of the first.</summary>
-    public static void CountNulls(in ColumnBlock block, int* groups, long* counts, BlockScratch scratch)
+    public static void CountNulls<T>(in ColumnBlock block, int* groups, T* counts, BlockScratch scratch) where T : unmanaged, IBinaryInteger<T>
     {
         int length = block.Length;
         if (block.AllValid && block.Encoding != BlockEncoding.Dictionary) return;
@@ -520,7 +520,7 @@ internal static unsafe class AggregateKernels
         if (block.LoadValid(valid)) return;
         if (groups == null)
         {
-            *counts += length - Masks.Count(valid);
+            *counts += T.CreateTruncating(length - Masks.Count(valid));
             return;
         }
         for (int w = 0; w < valid.Length; w++)

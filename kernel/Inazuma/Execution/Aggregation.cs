@@ -284,8 +284,8 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private readonly IArrowType[] _keyTypes;
     private readonly KeyGroups? _groups;
     private int[]? _starts; // once it is partitioned: where the groups of each partition start
-    private readonly NativeArray<long> _rows = new();
-    private readonly NativeArray<long>?[] _nulls; // by input; null: it has none so far
+    private readonly GroupCounts _rows; // of each group where an aggregate goes by it
+    private readonly GroupCounts?[] _nulls; // by input; null: it has none so far
     private readonly WideSums _wide = new();
     private readonly NarrowSums _narrow = new();
     private readonly Sums<long> _longs = new();
@@ -321,7 +321,8 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _keyInputs = [.. sink.Keys.Select(k => sink.Inputs.IndexOf(k.Register))];
         _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
         _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && a.Cell is null && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
-        _nulls = new NativeArray<long>?[sink.Inputs.Length];
+        _nulls = new GroupCounts?[sink.Inputs.Length];
+        _rows = new(sink.Aggregates.Where((a, i) => a.Cell is null && sink.Reads(i) && GoesByRows(a)).Any());
         _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Relates && !a.Measures && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1, -1, []);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.Steps.Select(s => s.Over(r => sink.Inputs.IndexOf(r)))]))];
@@ -330,6 +331,9 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _cells = [.. Enumerable.Range(0, sink.Cells.Sets.Length).Select(CellsOf)];
         if (_isOne) Grow(1);
     }
+
+    // Whether the value of an aggregate asks how many rows its group has: a count, a mean, and one that is null over no values.
+    private static bool GoesByRows(Aggregate a) => !a.Distinct && !a.Picks && !a.Spreads && !a.Relates && !a.Measures && !a.Kind.IsSum && !a.Kind.IsList;
 
     private int StateOf(Aggregate aggregate, int input, int keep, RowStep[] steps)
     {
@@ -540,8 +544,8 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     {
         if (_part != TablePart.Distincts)
         {
-            if (groups == null) _rows.At(only) += length;
-            else AggregateKernels.Count(groups, length, Pointer(_rows));
+            if (groups == null) _rows.Add(only, length);
+            else _rows.Add(groups, length);
             for (int i = 0; i < _nulls.Length; i++) CountNulls(i, columns[i], groups, only, scratch);
             _wide.Add(columns, groups, only, length, scratch);
             _narrow.Add(columns, groups, only, length, scratch);
@@ -583,7 +587,10 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private void Clear()
     {
         _groups?.Clear();
+        _rows.Clear();
+        foreach (GroupCounts? nulls in _nulls) nulls?.Clear();
         _wide.Clear();
+        _narrow.Clear();
         foreach (Distincts distincts in _distincts) distincts.Clear();
         foreach (Collected collected in _collected) collected.Clear();
         foreach (Extremes extremes in _extremes) extremes.Clear();
@@ -594,29 +601,26 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     }
 
     // The nulls of an input by group, counted from now on.
-    private NativeArray<long> NullsOf(int input)
+    private GroupCounts NullsOf(int input)
     {
         if (_nulls[input] is { } counts) return counts;
         _nulls[input] = counts = new();
-        Extend(counts, 0, _count, 0);
+        counts.Grow(0, _count);
         return counts;
     }
 
     private void CountNulls(int input, in ColumnBlock block, int* groups, int only, BlockScratch scratch)
     {
         if (block.AllValid && block.Encoding != BlockEncoding.Dictionary || !_countsNulls[input]) return;
-        AggregateKernels.CountNulls(block, groups, Pointer(NullsOf(input)) + only, scratch);
+        NullsOf(input).AddNulls(block, groups, only, scratch);
     }
 
     private void Grow(int count)
     {
         if (count == _count) return;
         Check(_sink, count);
-        Extend(_rows, _count, count, 0);
-        foreach (NativeArray<long>? nulls in _nulls)
-        {
-            if (nulls is not null) Extend(nulls, _count, count, 0);
-        }
+        _rows.Grow(_count, count);
+        foreach (GroupCounts? nulls in _nulls) nulls?.Grow(_count, count);
         _wide.Grow(_count, count);
         _narrow.Grow(_count, count);
         _longs.Grow(_count, count);
@@ -752,7 +756,8 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         Aggregate aggregate = _sink.Aggregates[number];
         if (aggregate.Cell is { } cell && _sink.Cells.Of[number] is var (set, own)) return _cells[set].Block(own, cell.Place * _count + start, length, scratch);
         AggKind kind = aggregate.Kind;
-        ReadOnlySpan<long> rows = _rows.AsSpan(start, length), nulls = _inputs[number] >= 0 && _nulls[_inputs[number]] is { } counts ? counts.AsSpan(start, length) : default;
+        bool byRows = GoesByRows(aggregate);
+        ReadOnlySpan<long> rows = byRows ? _rows.Read(start, length, scratch) : default, nulls = byRows && _inputs[number] >= 0 && _nulls[_inputs[number]] is { } counts ? counts.Read(start, length, scratch) : default;
         if (kind.IsLen || kind.IsCount)
         {
             uint* result = scratch.RentPointer<uint>(length);
@@ -777,7 +782,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
             : aggregate.InputType switch
             {
                 Decimal128Type => _wide.Read(_states[number], start, length, aggregate.Shown, scratch),
-                Decimal64Type => _narrow.Read<Int128>(_states[number], start, length, scratch),
+                Decimal64Type => _narrow.Read(_states[number], start, length, scratch),
                 HalfFloatType => _doubles.Read<Half>(_states[number], start, length, scratch),
                 FloatType => _doubles.Read<float>(_states[number], start, length, scratch),
                 DoubleType => _doubles.Read<double>(_states[number], start, length, scratch),
@@ -815,7 +820,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     {
         _groups?.Dispose();
         _rows.Dispose();
-        foreach (NativeArray<long>? nulls in _nulls) nulls?.Dispose();
+        foreach (GroupCounts? nulls in _nulls) nulls?.Dispose();
         _wide.Dispose();
         _narrow.Dispose();
         _longs.Dispose();

@@ -78,10 +78,10 @@ internal sealed unsafe partial class AggregateTable
     {
         if (_part != TablePart.Distincts)
         {
-            Add(_rows, other._rows, groups, first);
+            _rows.Merge(other._rows, groups, first);
             for (int i = 0; i < _nulls.Length; i++)
             {
-                if (other._nulls[i] is { } nulls) Add(NullsOf(i), nulls, groups, first);
+                if (other._nulls[i] is { } nulls) NullsOf(i).Merge(nulls, groups, first);
             }
             _wide.Merge(other._wide, groups, first);
             _narrow.Merge(other._narrow, groups, first);
@@ -107,11 +107,6 @@ internal sealed unsafe partial class AggregateTable
         }
         MergeCells(other, first, groups);
         _newest = Math.Max(_newest, other._newest);
-
-        static void Add(NativeArray<long> counts, NativeArray<long> others, ReadOnlySpan<int> groups, int first)
-        {
-            for (int g = 0; g < groups.Length; g++) counts.At(groups[g]) += others.At(first + g);
-        }
     }
 
     /// <summary>Whether some of its groups may be merged without the others.</summary>
@@ -175,15 +170,7 @@ internal sealed unsafe partial class AggregateTable
     public bool Shrinks => RowsTaken >= 2L * _count;
 
     // The rows of all its groups.
-    private long RowsTaken
-    {
-        get
-        {
-            long rows = 0;
-            foreach (long group in _rows.AsSpan(0, _count)) rows += group;
-            return rows;
-        }
-    }
+    private long RowsTaken => _rows.Total;
 
     public IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop)
     {
@@ -540,13 +527,13 @@ internal sealed unsafe partial class AggregateTable
     private void Reserve(AggregateTable[] parts, int count)
     {
         _count = count;
-        _rows.Reserve(count);
+        _rows.Reserve(count, parts.Select(static p => p._rows));
         for (int i = 0; i < _nulls.Length; i++)
         {
-            if (parts.Any(p => p._nulls[i] is not null)) (_nulls[i] = new())!.Reserve(count);
+            if (parts.Any(p => p._nulls[i] is not null)) (_nulls[i] = new())!.Reserve(count, parts.Select(p => p._nulls[i]).OfType<GroupCounts>());
         }
         _wide.Reserve(count, [.. parts.Select(static p => p._wide)]);
-        _narrow.Reserve(count);
+        _narrow.Reserve(count, parts.Select(static p => p._narrow));
         _longs.Reserve(count);
         _doubles.Reserve(count);
         _deviations.Reserve(count);
@@ -566,13 +553,8 @@ internal sealed unsafe partial class AggregateTable
     private void Put(AggregateTable part, int number, int at, int threads)
     {
         int count = part._count;
-        part._rows.AsSpan(0, count).CopyTo(_rows.AsSpan(at));
-        for (int i = 0; i < _nulls.Length; i++)
-        {
-            if (_nulls[i] is not { } nulls) continue;
-            if (part._nulls[i] is { } own) own.AsSpan(0, count).CopyTo(nulls.AsSpan(at));
-            else nulls.AsSpan(at, count).Clear();
-        }
+        _rows.Put(part._rows, count, at);
+        for (int i = 0; i < _nulls.Length; i++) _nulls[i]?.Put(part._nulls[i], count, at);
         _wide.Put(part._wide, count, at);
         _narrow.Put(part._narrow, count, at);
         _longs.Put(part._longs, count, at);
@@ -593,8 +575,8 @@ internal sealed unsafe partial class AggregateTable
     private void Renumber(ReadOnlySpan<int> order, bool places, int threads)
     {
         // Side by side: each looks through all of its memory.
-        List<Action<ReadOnlySpan<int>>> states = [.. _groups is null ? (ReadOnlySpan<Action<ReadOnlySpan<int>>>)[] : [_groups.Seal], By(_rows), _wide.Reorder, _narrow.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder, _regressions.Reorder, _shapes.Reorder, _tallies.Reorder];
-        states.AddRange(_nulls.OfType<NativeArray<long>>().Select(By));
+        List<Action<ReadOnlySpan<int>>> states = [.. _groups is null ? (ReadOnlySpan<Action<ReadOnlySpan<int>>>)[] : [_groups.Seal], _rows.Reorder, _wide.Reorder, _narrow.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder, _regressions.Reorder, _shapes.Reorder, _tallies.Reorder];
+        states.AddRange(_nulls.OfType<GroupCounts>().Select(static n => (Action<ReadOnlySpan<int>>)n.Reorder));
         states.AddRange(_extremes.Select(static e => (Action<ReadOnlySpan<int>>)e.Reorder));
         states.AddRange(_distincts.Select(static d => (Action<ReadOnlySpan<int>>)d.Reorder));
         states.AddRange(_collected.Select(static c => (Action<ReadOnlySpan<int>>)c.Reorder));
@@ -606,7 +588,5 @@ internal sealed unsafe partial class AggregateTable
             int* all = groups;
             WorkGroup.For(0, states.Count, length < GroupsAtOnce ? 1 : threads, i => states[i](new(all, length)));
         }
-
-        static Action<ReadOnlySpan<int>> By(NativeArray<long> counts) => order => counts.Reorder(order);
     }
 }
