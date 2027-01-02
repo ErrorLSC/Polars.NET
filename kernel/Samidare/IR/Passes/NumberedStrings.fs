@@ -7,7 +7,8 @@ open Kaminari.Samidare.IR.ScalarExprOps
 
 /// Groups a large table by numbers in place of a small table's strings, where what comes behind the grouping goes on by those
 /// strings: windows partitioned by them, joins of the groups with themselves. The strings are fetched by number where a value of
-/// theirs is first needed, or behind all of it (TPC-DS Q47, Q57, Q67).
+/// theirs is first needed, or behind all of it (TPC-DS Q47, Q57, Q67). Or where nothing goes on by them at all: they only tell the groups
+/// apart, and no string is ever fetched (Q23 groups by an item's description beside its key, and reads the key).
 ///
 /// The strings of one table that are used together everywhere have one number, the place of the row's strings among all there
 /// are, in the order a Sort gives them: numbers are equal where all the strings are (a null equal to a null, as a grouping has
@@ -15,9 +16,9 @@ open Kaminari.Samidare.IR.ScalarExprOps
 /// outer join found no partner for and a level of a roll-up that leaves the keys out have the number their nulls had; and it is
 /// below zero where some are, since a join finds no partner for a key with a null in it.
 ///
-/// It pays where many rows are grouped for each row of the table, and only where the numbers are used again: a grouping whose groups
-/// are sorted and given out is as fast by its strings. So a grouping is left alone unless its rows are estimated to be so many, by row
-/// counts its sources tell, and a window or a join behind it takes the numbers.
+/// It pays where many rows are grouped for each row of the table, and only where the numbers are used again or the strings are not: a grouping
+/// whose groups are sorted and given out is as fast by its strings. So a grouping is left alone unless its rows are estimated to be so many, by
+/// row counts its sources tell, and a window or a join behind it takes the numbers, or all that is behind it lets them go.
 module internal NumberedStrings =
 
     /// The fewest rows a grouping has for each row of the table its strings are from: the table's strings are sorted for their numbers. Measured over
@@ -149,6 +150,18 @@ module internal NumberedStrings =
         member val Apart = ResizeArray<struct (LogicalPlan * int list * int list)>()
         /// The groupings whose numbers a window or a join took.
         member val Used = HashSet<LogicalPlan>(HashIdentity.Reference)
+        /// The groupings of whose numbers one was let go: the rows behind have neither it nor its strings.
+        member val LetGo = HashSet<LogicalPlan>(HashIdentity.Reference)
+        /// The groupings of whose numbers one had strings of its fetched.
+        member val Read = HashSet<LogicalPlan>(HashIdentity.Reference)
+
+        /// Whether it paid to group by numbers: they were used again, or none of their strings was read.
+        member this.Pays(group: LogicalPlan) = this.Used.Contains group || this.LetGo.Contains group && not (this.Read.Contains group)
+
+        /// Notes the numbers among `held` that are not among those `kept`.
+        member private this.Leaves(held: Held list, kept: Held list) =
+            for h in held do
+                if kept |> List.forall (fun k -> k.Name <> h.Name) then this.LetGo.Add h.Numbering.Group |> ignore
 
         /// The table of the keys with a number for each of `together`, and those numberings.
         member private _.Numbered(group: LogicalPlan, table: LogicalPlan, together: (int list * string list) list) : LogicalPlan * Numbering list =
@@ -172,11 +185,12 @@ module internal NumberedStrings =
             plan, List.map2 (fun (keys, strings) (number, _) -> { Group = group; Keys = keys; Table = plan; Number = number; Strings = strings }) together numbers
 
         /// The rows with the strings that the numbers `held` stand for, in place of the numbers.
-        member private _.Fetched(plan: LogicalPlan, held: Held list) : LogicalPlan =
+        member private this.Fetched(plan: LogicalPlan, held: Held list) : LogicalPlan =
             held
             |> List.fold
                 (fun plan held ->
                     let numbering = held.Numbering
+                    this.Read.Add numbering.Group |> ignore
                     let number = fresh "number"
                     let read = held.Columns |> Map.toList |> List.map snd |> List.distinct |> List.map (fun i -> i, fresh "string") |> Map.ofList
                     let strings = read |> Map.toList |> List.map (fun (i, name) -> name, col numbering.Strings.[i])
@@ -392,6 +406,7 @@ module internal NumberedStrings =
                         let on = (whole |> List.map (fun (a, b, _) -> key a, key b)) @ others
                         let joined = LogicalPlan.Join(left, right, List.map fst on, List.map snd on, how, suffix, (if merged.IsEmpty then coalesce else JoinKeyCoalescing.KeepBoth), nullsEqual, inOrder)
                         if onlyLeft then
+                            this.Leaves(ofRight, [])
                             struct (joined, ofLeft)
                         else
                             let ofRight =
@@ -429,6 +444,7 @@ module internal NumberedStrings =
                 | LogicalPlan.Project(_, columns), [ (_, struct (plan, held)) ] ->
                     this.Over(plan, held, fun held needs input ->
                         let values, kept = this.Named(held, needs, columns)
+                        this.Leaves(held, kept)
                         struct (LogicalPlan.Project(input, values @ (kept |> List.map (fun h -> h.Name, col h.Name))), kept))
                 | LogicalPlan.Filter(_, predicate), [ (_, struct (plan, held)) ] ->
                     this.Over(plan, held, fun held needs input -> struct (LogicalPlan.Filter(input, this.Value(held, needs, predicate)), held))
@@ -442,6 +458,7 @@ module internal NumberedStrings =
                         let byNumber = this.Keys(held, needs, named |> List.map snd)
                         let numbers = held |> List.filter (fun h -> byNumber |> List.contains (col h.Name))
                         let _, kept = this.Named(numbers, HashSet(), named)
+                        this.Leaves(held, kept)
                         let isHeld (e: ScalarExpr) = match withoutAlias e with ScalarExpr.Column c -> numbers |> List.exists (fun h -> h.Columns.ContainsKey c) | _ -> false
                         let others = groupKeys |> List.filter (isHeld >> not) |> List.map (fun e -> this.Value(held, needs, e))
                         let value (e: ScalarExpr) = this.Value(held, needs, e)
@@ -514,7 +531,7 @@ module internal NumberedStrings =
                 LogicalPlanOps.getInputs node |> List.iter visit
         visit plan
 
-        // Each round takes strings apart that were used so, or leaves out the groupings whose numbers nothing used: it ends.
+        // Each round takes strings apart that were used so, or leaves out the groupings it does not pay for: it ends.
         let rec settle () =
             if choice.Count = 0 then
                 plan
@@ -533,12 +550,12 @@ module internal NumberedStrings =
                                     [ c ])
                     settle ()
                 else
-                    match choice.Keys |> Seq.filter (rewriting.Used.Contains >> not) |> List.ofSeq with
+                    match choice.Keys |> Seq.filter (rewriting.Pays >> not) |> List.ofSeq with
                     | [] -> rewritten
                     | unused ->
                         for group in unused do choice.Remove group |> ignore
                         settle ()
         settle ()
 
-    /// The plan with groupings of many rows by strings of small tables made by numbers, where windows and joins use these.
+    /// The plan with groupings of many rows by strings of small tables made by numbers, where windows and joins use these or nothing reads the strings.
     let apply (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan = applyFrom LeastGrouped sources plan

@@ -12,7 +12,7 @@ namespace Inazuma.Tests;
 
 /// <summary>
 /// Samidare's <c>NumberedStrings</c>: groupings by strings of small tables made by numbers give the rows they gave, DuckDB's, wherever the numbers go and
-/// whichever strings are null; and only those are made so whose numbers something behind them takes.
+/// whichever strings are null; and only those are made so whose numbers something behind them takes, or whose strings nothing reads.
 /// </summary>
 public sealed class NumberedStringTests(NumberedStringTests.Data data) : IClassFixture<NumberedStringTests.Data>
 {
@@ -51,6 +51,8 @@ public sealed class NumberedStringTests(NumberedStringTests.Data data) : IClassF
         + "sum(sum(v)) OVER (PARTITION BY cat, brand, store, company) AS w " + From + " GROUP BY cat, brand, store, company, month) ";
 
     private const string Neighbours = Ranked + "SELECT a.cat, a.brand, a.store, a.company, a.month, a.s, a.w, b.s AS before FROM g a JOIN g b ON a.cat = b.cat AND a.brand = b.brand AND a.store = b.store AND a.company = b.company AND a.rn = b.rn + 1 ";
+
+    private const string Apart = "WITH g AS (SELECT name, size, month, count(*) AS n " + From + " GROUP BY name, size, month) ";
 
     /// <summary>The queries, and how many numberings their plans have: of the strings of one table used together everywhere there is one.</summary>
     public static TheoryData<string, int> Numbered => new()
@@ -92,6 +94,11 @@ public sealed class NumberedStringTests(NumberedStringTests.Data data) : IClassF
         // What is not looked through: the strings are fetched beneath it.
         { Ranked + "SELECT cat, brand, rn FROM g UNION ALL SELECT company, store, rn FROM g ORDER BY 1, 2, 3", 2 },
         { Ranked + "SELECT DISTINCT cat, store FROM g WHERE rn > 1 ORDER BY 1, 2", 2 },
+        // TPC-DS Q23: the strings tell groups apart and are not read, behind a projection, a grouping and a semi join; one reader that reads them is enough to leave them.
+        { Apart + "SELECT size, n FROM g WHERE n > 2 ORDER BY 1, 2", 1 },
+        { Apart + "SELECT size, count(*) AS groups, sum(n) AS n FROM g GROUP BY size ORDER BY 1", 1 },
+        { "SELECT s_k FROM stores WHERE s_k IN (SELECT size FROM sales JOIN items ON i_ref = i_k GROUP BY name, size, month) ORDER BY 1", 1 },
+        { Apart + "SELECT size, n, NULL AS name FROM g UNION ALL SELECT size, n, name FROM g ORDER BY 1, 2, 3", 0 },
         // Nothing takes the numbers: groups given out in order, a key that is computed, a window by a number.
         { "SELECT cat, brand, store, sum(v) AS s " + From + " GROUP BY cat, brand, store ORDER BY 1, 2, 3 LIMIT 10", 0 },
         { "SELECT lower(cat) AS c, sum(v) AS s, rank() OVER (PARTITION BY lower(cat) ORDER BY sum(v), month) AS r " + From + " GROUP BY lower(cat), month ORDER BY 1, 2, 3", 0 },

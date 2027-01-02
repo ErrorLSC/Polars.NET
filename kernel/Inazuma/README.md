@@ -56,8 +56,8 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
   reading it for each (`SharedReads` in Samidare): dimensions mostly, and facts
   that every reader joins with a filtered dimension by the same column, of which the rows with a key of one of these are kept. What a read costs by itself, as of a text file that is gone
   through from end to end whatever is read of it, the source says.
-* **Strings of small tables as numbers.** Where many rows are grouped by strings of a small table, and windows or joins behind the grouping go on by them, the plan has
-  a number in their place, and fetches the strings where their values are first needed (Samidare's `NumberedStrings`).
+* **Strings of small tables as numbers.** Where many rows are grouped by strings of a small table, and windows or joins behind the grouping go on by them, or nothing behind it reads them,
+  the plan has a number in their place, and fetches the strings where their values are first needed, if they are (Samidare's `NumberedStrings`).
 * **Joins.** One side ends a stage, which keeps its rows and builds a table of them (`Sazanami/Joining`); the other side's
   pipeline probes it. A semi or an anti join is a step that keeps rows, where the right side is built. Other joins end the pipeline: its rows go on into
   the next one, with the built side's columns taken by row number. Where no key has two rows, known once the table is
