@@ -450,6 +450,19 @@ public sealed class KeyTestTests
             Assert.Single(within.Handed);
             Assert.Empty(within.Asked);
 
+            // The same of keys with gaps over nearly all the source has: the range would leave out a tenth of the rows, and the test wait for it.
+            Filtering nearly = new(big);
+            Assert.Equal(6000, Run(plan, [nearly, Table("nearly", Enumerable.Range(0, 6000).Select(static i => Of(i, 1000 + i * 3L)), made)], Options()).Count);
+            Assert.Single(nearly.Handed);
+            Assert.Empty(nearly.Asked);
+
+            // Few keys without a gap between them: their range, not each of them.
+            Filtering close = new(big);
+            Assert.Equal(100, Run(plan, [close, Table("close", Enumerable.Range(700, 100).Select(static i => Of(i, i)), made)], Options()).Count);
+            Assert.Empty(close.Handed);
+            Assert.Contains(">=", Assert.Single(close.Asked));
+            Assert.DoesNotContain("IN", close.Asked[0]);
+
             // A few keys spread wide, beside a filter of the plan on another column: asked for one by one they would have the key read for
             // every row, so the test is handed in instead, to be asked of the rows the filter keeps.
             Filtering wide = new(big);

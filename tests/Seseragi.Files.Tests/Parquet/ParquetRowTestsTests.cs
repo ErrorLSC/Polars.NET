@@ -38,6 +38,8 @@ public sealed class ParquetRowTestsTests : IDisposable
 
         public bool Asks => Volatile.Read(ref Calls) < OffAfter;
 
+        public bool ComesFirst { get; init; }
+
         public void Keep(ReadOnlySpan<IArrowArray> arrays, int length, Span<ulong> keep)
         {
             if (Interlocked.Increment(ref Calls) == FailAt) throw new InvalidOperationException("the test failed");
@@ -865,6 +867,21 @@ public sealed class ParquetRowTestsTests : IDisposable
     /// A test saves what is read after it. Where every column selected is one a test reads, or the filter, there is nothing: no test is
     /// asked (it would do the search of whoever handed it in, who does it again), and without a filter the file is read as without one.
     /// </summary>
+    /// <summary>A test that leaves nearly no row is asked before a filter of numbers, of every row of the row groups the filter's statistics leave.</summary>
+    [Fact]
+    public void ATestThatComesFirst_IsAskedBeforeAFilterOfNumbers()
+    {
+        string path = Write("first.parquet", pageIndex: false);
+        ScalarExpr filter = ScalarExpr.NewBinary(BinaryOp.GtEq, ScalarExpr.NewColumn("id"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(5000)));
+        foreach (bool first in (bool[])[true, false])
+        {
+            Chosen key = new(["k"], [Int64Type.Default], static k => k[0] is < 300) { ComesFirst = first };
+            Delivery read = Read(path, new ParquetReadOptions { Filter = filter, FilterRows = true, MaxDegreeOfParallelism = 1, RowTests = [key] });
+            Assert.Equal(Enumerable.Range(5000, 5000).Select(static i => (long)i).Where(static id => KeyOf(id) is < 300), read.Ids);
+            Assert.Equal(first ? 6000 : 5000, key.Asked);
+        }
+    }
+
     [Fact]
     public void WhereNothingIsReadAfterATest_ItIsNotAsked()
     {

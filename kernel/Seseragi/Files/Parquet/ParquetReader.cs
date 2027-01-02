@@ -157,8 +157,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         // The comparisons of decimals (checked as they are decoded, in 128 bits twice as wide as other numbers) behind the filter's other parts, for the rows those keep.
         // Not where chunks are fetched: a pass of reads more is a round trip more.
         if (program is not null && !_fetch && Split(options.Filter!, all, HasEntries) is (var first, var decimals)) (program, tests) = (first, [decimals, .. tests]);
-        // The filter's strings and decimals behind a test of a column that costs less and leaves out nearly every row.
-        if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.Any(c => ValueTypes.IsBytes(c.Type) || c.Type is Decimal64Type or Decimal128Type && all.Any(a => a.Field.Name == c.Path[0] && !HasEntries(a))) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
+        // The filter behind a test of another column that leaves out nearly every row (which row groups are read is the filter's statistics' to say all the same).
+        if (program is not null && !_fetch && ahead is not null && !ahead.Columns.Any(Filtered) && program.Columns.All(p => p.Path.Length == 1 && all.Any(a => a.IsFlat && a.Field.Name == p.Path[0])))
             (program, tests) = (Everything(ahead), [ahead, new ProgramTest(program), .. tests.Where(t => t != ahead)]);
         // The same of the other tests, where there is no filter.
         else if (program is null && !_fetch && rowGroups.Length > 0 && ahead is not null && tests.Any(t => !t.Columns.All(ahead.Columns.Contains)))

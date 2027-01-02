@@ -24,6 +24,8 @@ internal static class SourceAsk
         List<IRowTest> tests = [];
         // The test that leaves the fewest rows, where those are few by how many of the source's values its keys are.
         (JoinKeyTest? Test, double Share) fewest = (null, MostFirst);
+        // The share of them all the keys leave that the source is told, one by one or as a range: it filters by those first, before any test that leaves more.
+        double told = 1;
         // Down the way of its rows, as far as one left out here is not missed: which of the registers there are columns of the source.
         Dictionary<int, SourceColumn> known = pipeline.Columns.ToDictionary(static c => c.Register);
         // (Nor where the first rows are counted: which those are the rows left out would change.)
@@ -32,7 +34,7 @@ internal static class SourceAsk
         // one, the tests are handed in too: a source reads their columns after those of its filter, for the rows that keeps.
         // (The rows are asked for only where there is a test: a source may have to read for them.)
         if (tests.Count > 0 && pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < options.KeyTestRows) tests.Clear();
-        if (fewest.Test is { } first && !tests.Any(static t => t.ComesFirst)) first.ComesFirst = true;
+        if (fewest.Test is { } first && fewest.Share < told && !tests.Any(static t => t.ComesFirst)) first.ComesFirst = true;
         return (asked, tests);
 
         JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
@@ -70,9 +72,9 @@ internal static class SourceAsk
         void Add(int built, int[] keys)
         {
             if (Built(built).Table is not { Rows: > 0 } table) return;
-            bool told = keys.Length == 1 && table.KeyRange is var (least, greatest) && known.TryGetValue(keys[0], out SourceColumn? column) && Told(table, least, greatest, column);
+            bool isTold = keys.Length == 1 && table.KeyRange is var (least, greatest) && known.TryGetValue(keys[0], out SourceColumn? column) && Told(table, least, greatest, column);
             if (keys.Length > 1) TellOne(built, table, keys);
-            if (!told && Test(built, keys) is { } test)
+            if (!isTold && Test(built, keys) is { } test)
             {
                 tests.Add(test);
                 if (keys.Length == 1 && ValuesOf(known[keys[0]]) is var (from, to)) Weigh(test, table.Distinct / (double)(to - from + 1));
@@ -105,7 +107,7 @@ internal static class SourceAsk
                 if (few.Select(v => Literal(v, column.Type)?.value).ToArray() is var list && !list.Contains(null))
                     best = (ScalarExpr.NewInList(ScalarExpr.NewColumn(column.Name), InListSource.NewLiterals(ListModule.OfArray(list!)), false, false), share);
             }
-            if (best is var (filter, _)) Ask(filter);
+            if (best is var (filter, part)) Ask(filter, part > 0 ? part : 1); // (0: how many values there are is not known)
             // (Beside a filter its columns are read first, and the tests of whole keys for the rows that leaves.)
             else if (first.Part >= 0 && asked is null && known[keys[first.Part]] is var one)
             {
@@ -117,6 +119,9 @@ internal static class SourceAsk
 
         // (Each key told is worth many rows read: of a source of few rows, all of them are read sooner.)
         bool Pays(int keys) => pipeline.Source is not ISourceStatistics { EstimatedRows: { } rows } || !OptionModule.IsSome(rows) || rows.Value >= (long)options.KeyRows * keys;
+
+        // The rows of the source, where it says so; else as many as it is handed a test for at least.
+        long SourceRows() => pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) ? rows.Value : options.KeyTestRows;
 
         // The least and the greatest value the source has in a column, where it says so.
         (Int128 From, Int128 To)? ValuesOf(SourceColumn column) =>
@@ -142,15 +147,18 @@ internal static class SourceAsk
             // Beside a filter of the plan, or keys another join has told, the key column would be decoded for every row, not for those the
             // filter leaves: only worth it for whole parts of the file left out.
             if (asked is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
-            if (Pays(table.Distinct) && 2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
+            // (Nor is a list of them: two comparisons a row tell as much as a search of it.)
+            if (!whole && Pays(table.Distinct) && 2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
             {
-                return Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
+                return Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false), Share(table.Distinct));
             }
-            // Within the range, with gaps in it: the range says nothing.
-            if (inRange) return false;
+            // Within the range, or nearly, with gaps in it: the range says nothing, and the test of the keys would have to wait for it.
+            if (inRange || !whole && values != Int128.MaxValue && greatest - least > values - values / 4) return false;
             // Every number between the least key and the greatest is one: the range says all there is to say.
             if (Literal(least, column.Type) is not { } first || Literal(greatest, column.Type) is not { } last) return false;
-            return Ask(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.GtEq, key, first), ScalarExpr.NewBinary(BinaryOp.LtEq, key, last))) && whole;
+            return Ask(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.GtEq, key, first), ScalarExpr.NewBinary(BinaryOp.LtEq, key, last)), Share(greatest - least + 1)) && whole;
+
+            double Share(Int128 asked) => values == Int128.MaxValue ? 1 : Math.Min(1, (double)asked / (double)values);
         }
 
         // The join's table itself for the source to ask, where the keys are columns of the source as the join compares them.
@@ -164,12 +172,18 @@ internal static class SourceAsk
                 // (Decimals of one scale are compared alike, whatever digits they have.)
                 if (!(of[k].Type is Decimal64Type ? ValueTypes.Same(of[k].Type, types[k]) : ArrowTypes.SameType(ValueTypes.ValueType(of[k].Type), ValueTypes.ValueType(types[k]))) && !(ValueTypes.IsBytes(of[k].Type) && ValueTypes.IsBytes(types[k]))) return null;
             }
-            return new(gathered[built]!, [.. of.Select(static c => c.Name)], [.. of.Select(static c => c.Type)]);
+            // One whole number is asked of its marks: a bit tells what else takes a hash and a search. Not where to make them costs what they save: for many
+            // rows built, or a wide range, beside the source's rows, or for a source that will be handed no test.
+            long asks = SourceRows();
+            bool isMarked = keys.Length == 1 && asks >= options.KeyTestRows && Built(built).Table is { } table && asks >= RowsForARow * table.Rows
+                && table.KeyRange is var (least, greatest) && (greatest - least) / 64 < asks && table.MarksOf(0) is not null;
+            return new(gathered[built]!, [.. of.Select(static c => c.Name)], [.. of.Select(static c => c.Type)], part: isMarked ? 0 : -1);
         }
 
-        bool Ask(ScalarExpr more)
+        bool Ask(ScalarExpr more, double share)
         {
             if (!pipeline.Source!.Filters(more)) return false;
+            told *= share;
             asked = asked is null ? more : ScalarExpr.NewBinary(BinaryOp.And, asked, more);
             return true;
         }

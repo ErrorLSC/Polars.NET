@@ -17,7 +17,7 @@ internal interface IRowTest
     IReadOnlyList<IArrowType> Types { get; }
 
     /// <summary>
-    /// Whether it leaves out nearly every row, once it knows some, by a column that costs little: a reader does best to ask it before a filter of dearer columns.
+    /// Whether it leaves out nearly every row, once it knows some, by a column that costs little: a reader does best to ask it before its filter.
     /// </summary>
     bool ComesFirst => false;
 
