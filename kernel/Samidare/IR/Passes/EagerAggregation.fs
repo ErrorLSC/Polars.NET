@@ -38,6 +38,10 @@ open Kaminari.Samidare.IR
 /// `deferrableKeyDimension` for what keeps the extra grouping cheap when it merges few. The dimension may come first in
 /// the query, `(c JOIN f) JOIN d`, and then stays on the left.
 ///
+/// When more dimensions supply them, all whole tables, each is joined after the grouping on all their join keys: no more
+/// groups come of it than their row counts multiplied, a bound that the fact table must outnumber as it must a single
+/// dimension (TPC-DS Q99: 10 warehouses, 20 ship modes and 24 call centers for 2.9 million rows).
+///
 /// A ROLLUP or other grouping sets are rewritten the same way, each level reading the pre-aggregated rows.
 ///
 /// There are no key statistics, so the rewrite needs the fact table to outnumber the dimension, whose size bounds the
@@ -142,6 +146,15 @@ module internal EagerAggregation =
             && isWholeTable input
         | _ -> false
 
+    /// Every row of a table: as isWholeTable, with columns computed from their own row.
+    let rec private keepsEveryRow (plan: LogicalPlan) =
+        match plan with
+        | LogicalPlan.Scan _ -> true
+        | LogicalPlan.Shared(_, input) -> keepsEveryRow input
+        | LogicalPlan.Project(input, columns) ->
+            columns |> List.forall (fun (_, expr) -> not (ScalarExprOps.dependsOnOtherRows expr || ScalarExprOps.raises expr)) && keepsEveryRow input
+        | _ -> false
+
     let private isFixedWidth (plan: LogicalPlan) (column: string) =
         match SchemaInference.inferScalarType (SchemaInference.inferPlanSchema plan) (ScalarExpr.Column column) with
         | LogicalType.Arrow(:? FixedWidthType) -> true
@@ -171,7 +184,14 @@ module internal EagerAggregation =
             else []
         | _ -> []
 
-    /// The plan without the dimension `choose` picks among its joins: that dimension's join and its columns.
+    /// The dimensions that supply the key columns together, every one of them a whole table. Empty when a key column belongs
+    /// to the fact table.
+    let private wholeKeyDimensions (keyColumns: Set<string>) (joins: StarJoin list) : StarJoin list =
+        let holding = joins |> List.filter (fun (right, _, _, _, _) -> columnsOf right |> List.exists keyColumns.Contains)
+        let held = holding |> List.collect (fun (right, _, _, _, _) -> columnsOf right) |> Set.ofList
+        if Set.isSubset keyColumns held && holding |> List.forall (fun (right, _, _, _, _) -> keepsEveryRow right) then holding else []
+
+    /// The plan without the dimensions `choose` picks among its joins: those joins, in their order, and the fact columns.
     let private isolateDimension (estimate: LogicalPlan -> float * float) (choose: StarJoin list -> StarJoin list) (flat: Lazy<LogicalPlan * Step list>) =
         let fact, steps = flat.Value
         let factColumns = columnsOf fact |> Set.ofList
@@ -186,24 +206,27 @@ module internal EagerAggregation =
             None
         else
             match choose joins with
-            | [ (dimension, leftKey, rightKey, suffix, coalescing) ] ->
-                let dimensionColumns = Set.ofList (columnsOf dimension)
+            | [] -> None
+            | deferred ->
+                let isDeferred (plan: LogicalPlan) = deferred |> List.exists (fun (right, _, _, _, _) -> obj.ReferenceEquals(right, plan))
+                let deferredColumns = deferred |> List.collect (fun (right, _, _, _, _) -> columnsOf right) |> Set.ofList
                 let filtersReadDimension =
                     steps
                     |> List.exists (function
-                        | FilterStep predicate -> not (Set.isEmpty (Set.intersect (ScalarExprOps.collectColumns predicate) dimensionColumns))
+                        | FilterStep predicate -> not (Set.isEmpty (Set.intersect (ScalarExprOps.collectColumns predicate) deferredColumns))
                         | JoinStep _ -> false)
-                let rest =
-                    steps
-                    |> List.filter (function
-                        | JoinStep(right, _, _, _, _) -> not (obj.ReferenceEquals(right, dimension))
-                        | FilterStep _ -> true)
-                    |> rebuild fact
-                if filtersReadDimension || fst (estimate fact) < minReduction * fst (estimate dimension) then
+                // No more groups than the dimensions' rows multiplied.
+                let mostGroups = deferred |> List.fold (fun groups (right, _, _, _, _) -> groups * fst (estimate right)) 1.0
+                if filtersReadDimension || fst (estimate fact) < minReduction * mostGroups then
                     None
                 else
-                    Some(rest, dimension, leftKey, rightKey, suffix, coalescing, factColumns)
-            | _ -> None
+                    let rest =
+                        steps
+                        |> List.filter (function
+                            | JoinStep(right, _, _, _, _) -> not (isDeferred right)
+                            | FilterStep _ -> true)
+                        |> rebuild fact
+                    Some(rest, deferred, factColumns)
 
     /// As isolateDimension, for a star written with a dimension first: `(c JOIN f) JOIN d`, the dimension `c` being the
     /// one that deferrableKeyDimension picks.
@@ -226,7 +249,7 @@ module internal EagerAggregation =
                 | [ (chosen, _, _, _, _) ] -> obj.ReferenceEquals(chosen, dimension)
                 | _ -> false
             if isStar && dimensionChosen && (List.distinct everyColumn).Length = everyColumn.Length && fst (estimate fact) >= minReduction * fst (estimate dimension) then
-                Some(rebuild fact steps, dimension, factKey, dimensionKey, suffix, coalescing, factColumns)
+                Some(rebuild fact steps, [ List.head joins ], factColumns)
             else
                 None
         | _ -> None
@@ -252,7 +275,7 @@ module internal EagerAggregation =
             let everyColumn = columnsOf leading @ columnsOf fact @ (joins |> List.collect (fun (right, _, _, _, _) -> columnsOf right))
             let isStar = joins |> List.forall (fun (_, leftKey, _, _, _) -> factColumns.Contains leftKey)
             match soleKeyDimension keyColumns joins with
-            | [ (dimension, leftKey, rightKey, suffix, coalescing) ] when
+            | [ (dimension, _, _, _, _) ] as deferred when
                 isStar
                 && (List.distinct everyColumn).Length = everyColumn.Length
                 && fst (estimate fact) >= minReduction * fst (estimate dimension)
@@ -262,7 +285,7 @@ module internal EagerAggregation =
                     |> List.filter (function
                         | JoinStep(right, _, _, _, _) -> not (obj.ReferenceEquals(right, dimension))
                         | FilterStep _ -> true)
-                Some(rebuild leading (first :: remaining), dimension, leftKey, rightKey, suffix, coalescing, factColumns)
+                Some(rebuild leading (first :: remaining), deferred, factColumns)
             | _ -> None
         | _ -> None
 
@@ -368,6 +391,13 @@ module internal EagerAggregation =
 
     let private decompose = decomposeWith (fun _ -> None)
 
+    /// The pre-aggregated rows joined with the deferred dimensions, in their order.
+    let private joinDeferred (pre: LogicalPlan) (deferred: StarJoin list) : LogicalPlan =
+        rebuild pre (deferred |> List.map JoinStep)
+
+    /// The fact table's keys of the deferred dimensions.
+    let private factKeysOf (deferred: StarJoin list) = deferred |> List.map (fun (_, leftKey, _, _, _) -> leftKey) |> List.distinct
+
     let apply (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
         let estimate = JoinReordering.estimate (JoinReordering.tableEstimates sources)
         let source (mapping: Map<string, string>) name = mapping.TryFind name |> Option.defaultValue name
@@ -391,11 +421,13 @@ module internal EagerAggregation =
                         |> Option.orElseWith (fun () ->
                             isolateDimension estimate (deferrableKeyDimension keyColumns) flat |> Option.map (fun parts -> parts, false, false))
                         |> Option.orElseWith (fun () ->
+                            isolateDimension estimate (wholeKeyDimensions keyColumns) flat |> Option.map (fun parts -> parts, false, false))
+                        |> Option.orElseWith (fun () ->
                             isolateLeadingDimension estimate keyColumns flat |> Option.map (fun parts -> parts, true, false))
                         |> Option.orElseWith (fun () ->
                             isolateBehindLeadingDimension estimate keyColumns flat |> Option.map (fun parts -> parts, false, true))
                 isolated
-                |> Option.bind (fun ((rest, dimension, leftKey, rightKey, suffix, coalescing, factColumns), dimensionFirst, needsGuardedSum) ->
+                |> Option.bind (fun ((rest, deferred, factColumns), dimensionFirst, needsGuardedSum) ->
                     let toSource = ScalarExprOps.substitute (fun name -> mapping.TryFind name |> Option.map ScalarExpr.Column)
                     let partials = ResizeArray()
                     let testColumns = HashSet<string>()
@@ -405,14 +437,14 @@ module internal EagerAggregation =
                         if partials.Count = 0 || (needsGuardedSum && not guarded.Value) then
                             None
                         else
-                            let carried = Set.difference keyColumns (Set.ofList (columnsOf dimension)) |> Set.union (Set.ofSeq testColumns) |> Set.toList
-                            let preKeys = leftKey :: List.filter ((<>) leftKey) carried |> List.map ScalarExpr.Column
+                            let carried = Set.difference keyColumns (deferred |> List.collect (fun (right, _, _, _, _) -> columnsOf right) |> Set.ofList) |> Set.union (Set.ofSeq testColumns) |> Set.toList
+                            let preKeys = factKeysOf deferred @ carried |> List.distinct |> List.map ScalarExpr.Column
                             let pre = LogicalPlan.GroupBy(rest, preKeys, List.ofSeq partials, None, maintainOrder)
                             let joined =
-                                if dimensionFirst then
+                                match deferred with
+                                | [ (dimension, leftKey, rightKey, suffix, coalescing) ] when dimensionFirst ->
                                     LogicalPlan.Join(dimension, pre, [ ScalarExpr.Column rightKey ], [ ScalarExpr.Column leftKey ], JoinKind.Inner, suffix, coalescing, false, true)
-                                else
-                                    LogicalPlan.Join(pre, dimension, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false, true)
+                                | _ -> joinDeferred pre deferred
                             Some(namedKeys, joined, finalAggs)
                     with NotDecomposable ->
                         None))
@@ -453,9 +485,9 @@ module internal EagerAggregation =
             else
                 let keyColumns = mapping |> Map.toList |> List.map snd |> Set.ofList
                 (if keyColumns.IsEmpty then None else isolateDimension estimate (soleKeyDimension keyColumns) (lazy (flattenNamed chain)))
-                |> Option.map (fun (rest, dimension, leftKey, rightKey, suffix, coalescing, _) ->
-                    let pre = LogicalPlan.Distinct(LogicalPlan.Project(rest, [ (leftKey, ScalarExpr.Column leftKey) ]), None, keep, maintainOrder)
-                    let joined = LogicalPlan.Join(pre, dimension, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false, true)
+                |> Option.map (fun (rest, deferred, _) ->
+                    let pre = LogicalPlan.Distinct(LogicalPlan.Project(rest, factKeysOf deferred |> List.map (fun key -> key, ScalarExpr.Column key)), None, keep, maintainOrder)
+                    let joined = joinDeferred pre deferred
                     let names = columnsOf input
                     let projected = LogicalPlan.Project(joined, names |> List.map (fun name -> name, ScalarExpr.Column(source mapping name)))
                     LogicalPlan.Distinct(projected, None, keep, maintainOrder))

@@ -304,3 +304,13 @@ module EagerAggregationTests =
     let ``A join keyed on another dimension is left alone`` () =
         let snowflake = inner (inner facts dates "f_d" "t_k") dims "t_y" "d_k"
         assertUnchanged (LogicalPlan.GroupBy(snowflake, [ col "d_a" ], [ "total", agg AggKind.Sum "f_v" ], None, true))
+
+    [<Fact>]
+    let ``Keys of several whole dimensions of few rows together are aggregated on all their join keys first`` () =
+        let few = [| sources.[0]; SourceBinding.Table(Table("dims", dimSchema, 500L)); SourceBinding.Table(Table("dates", dateSchema, 500L)) |]
+        let grouped joined value = LogicalPlan.GroupBy(joined, [ col "d_a"; col "t_y" ], [ "total", agg AggKind.Sum value ], None, true)
+        let star facts = inner (inner facts dims "f_k" "d_k") dates "f_d" "t_k"
+        let pre = LogicalPlan.GroupBy(facts, [ col "f_k"; col "f_d" ], [ partial 0, agg AggKind.Sum "f_v" ], None, true)
+        Assert.Equal(grouped (star pre) (partial 0), EagerAggregation.apply few (grouped (star facts) "f_v"))
+        // 1000 x 500 keys for a million rows: too many.
+        assertUnchanged (grouped (star facts) "f_v")

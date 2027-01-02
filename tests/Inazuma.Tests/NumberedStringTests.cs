@@ -79,7 +79,7 @@ public sealed class NumberedStringTests(NumberedStringTests.Data data) : IClassF
         { "SELECT cat, brand, month, sum(sum(v)) OVER (PARTITION BY cat, brand, month % 2) AS s " + From + " GROUP BY cat, brand, month ORDER BY 1, 2, 3", 1 },
         // TPC-DS Q67: a roll-up ranked in the groups of its first key, a level's nulls beside the strings' own.
         { "SELECT * FROM (SELECT cat, brand, name, month, store, sum(v) AS s, rank() OVER (PARTITION BY cat ORDER BY sum(v) DESC) AS r " + From + " GROUP BY ROLLUP(cat, brand, name, month, store)) WHERE r <= 40 ORDER BY 1, 2, 3, 4, 5, 6, 7", 4 },
-        { "SELECT cat, brand, store, sum(v) AS s, count(*) OVER (PARTITION BY cat, brand) AS n " + From + " GROUP BY GROUPING SETS ((cat, brand, store), (cat, brand), (store), ()) ORDER BY 1, 2, 3, 4", 2 },
+        { "SELECT cat, brand, store, month, sum(v) AS s, count(*) OVER (PARTITION BY cat, brand) AS n " + From + " GROUP BY GROUPING SETS ((cat, brand, store, month), (cat, brand), (store), ()) ORDER BY 1, 2, 3, 4, 5", 2 },
         // Rows of a left join without a partner have the group that rows of null strings have.
         { "SELECT cat, brand, store, company, month, sum(v) AS s, rank() OVER (PARTITION BY cat, brand, store, company ORDER BY month) AS r FROM sales LEFT JOIN items ON i_ref = i_k LEFT JOIN stores ON s_ref = s_k GROUP BY cat, brand, store, company, month ORDER BY 1, 2, 3, 4, 5", 2 },
         // Joins of every kind; a null equal to a null, and not.
