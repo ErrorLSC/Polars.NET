@@ -66,6 +66,19 @@ public sealed class SpillTests
         return 0;
     });
 
+    /// <summary>Rows are written before a run holds what would end it, also where the limit named is all the process may use, or more; of a smaller one all is used.</summary>
+    [Fact]
+    public void ALimitOfAllThereIs_LeavesRoomBelowTheEnd()
+    {
+        long all = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        foreach (long limit in (long[])[all, 4 * all])
+        {
+            QueryMemory memory = QueryMemory.Of(new() { MemoryLimit = limit })!;
+            Assert.InRange(memory.Most, limit / 2, memory.End - limit / 16);
+        }
+        Assert.InRange(QueryMemory.Of(new() { MemoryLimit = all / 2 })!.Most, all / 2, all);
+    }
+
     /// <summary>What a stage reads and no later one does is room for what is made of its rows at the end, but not for what is made before.</summary>
     [Fact]
     public void WhatGoesWithAStage_IsRoomForWhatIsMadeAtItsEnd()

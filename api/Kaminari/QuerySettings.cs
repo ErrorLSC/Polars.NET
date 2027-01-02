@@ -16,6 +16,7 @@ public static class QuerySettings
     /// <summary>
     /// The bytes the process may hold, by its rows and its managed objects, before a sort, a grouping or a join writes rows to a temporary file; null (the default): seven tenths of the memory the process may use,
     /// which is the machine's, or three quarters of its container's. It is no wall: what cannot be written is held all the same.
+    /// Of a limit that is all the process may use, or more, the last eighth is kept free: rows are written before it is reached.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">It is not above 0.</exception>
     public static long? MemoryLimit

@@ -18,6 +18,12 @@ internal sealed class QueryMemory
     /// <summary>The part of the limit a run has whatever is held as it begins.</summary>
     private const int LeastShare = 4;
 
+    /// <summary>
+    /// The part of <see cref="End"/> that <see cref="Most"/> stays below it, where a limit is named that is as much as the process may use: threads see that there is no room once they hold what has none, and
+    /// what makes some takes some. (A grouping of 16 threads was seen to pass a limit of 1 GB by 87 MB; with the two alike it failed.)
+    /// </summary>
+    private const int SlackShare = 8;
+
     /// <summary>The part of it that rows held for one purpose are at least before they are written: a file of many small runs costs more than it saves.</summary>
     private const int RunShare = 64;
 
@@ -47,9 +53,11 @@ internal sealed class QueryMemory
         long limit = options.MemoryLimit > 0 ? options.MemoryLimit : ProcessLimit > 0 ? ProcessLimit : (long)(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes * DefaultShare);
         // (Memory kept unused is not held: it is given back as soon as there is no room.)
         long held = Used(), all = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-        Most = Math.Max(limit, held + limit / LeastShare);
+        long most = Math.Max(limit, held + limit / LeastShare);
         // (.NET counts three quarters of a machine's or a container's memory as what a process may use: the rest is room for what no one counts.)
-        End = Math.Max(Most, Math.Max(all, held + all / 4));
+        End = Math.Max(most, Math.Max(all, held + all / 4));
+        // (Where a good part of the room a run has is held by others, no more than half of it is kept free.)
+        Most = Math.Min(most, End - Math.Min(End / SlackShare, (most - held) / 2));
     }
 
     /// <summary>The bytes of data in memory at which the run is ended with an error of ours, before the system ends the process: most of what that may use, whatever the limit. What cannot be written to a file is held up to there.</summary>
