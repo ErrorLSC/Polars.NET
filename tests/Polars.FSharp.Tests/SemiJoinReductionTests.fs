@@ -70,6 +70,13 @@ module SemiJoinReductionTests =
 
         Assert.Equal(plan, SemiJoinReduction.apply sources plan)
 
+    /// To know its keys costs more than the rows they would leave out.
+    [<Fact>]
+    let ``A selective table does not reduce tables of fewer rows than its own`` () =
+        let few = LogicalPlan.Filter(LogicalPlan.Filter(facts, eq "f_t" 1), eq "f_v" 2)
+        let plan = inner (inner returns dims "r_k" "d_k") few "r_k" "f_k"
+        Assert.Equal(plan, SemiJoinReduction.apply sources plan)
+
     [<Fact>]
     let ``A table directly joined with the selective table is left alone`` () =
         let plan = inner facts selective "f_k" "d_k"

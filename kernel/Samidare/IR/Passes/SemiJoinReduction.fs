@@ -17,7 +17,8 @@ open Kaminari.Samidare.IR
 /// table already joined first leaves nothing to reduce.
 ///
 /// A reduction is made only when it pays for reading the selective table again and for probing the whole table: the
-/// table keeps a small share of its rows, and the reduction passes a grouping, an inner join or a left join. A column bounded from
+/// table keeps a small share of its rows, it has no more of them than the table it filters (the join order benchmark filters
+/// 36 million roles by their note, and a movie's keywords are far fewer), and the reduction passes a grouping, an inner join or a left join. A column bounded from
 /// both sides counts as keeping a small share, whatever the fixed selectivities say: they treat the bounds as independent,
 /// when a range such as a month of dates is far narrower than either bound. A wide range makes the semi join a modest
 /// waste, as the probing costs little next to the joins it precedes.
@@ -286,6 +287,12 @@ module internal SemiJoinReduction =
                 keepsNoMore facts factKey filter filterKey key selective selectiveKey
             | _ -> false
 
+        /// The rows of the largest table a key set is read from (the keys of several tables together are a union of them).
+        let rec largestTable (keys: LogicalPlan) =
+            match keys with
+            | LogicalPlan.Union(left, right, _) -> max (largestTable left) (largestTable right)
+            | _ -> snd (estimate keys)
+
         /// `node` with its tables filtered by the keys in `selective.[selectiveKey]`, following column `key`, or None
         /// if the column reaches no table.
         let rec reduce (fromLeft: bool) (needsLargeJoin: bool) (selective: LogicalPlan) (selectiveKey: string) (worthIt: bool ref) (key: string) (node: LogicalPlan) : LogicalPlan option =
@@ -302,8 +309,9 @@ module internal SemiJoinReduction =
                     false,
                     true)
             match node with
+            // (Not by a table of more rows than it has itself: reading that one is what costs, and its own join can be told the keys that are left here.)
             | LogicalPlan.Scan _
-            | LogicalPlan.Filter(LogicalPlan.Scan _, _) -> Some(filtered ())
+            | LogicalPlan.Filter(LogicalPlan.Scan _, _) -> if not fromLeft && snd (estimate node) < largestTable selective then None else Some(filtered ())
 
             // Filtering a copy of the shared plan's tables pays when it reaches a join on the key with both sides
             // filtered (see `apply`) and every table it filters is far larger than the key set: this consumer then
