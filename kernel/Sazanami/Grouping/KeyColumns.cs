@@ -341,6 +341,17 @@ internal sealed class StoredKeys : IDisposable
         Append(group, at < 0, image, Kind != KeyKind.Bytes || at < 0 ? default : key.Bytes(at));
     }
 
+    /// <summary>Stores the key of group <paramref name="group"/>, no byte string, by its image.</summary>
+    public void Append(int group, bool isNull, ulong image) => Append(group, isNull, image, default);
+
+    /// <summary>The key of a group of at most 64 bits, as the bits of its type; false: null.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryValue(int group, out ulong image)
+    {
+        image = _width == 4 ? _images4.At(group) : (ulong)Image(group);
+        return _nulls.At(group) == 0;
+    }
+
     /// <summary>Lays out <paramref name="places"/>, <paramref name="most"/> at most, for the keys of the first <paramref name="groups"/> groups, whole numbers.</summary>
     public void Place(KeyPlaces places, int groups, int most)
     {

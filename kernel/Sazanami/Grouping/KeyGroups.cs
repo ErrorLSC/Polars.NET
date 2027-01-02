@@ -239,6 +239,7 @@ internal sealed partial class KeyGroups : IDisposable
         else _slots.AsSpan(0, _slotCount).Clear();
         _listed = false;
         foreach (StoredKeys stored in _stored) stored.Reset();
+        _packed = _layout is not null;
         _codes?.Clear();
         _places?.Clear();
     }
@@ -248,7 +249,7 @@ internal sealed partial class KeyGroups : IDisposable
     {
         get
         {
-            long bytes = 8L * _slots.Capacity + 8L * _groupHashes.Capacity + 4L * _localOf.Capacity + 8L * _hashes.Capacity;
+            long bytes = 8L * _slots.Capacity + 8L * _groupHashes.Capacity + 8L * _packedKeys.Capacity + 4L * _localOf.Capacity + 8L * _hashes.Capacity;
             foreach (StoredKeys stored in _stored) bytes += stored.ScratchBytes;
             for (int c = 0; c < _at.Length; c++) bytes += 4L * _at[c].Capacity + 16L * _images[c].Capacity;
             bytes += (_codes?.ScratchBytes ?? 0) + (_places?.ScratchBytes ?? 0);
@@ -268,6 +269,7 @@ internal sealed partial class KeyGroups : IDisposable
         _places?.Dispose();
         _slots.Dispose();
         _groupHashes.Dispose();
+        _packedKeys.Dispose();
         _localOf.Dispose();
         _hashes.Dispose();
         _leads.Dispose();
@@ -292,7 +294,7 @@ internal sealed partial class KeyGroups : IDisposable
         _hashes.Reserve(rows);
         Span<ulong> hashes = _hashes.AsSpan(0, rows);
         hashes.Fill(Seed);
-        _led = false;
+        _led = _hashed = false;
         if (Lead?.Columns is { } lead)
         {
             // Those first: the hash so far has the bits of the partition.
@@ -370,7 +372,7 @@ internal sealed partial class KeyGroups : IDisposable
 
     /// <summary>The 64-bit finalizer of MurmurHash3: every input bit reaches every output bit.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong Final(ulong x)
+    internal static ulong Final(ulong x)
     {
         x ^= x >> 33;
         x *= 0xFF51_AFD7_ED55_8CCDUL;
@@ -392,8 +394,11 @@ internal sealed partial class KeyGroups : IDisposable
     private int Added(ulong hash, int slot)
     {
         int group = Count;
-        _groupHashes.Grow(group + 1, group);
-        _groupHashes.At(group) = hash;
+        if (!_packed)
+        {
+            _groupHashes.Grow(group + 1, group);
+            _groupHashes.At(group) = hash;
+        }
         if (_places is { } places) _stored[0].Place(places, group);
         _slots.At(slot) = Slot(hash, group);
         Count++;
@@ -428,17 +433,23 @@ internal sealed partial class KeyGroups : IDisposable
         _slots.AsSpan(0, slots).Clear();
     }
 
-    private void Rehash()
+    // The table of slots laid out anew, for the keys there are.
+    private void FillSlots(int slots)
     {
-        EmptyTable(_slotCount * 2);
+        EmptyTable(slots);
         int mask = _slotCount - 1;
         for (int group = 0; group < Count; group++)
         {
-            ulong hash = _groupHashes.At(group);
+            ulong hash = _packed ? KeyLayout.Hash(_packedKeys.At(group)) : _groupHashes.At(group);
             int slot = (int)hash & mask;
             while (_slots.At(slot) != 0) slot = (slot + 1) & mask;
             _slots.At(slot) = Slot(hash, group);
         }
+    }
+
+    private void Rehash()
+    {
+        FillSlots(_slotCount * 2);
         if (_stored is not [{ Kind: KeyKind.Fixed8 or KeyKind.Fixed16 or KeyKind.Fixed32 or KeyKind.Fixed64 } only]) return;
         only.Place(_places ??= new(), Count, 2 * _slotCount);
     }

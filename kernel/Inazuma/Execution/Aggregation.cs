@@ -194,6 +194,11 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     /// <summary>What tells the partition of a group, for all tables of one run; null: all its keys.</summary>
     public KeyLead? Lead { get; init; }
 
+    /// <summary>How the keys are put into one number, for all tables of one run; null: they are not.</summary>
+    public KeyPacking? Packing { get; init; }
+
+    private static bool Packs(IArrowType type) => !ValueTypes.IsBytes(type) && StorageTypes.InBlocks(type) is var storage && !StorageTypes.IsNested(storage) && KeyLayout.Packs(KeyKinds.Of(type, out _));
+
     /// <summary>The columns someone reads, the keys first; null: all.</summary>
     public IReadOnlySet<int>? ReadColumns => read;
 
@@ -254,7 +259,9 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     public override bool Merges => true;
 
     /// <summary>Of all rows as one group the distinct values are counted by groupings of their own: many threads' then are put together by partitions, side by side, and may be written to a file.</summary>
-    public override StageSink ForRun() => keys.Length == 0 && !IsLevel && aggregates.Where((a, i) => DistinctsSink.Counts(a) && Reads(i)).Any() ? new DistinctsSink(this) : this;
+    public override StageSink ForRun() => keys.Length == 0 && !IsLevel && aggregates.Where((a, i) => DistinctsSink.Counts(a) && Reads(i)).Any() ? new DistinctsSink(this)
+        : keys.Length > 1 && Lead is null && keys.All(static k => Packs(k.Type)) ? new AggregateSink(keys, aggregates, inOrder, read) { IsLevel = IsLevel, _inputs = _inputs, Packing = new() }
+        : this;
 
     AggregateSink[] IGroupingSink.Ways => [this];
 
@@ -309,7 +316,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private int _count; // the groups whose states are there
     private readonly bool _isOne; // whether all rows are one group
 
-    public AggregateTable(AggregateSink sink) : this(sink, sink.Keys.Length > 0 ? new(sink.Keys.Length) { Lead = sink.Lead } : null)
+    public AggregateTable(AggregateSink sink) : this(sink, sink.Keys.Length > 0 ? new(sink.Keys.Length) { Lead = sink.Lead, Packing = sink.Packing } : null)
     {
     }
 

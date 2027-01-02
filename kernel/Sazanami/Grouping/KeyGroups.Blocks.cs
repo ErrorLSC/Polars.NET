@@ -33,13 +33,19 @@ internal sealed partial class KeyGroups
         }
         _codes ??= new();
         if (_codes.TryFind(flat, groups, scratch)) return;
+        Adopt();
         try
         {
             for (int c = 0; c < flat.Length; c++) Prepare(c, flat[c], types[c]);
             if (_table is { } shared ? PlacedShared(shared, groups) : _places is { } places && places.TryFind(in _batch[0], groups)) return;
-            HashRows(rows);
-            if (_table is { } table) LookShared(table, groups, scratch);
-            else Look(groups, scratch);
+            if (!_packed || !TryLookPacked(groups, scratch))
+            {
+                if (_packed) Unpack();
+                HashRows(rows);
+                if (_layout is not null) HashByCodes(rows);
+                if (_table is { } table) LookShared(table, groups, scratch);
+                else Look(groups, scratch);
+            }
         }
         finally
         {
@@ -63,6 +69,7 @@ internal sealed partial class KeyGroups
         {
             if (Count > 0) throw new InvalidOperationException("Keys that are found by their hashes are not listed as well.");
             _listed = true;
+            _packed = false;
             _slots.Dispose();
         }
         if (rows.IsEmpty) return;
@@ -95,7 +102,8 @@ internal sealed partial class KeyGroups
     public void Reserve(int groups)
     {
         if (Count > 0) throw new InvalidOperationException("Room is made before the first key.");
-        foreach (StoredKeys stored in _stored) stored.Reserve(groups);
+        if (_packed) _packedKeys.Reserve(Math.Max(1, groups));
+        else foreach (StoredKeys stored in _stored) stored.Reserve(groups);
     }
 
     private bool _listed; // its keys are listed (Append), found by nothing: no slots, no hashes
@@ -125,6 +133,12 @@ internal sealed partial class KeyGroups
         NotListed();
         other.NotListed();
         for (int c = 0; c < _stored.Length; c++) Match(c, other._stored[c].Kind, other._stored[c].Family!, other._stored[c].Family!);
+        Adopt();
+        if (_packed || other._packed || !ReferenceEquals(_layout, other._layout))
+        {
+            MergePacked(other, first, groups);
+            return;
+        }
         for (int g = 0; g < groups.Length; g++)
         {
             int from = first + g;
@@ -158,7 +172,8 @@ internal sealed partial class KeyGroups
     }
 
     /// <summary>Column <paramref name="column"/> of the keys of <paramref name="count"/> groups from <paramref name="first"/> on (see <see cref="StoredKeys.Read"/>).</summary>
-    public ColumnBlock Keys(int column, int first, int count, StorageType storage, BlockScratch scratch) => _stored[column].Read(first, count, storage, scratch);
+    public ColumnBlock Keys(int column, int first, int count, StorageType storage, BlockScratch scratch) =>
+        _packed ? _layout!.Read(column, _packedKeys.AsSpan(first, count), storage, scratch) : _stored[column].Read(first, count, storage, scratch);
 
     /// <summary>The bytes of all keys that are strings or binaries.</summary>
     public long TextBytes => _stored.Sum(static s => (long)s.Bytes);
@@ -174,6 +189,7 @@ internal sealed partial class KeyGroups
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ulong HashOf(int row)
     {
+        if (_hashed) return _hashes.At(row);
         ulong hash = Final(_hashes.At(row));
         return _led ? hash & ~PartitionMask | _leads.At(row) : hash;
     }
@@ -185,7 +201,8 @@ internal sealed partial class KeyGroups
     public void Partition(Span<int> order, Span<int> starts)
     {
         NotListed();
-        Partition(_groupHashes.AsSpan(0, Count), order, starts);
+        Adopt(last: true);
+        Partition(HashesOfAll(), order, starts);
     }
 
     /// <summary>As <see cref="Partition(Span{int}, Span{int})"/>, of rows by their keys (see <see cref="Assign(ReadOnlySpan{ColumnBlock}, ReadOnlySpan{IArrowType}, Span{int}, BlockScratch)"/>): none is grouped, those of a partition stay in order.</summary>
@@ -196,8 +213,13 @@ internal sealed partial class KeyGroups
         try
         {
             for (int c = 0; c < keys.Length; c++) Prepare(c, BlockKernels.Flatten(keys[c], keys[c].Storage, scratch), types[c]);
-            Span<ulong> hashes = HashRows(rows);
-            for (int row = 0; row < rows; row++) hashes[row] = HashOf(row);
+            Adopt(last: true);
+            if (!_packed || !TryHashPacked(rows, scratch))
+            {
+                Span<ulong> hashes = HashRows(rows);
+                if (_layout is not null) HashByCodes(rows);
+                for (int row = 0; row < rows; row++) hashes[row] = HashOf(row);
+            }
         }
         finally
         {
@@ -223,8 +245,9 @@ internal sealed partial class KeyGroups
     public void Seal(ReadOnlySpan<int> order)
     {
         if (order.Length != Count) throw new ArgumentException($"{order.Length} numbers for {Count} groups.", nameof(order));
-        foreach (StoredKeys stored in _stored) stored.Reorder(order);
-        if (_groupHashes.Capacity > 0) _groupHashes.Reorder(order);
+        if (_packed) _packedKeys.Reorder(order);
+        else foreach (StoredKeys stored in _stored) stored.Reorder(order);
+        if (!_packed && _groupHashes.Capacity > 0) _groupHashes.Reorder(order);
         LetGo();
     }
 
@@ -256,12 +279,29 @@ internal sealed partial class KeyGroups
         KeyGroups all = new(columns);
         try
         {
+            bool packed = parts.All(p => p._packed && ReferenceEquals(p._layout, parts[0]._layout));
+            if (!packed)
+            {
+                WorkGroup.For(0, parts.Count, threads, p =>
+                {
+                    if (parts[p]._packed) parts[p].Unpack();
+                });
+            }
             int[] groups = new int[parts.Count];
             int[,] bytes = new int[parts.Count, columns];
             for (int p = 0; p < parts.Count; p++)
             {
                 groups[p] = count;
                 count = checked(count + parts[p].Count);
+            }
+            if (packed)
+            {
+                (all._packed, all._layout) = (true, parts[0]._layout);
+                all._packedKeys.Reserve(Math.Max(1, count));
+                WorkGroup.For(0, parts.Count, threads, p => parts[p]._packedKeys.AsSpan(0, parts[p].Count).CopyTo(all._packedKeys.AsSpan(groups[p])));
+                all.Count = count;
+                all._slots.Dispose();
+                return all;
             }
             for (int c = 0; c < columns; c++)
             {

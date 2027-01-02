@@ -67,7 +67,7 @@ internal sealed unsafe partial class AggregateTable
         QueryMemory memory, double more, int threads)
     {
         AggregateSink sink = main._sink;
-        AggregateSink one = new(sink.Keys, [.. sink.Aggregates.Where((a, i) => a.Distinct && sink.Reads(i) && main._states[i] == number).Take(1)], inOrder: false);
+        AggregateSink one = new(sink.Keys, [.. sink.Aggregates.Where((a, i) => a.Distinct && sink.Reads(i) && main._states[i] == number).Take(1)], inOrder: false) { Packing = sink.Packing };
         int input = main._distincts[number].Input;
         int[] at = [.. one.Inputs.Select(r => sink.Inputs.IndexOf(r))];
         Schema schema = new([.. at.Select(runs.Schema.GetFieldByIndex)], null);

@@ -66,6 +66,26 @@ public sealed class SpillTests
         return 0;
     });
 
+    /// <summary>Keys of two whole numbers are held as one in the tables of a run, but for those that meet a key without a place in it: some do here, and some of the groups are written.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2000)]
+    public void GroupsByWholeNumbers_AreTheSameHoweverTheirKeysAreHeld(long spillFrom)
+    {
+        // A group has two rows, far from one another: no thread makes much fewer of its rows, which are written then. (The far keys come behind all others, and once more at the end.)
+        Row[] rows = [.. Rows(24_000, static i => i % 50).Select(static (r, i) => r with { L = i % 12_000 >= 11_990 ? long.MinValue + i % 3 : i * 7919L % 12_000 })];
+        WithRows(new Random(8), rows, source =>
+        {
+            SpillWatch watch = new();
+            LogicalPlan plan = AggregateTests.GroupBy(Scan(), [("i", Col("I")), ("l", Col("L"))], [("n", AggregateTests.Agg(AggKind.Len, null)), ("s", AggregateTests.Agg(AggKind.Sum, Col("I")))], inOrder: true);
+            EngineOptions options = new(Threads: 4, BlockRows: 256, MorselRows: 1024, RowsApart: 600) { SpillFrom = spillFrom, Spills = watch };
+            object?[][] expected = [.. rows.GroupBy(static r => (r.I, r.L)).Select(static g => (object?[])[g.Key.I, g.Key.L, (long)g.Count(), (long)g.Sum(static r => r.I)!])];
+            Assert.Equal(expected.Select(static r => string.Join("|", r)), Tables.Run(plan, source, options).Select(static r => string.Join("|", r)));
+            Assert.Equal(spillFrom > 0, watch.Grouped > 0);
+            return 0;
+        });
+    }
+
     /// <summary>Windows over all rows, or over partitions one of which has most of them, are gone through in their order: each kind of function takes what it needs of the rows before or behind along.</summary>
     [Theory]
     [InlineData(true)]

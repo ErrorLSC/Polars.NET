@@ -16,6 +16,7 @@ hash table of composite keys, or serializing keys per row to group them, of your
 | The keys of two tables put together (each filled by a thread), or a range of one's groups | `KeyGroups.Merge` |
 | Groups, or rows that are not grouped yet, by partitions of their keys' hashes; a table put in that order | `KeyGroups.Partition`, `KeyGroups.Seal` |
 | Partitions told by some of the keys' columns, so that groups by those columns (and others with them) lie in one each | `KeyLead`, given to the tables as `KeyGroups.Lead` |
+| Keys of several whole numbers, dates or booleans held as one number each, in all tables of a grouping | `KeyPacking`, given to the tables as `KeyGroups.Packing` |
 | Tables without a key in common laid side by side | `KeyGroups.Concatenate` |
 | One table that several threads number their rows by at once | `KeyGroups.Shared`, and for each thread a `KeyGroups.Over` of it |
 | The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
@@ -45,6 +46,10 @@ reads and stores keys.
   bytes in all are looked up by a 64-bit code first (`KeyCodes`, which turns itself off for longer or many keys), a single whole number (or date, or time) by an
   array over the range of the keys where that takes no more room than the table's slots (`KeyPlaces`). The others are hashed, and a block's rows looked up together: first the slots of all, then the keys. A
   table takes blocks alone or arrays alone. **`Keys`** gives a column of the groups' keys as they were compared.
+* **`Packing`** (a `KeyPacking` shared by all tables that are merged with one another; keys of two or more columns, as blocks) holds a key as one number of 64 bits, and no hash beside
+  it: 8 bytes a group where three columns of 64 bits take 35. The layout (`KeyLayout`) is made once, of the first 512 keys of whichever table has them first, the bits left over shared out as
+  room for values to come. A table that meets a key without a place in it holds its keys by columns from then on: the groups are the same, only slower. A key that has a code is hashed by
+  it in every table, however that holds it, so it is in one partition in all.
 * **`Merge(other, groups)`** takes in another table's keys by the hashes it kept, and tells each of its groups' id here.
 * **`Append(keys, types, rows, scratch)`** lists the keys of the given rows as new groups without looking whether a key is there
   already, stored as `Assign` stores them (normalized). Such a table has no hashes and no slots: its keys are only read back, and
