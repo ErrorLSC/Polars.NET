@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Kernels;
 
@@ -68,8 +69,59 @@ internal ref struct RleBitPackedDecoder
                 _packedLeft -= n;
                 done += n;
             }
-            else if (!NextRun()) break;
+            else
+            {
+                done += ShortRuns(destination[done..]);
+                if (done == destination.Length || !NextRun()) break;
+            }
         }
+        return done;
+    }
+
+    /// <summary>
+    /// Reads whole runs of fewer than 64 values or groups, one after another, as far as they lie well within the data and <paramref name="destination"/>; returns
+    /// how many values they had. The rest is <see cref="NextRun"/>'s: longer runs, the last ones, and what is damaged (nothing of a run is taken here before it is
+    /// known to be whole). A column that holds one value for all rows of an order has a run every dozen rows: read one at a time by way of the fields, each took 6 ns.
+    /// </summary>
+    private unsafe int ShortRuns<T>(scoped Span<T> destination) where T : unmanaged, IBinaryInteger<T>
+    {
+        const int Most = 64; // values written at once at most, those past a run's end overwritten by the next
+        if (!BitConverter.IsLittleEndian || sizeof(T) > sizeof(uint) || _bitWidth > 8 * sizeof(T)) return 0;
+        int width = _bitWidth, valueBytes = _valueBytes, done = 0, position = _position, vector = Vector256<T>.Count;
+        uint stored = valueBytes == sizeof(uint) ? uint.MaxValue : (1u << 8 * valueBytes) - 1, wider = width == 32 ? 0 : uint.MaxValue << width;
+        fixed (byte* data = _data)
+        fixed (T* target = destination)
+        {
+            // (A header and a value of 4 bytes lie before these ends.)
+            int lastRun = _data.Length - (1 + sizeof(uint)), lastTarget = destination.Length - Most;
+            while (position <= lastRun && done <= lastTarget)
+            {
+                uint header = data[position];
+                if (header >= 0x80) break;
+                int count = (int)(header >> 1);
+                if ((header & 1) == 0)
+                {
+                    uint value = *(uint*)(data + position + 1) & stored;
+                    if ((value & wider) != 0) break;
+                    T* to = target + done;
+                    Vector256<T> values = Vector256.Create(T.CreateTruncating(value));
+                    values.Store(to);
+                    values.Store(to + vector);
+                    for (int k = 2 * vector; k < count; k += vector) values.Store(to + k);
+                    position += 1 + valueBytes;
+                    done += count;
+                }
+                else
+                {
+                    int bytes = count * width;
+                    if (width == 0 || 8 * count > destination.Length - done || BitUnpack.SafeGroups(_data.Length, position + 1, width) < count) break;
+                    BitUnpack.Groups(data + position + 1, target + done, count, width);
+                    position += 1 + bytes;
+                    done += 8 * count;
+                }
+            }
+        }
+        _position = position;
         return done;
     }
 

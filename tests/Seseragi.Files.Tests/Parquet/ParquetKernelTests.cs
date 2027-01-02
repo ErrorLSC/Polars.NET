@@ -308,6 +308,21 @@ public class ParquetKernelTests
         }
     }
 
+    private static T[] ReadAtOnce<T>(byte[] encoded, int width, int count, int most) where T : unmanaged, System.Numerics.IBinaryInteger<T>, System.Numerics.IMinMaxValue<T>
+    {
+        var read = new T[count + 1];
+        read[count] = T.MaxValue;
+        var decoder = new RleBitPackedDecoder(encoded, width);
+        for (int done = 0; done < count;)
+        {
+            int chunk = Math.Min(most, count - done);
+            Assert.Equal(chunk, decoder.Read(read.AsSpan(done, chunk)));
+            done += chunk;
+        }
+        Assert.Equal(T.MaxValue, read[count]);
+        return read[..count];
+    }
+
     [Fact]
     public void RleBitPacked_ManyShortRunsOfBothKinds_ReadInAnyChunks()
     {
@@ -362,6 +377,13 @@ public class ParquetKernelTests
                 }
                 Assert.Equal(expected.Count, done);
                 Assert.True(read.AsSpan(0, done).SequenceEqual(expected.ToArray()), $"width {width}, round {round}");
+
+                // Many at once: whole short runs are taken by a loop of their own where there is room for them. What lies behind the values read is left alone.
+                foreach (int room in (int[])[expected.Count, expected.Count - 1, random.Next(64, expected.Count)])
+                {
+                    Assert.Equal(expected.Take(room), ReadAtOnce<int>(encoded, width, room, 700));
+                    if (width <= 8) Assert.Equal(expected.Take(room), ReadAtOnce<byte>(encoded, width, room, 700).Select(static v => (int)v));
+                }
 
                 // Gone on with by another decoder after every few values, read or skipped.
                 RleBitPackedDecoder.Place place = default;
