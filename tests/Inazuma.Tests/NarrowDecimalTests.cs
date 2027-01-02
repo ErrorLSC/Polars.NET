@@ -50,12 +50,12 @@ public sealed class NarrowDecimalTests : IDisposable
         return new(schema, columns.Select(ArrowArrayFactory.BuildArray), 4);
     }
 
-    private static List<string> Rows(IBatchSource source, string sql)
+    private static List<string> Rows(IBatchSource source, string sql, EngineOptions? options = null)
     {
         Kaminari.Samidare.Sql.SqlCatalog catalog = new();
         catalog.Register("t", source);
         var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
-        using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 2), inOrder).Execute();
+        using IBatchStream stream = CompiledQuery.Create(plan, sources, options ?? new EngineOptions(Threads: 2), inOrder).Execute();
         List<string> rows = [];
         while (stream.ReadNextRecordBatch() is { } batch)
         {
@@ -188,6 +188,27 @@ public sealed class NarrowDecimalTests : IDisposable
     [InlineData("SELECT DISTINCT k, a FROM t")]
     [InlineData("SELECT n, a, b FROM t ORDER BY a, n LIMIT 9")]
     [InlineData("SELECT n, a, sum(a) OVER (PARTITION BY k ORDER BY n) FROM t WHERE n < 40")]
+    // Keys.
+    [InlineData("SELECT a, count(*), sum(b) FROM t GROUP BY a")]
+    [InlineData("SELECT a, k, b, min(b), max(a) FROM t GROUP BY a, k, b")]
+    [InlineData("SELECT CAST(a AS DECIMAL(12, 2)) AS v, count(*) FROM t GROUP BY v")]
+    [InlineData("SELECT CAST(a AS DECIMAL(30, 2)) AS v, count(*) FROM t GROUP BY v")]
+    [InlineData("SELECT CASE WHEN n % 2 = 0 THEN a ELSE b END AS v, count(*) FROM t GROUP BY v")]
+    [InlineData("SELECT a, k, sum(b), count(*) FROM t GROUP BY GROUPING SETS ((a), (k), (a, k), ())")]
+    [InlineData("SELECT k, sum(CASE WHEN a = 1.25 THEN n END), sum(CASE WHEN a = 2.5 THEN n END), sum(CASE WHEN a = 5 THEN n END), count(CASE WHEN a = 1.255 THEN 1 END), sum(CASE WHEN a = -5 THEN b END) FROM t GROUP BY k")]
+    [InlineData("SELECT DISTINCT a, b FROM t")]
+    [InlineData("SELECT count(DISTINCT a), count(DISTINCT k), sum(DISTINCT a) FROM t")]
+    [InlineData("SELECT x.n, y.n, y.b FROM t x JOIN t y ON x.a = y.a AND x.k = y.k WHERE x.n < 40")]
+    [InlineData("SELECT x.n, y.n FROM t x JOIN t y ON x.a = y.b")] // of 7 digits and of 18
+    [InlineData("SELECT x.n, y.n FROM t x JOIN t y ON x.a = y.b + 1")] // one in 64 bits, one computed in 128
+    [InlineData("SELECT x.n, x.a, y.n, y.a FROM t x FULL JOIN (SELECT * FROM t WHERE n > 250) y ON x.a = y.a")]
+    [InlineData("SELECT n, a FROM t WHERE a IN (SELECT a FROM t WHERE n BETWEEN 20 AND 24)")]
+    [InlineData("SELECT n FROM t WHERE a NOT IN (SELECT a FROM t WHERE n BETWEEN 11 AND 12)")]
+    [InlineData("SELECT n, a, b FROM t ORDER BY b DESC NULLS LAST, n LIMIT 40")]
+    [InlineData("SELECT n, rank() OVER (PARTITION BY a ORDER BY b DESC), row_number() OVER (ORDER BY a, n) FROM t")]
+    [InlineData("SELECT n, sum(b) OVER (PARTITION BY a ORDER BY n), min(a) OVER (PARTITION BY k), max(b) OVER (ORDER BY n ROWS 3 PRECEDING), lag(a) OVER (ORDER BY n), first_value(b) OVER (PARTITION BY k ORDER BY n) FROM t")]
+    [InlineData("SELECT n, count(*) OVER (ORDER BY a RANGE BETWEEN 1.25 PRECEDING AND 2 FOLLOWING), sum(a) OVER (ORDER BY a RANGE UNBOUNDED PRECEDING) FROM t")]
+    [InlineData("SELECT n, sum(a) FILTER (WHERE n % 2 = 0) OVER (PARTITION BY k), avg(a) OVER (PARTITION BY k) FROM t")]
     public void DecimalsOfAFileIn64BitsAreThoseOf128(string sql)
     {
         using RecordBatch rows = Money();
@@ -201,10 +222,13 @@ public sealed class NarrowDecimalTests : IDisposable
 
     /// <summary>Sums, counts, extremes and filters of a file's decimals never see them in 128 bits; where nobody asks for 64 the file is read in 128.</summary>
     [Theory]
-    [InlineData("SELECT sum(a), count(a), min(a), max(b) FROM t WHERE n > 5", 0, 2)]
+    [InlineData("SELECT sum(a), count(a), min(a), max(b) FROM t WHERE n > 5", 2, 2)]
     [InlineData("SELECT k, sum(CASE WHEN n > 9 THEN a ELSE 0 END) FROM t GROUP BY k", 0, 1)]
     [InlineData("SELECT t.k, sum(t.a) FROM t JOIN t u ON t.n = u.n WHERE t.a > u.b GROUP BY t.k", 0, 2)]
     [InlineData("SELECT a, b FROM t", 0, 0)]
+    [InlineData("SELECT count(*) FROM (SELECT a, max(n) FROM t GROUP BY a) x", 0, 1)]
+    [InlineData("SELECT count(*) FROM t JOIN t u ON t.a = u.b", 0, 2)]
+    [InlineData("SELECT max(r) FROM (SELECT rank() OVER (PARTITION BY a ORDER BY b) AS r FROM t) x", 0, 2)]
     [InlineData("SELECT sum(n) FROM (SELECT * FROM t LIMIT 250) x WHERE a > b AND a > 2", 0, 2)]
     [InlineData("SELECT sum(a), sum(a * 2) FROM t", 1, 1)]
     public void DecimalsStayIn64BitsWhereNothingElseIsAsked(string sql, int widened, int narrow)
@@ -218,5 +242,26 @@ public sealed class NarrowDecimalTests : IDisposable
         Pipeline[] pipelines = [.. Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, sources).Stages.SelectMany(static s => s.Pipelines)];
         Assert.Equal(widened, pipelines.Sum(static p => p.Steps.Count(static s => s is WidenStep)));
         Assert.Equal(narrow, pipelines.Where(static p => p.Source is not null).SelectMany(static p => p.Columns).Count(static c => c.Type is Decimal64Type));
+    }
+
+    /// <summary>A file in the order of a decimal: joined with itself by merging, grouped as their rows come, and read for the first rows; and the same where the memory is so small that rows go to files.</summary>
+    [Theory]
+    [InlineData("SELECT x.a, x.n, y.b FROM t x JOIN t y ON x.a = y.a", false)]
+    [InlineData("SELECT a, count(*), sum(b) FROM t GROUP BY a", false)]
+    [InlineData("SELECT n, a FROM t ORDER BY a, n LIMIT 5", false)]
+    [InlineData("SELECT x.a, x.n, y.b FROM t x JOIN t y ON x.a = y.a", true)]
+    [InlineData("SELECT a, b, count(*), sum(b), min(a) FROM t GROUP BY a, b", true)]
+    [InlineData("SELECT n, a, b FROM t ORDER BY b, n", true)]
+    [InlineData("SELECT n, a, sum(b) OVER (PARTITION BY a ORDER BY b, n) FROM t", true)]
+    public void DecimalKeysInOrderAndInLittleMemory(string sql, bool spills)
+    {
+        using RecordBatch rows = Money();
+        using RecordBatch sorted = Kaminari.Sazanami.Arrow.Compute.ArrowTake.Take(rows, [.. Enumerable.Range(0, rows.Length).OrderBy(i => ((Decimal128Array)rows.Column(0)).GetValue(i) is { } a ? a : decimal.MaxValue)], shareViewData: false);
+        string path = Path.Combine(_directory, "sorted.parquet");
+        ParquetWriter.Write(path, sorted.Schema, [sorted], new ParquetWriteOptions { RowGroupRows = 100, SortingColumns = [new ParquetSortingColumn("a")] });
+        EngineOptions options = new(Threads: 2, BlockRows: 64, MorselRows: 64, BatchRows: 64, RowsApart: 20) { SpillFrom = 1, SpillDirectory = _directory, Spills = new() };
+        string[] want = [.. Rows(new MemoryBatchSource("t", sorted.Schema, [sorted]), sql).Order(StringComparer.Ordinal)], got = [.. Rows(new ParquetBatchSource("t", ParquetDataset.Open(path), spills ? DeclaredOrder.Ignore : DeclaredOrder.Trust), sql, spills ? options : null).Order(StringComparer.Ordinal)];
+        Assert.Equal(want, got);
+        Assert.Equal(spills, options.Spills.Sorted + options.Spills.Grouped + options.Spills.Joined + options.Spills.Kept > 0);
     }
 }

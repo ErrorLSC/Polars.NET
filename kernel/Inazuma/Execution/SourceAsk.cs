@@ -1,6 +1,7 @@
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Joining;
@@ -119,7 +120,7 @@ internal static class SourceAsk
 
         // The least and the greatest value the source has in a column, where it says so.
         (Int128 From, Int128 To)? ValuesOf(SourceColumn column) =>
-            pipeline.Source is IColumnStatisticsSource source && source.TryGetColumnRange(column.Name)?.Value is var (low, high) && Whole(low) is { } from && Whole(high) is { } to ? (from, to) : null;
+            pipeline.Source is IColumnStatisticsSource source && source.TryGetColumnRange(column.Name)?.Value is var (low, high) && Whole(low, column.Type) is { } from && Whole(high, column.Type) is { } to ? (from, to) : null;
 
         // Asks for the keys of one whole number one by one where they are few, else for their range; whether the source then leaves out
         // every row without a match, or has none.
@@ -160,7 +161,8 @@ internal static class SourceAsk
             IArrowType[] types = Built(built).KeyTypes;
             for (int k = 0; k < of.Length; k++)
             {
-                if (!ArrowTypes.SameType(ValueTypes.ValueType(of[k].Type), ValueTypes.ValueType(types[k])) && !(ValueTypes.IsBytes(of[k].Type) && ValueTypes.IsBytes(types[k]))) return null;
+                // (Decimals of one scale are compared alike, whatever digits they have.)
+                if (!(of[k].Type is Decimal64Type ? ValueTypes.Same(of[k].Type, types[k]) : ArrowTypes.SameType(ValueTypes.ValueType(of[k].Type), ValueTypes.ValueType(types[k]))) && !(ValueTypes.IsBytes(of[k].Type) && ValueTypes.IsBytes(types[k]))) return null;
             }
             return new(gathered[built]!, [.. of.Select(static c => c.Name)], [.. of.Select(static c => c.Type)]);
         }
@@ -172,11 +174,19 @@ internal static class SourceAsk
             return true;
         }
 
-        static Int128? Whole(LiteralValue value) => value switch { LiteralValue.Int64 v => v.Item, LiteralValue.UInt64 v => v.Item, _ => null };
+        // (A decimal is the whole number it is stored as.)
+        static Int128? Whole(LiteralValue value, IArrowType type) => value switch
+        {
+            LiteralValue.Int64 v => v.Item,
+            LiteralValue.UInt64 v => v.Item,
+            LiteralValue.Decimal d when type is Decimal64Type { Scale: var scale } && DecimalScaling.TryScale(d.Item, scale, (UInt128)long.MaxValue, out Int128 unscaled) => unscaled,
+            _ => null,
+        };
 
         static ScalarExpr.Literal? Literal(Int128 value, IArrowType type) => type switch
         {
             Date32Type => (long)value + s_epoch is >= 0L and var day && day <= DateOnly.MaxValue.DayNumber ? (ScalarExpr.Literal)ScalarExpr.NewLiteral(LiteralValue.NewDate(DateOnly.FromDayNumber((int)day))) : null,
+            Decimal64Type { Scale: var scale } when value >= long.MinValue && value <= long.MaxValue && DecimalScaling.TryUnscale(value, scale, out decimal d) => (ScalarExpr.Literal)ScalarExpr.NewLiteral(LiteralValue.NewDecimal(d)),
             IntegerType => (ScalarExpr.Literal)(value > long.MaxValue ? ScalarExpr.NewLiteral(LiteralValue.NewUInt64((ulong)value)) : ScalarExpr.NewLiteral(LiteralValue.NewInt64((long)value))),
             _ => null, // times have units of their own
         };

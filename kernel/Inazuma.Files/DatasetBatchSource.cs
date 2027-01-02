@@ -158,8 +158,9 @@ internal abstract class DatasetBatchSource : INarrowDecimals, ISourceDecoding
     private FileTest OfFiles(IRowTest test, IReadOnlyCollection<string>? narrow)
     {
         int[] places = [.. test.Columns.Select(c => System.Array.FindIndex(_columns, own => own.Name == c))];
-        ArrowConversion?[] conversions = [.. places.Select(p => narrow?.Contains(_columns[p].Column) == true ? ConversionOf(Narrowed(_held[p]), _held[p], _columns[p].Name) : _conversions[p])];
-        return new(test, [.. places.Select(p => _columns[p].Column)], [.. places.Select((p, c) => narrow?.Contains(_columns[p].Column) == true ? Narrowed(_held[p]) : _conversions[p] is null ? test.Types[c] : _held[p])],
+        // (A test may ask for decimals in 64 bits itself, as the reader then reads them.)
+        ArrowConversion?[] conversions = [.. places.Select((p, c) => test.Types[c] is Decimal64Type ? null : narrow?.Contains(_columns[p].Column) == true ? ConversionOf(Narrowed(_held[p]), _held[p], _columns[p].Name) : _conversions[p])];
+        return new(test, [.. places.Select(p => _columns[p].Column)], [.. places.Select((p, c) => test.Types[c] is Decimal64Type ? test.Types[c] : narrow?.Contains(_columns[p].Column) == true ? Narrowed(_held[p]) : _conversions[p] is null ? test.Types[c] : _held[p])],
             conversions.Any(static c => c is not null) ? conversions : null);
     }
 

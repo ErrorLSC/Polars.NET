@@ -773,7 +773,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
         ColumnBlock block = aggregate.Collects || aggregate.Lists ? _quantiles[_states[number]].Values.Read(_quantiles[_states[number]].Pick, start, length, scratch)
             : kind.IsMean ? Means(_states[number], start, rows, nulls, scratch)
-            : !kind.IsSum && !kind.IsSumOrNull ? Extreme(_extremes[_states[number]].Read(start, length, scratch))
+            : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length, scratch)
             : aggregate.InputType switch
             {
                 Decimal128Type => _wide.Read(_states[number], start, length, aggregate.Shown, scratch),
@@ -797,9 +797,6 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         if (Masks.IsFull(valid, length)) return block;
         fixed (ulong* bits = valid) block.Valid = bits; // scratch: native memory, whose address holds
         return block;
-
-        // (The least and the greatest of decimals held in 64 bits are given in 128.)
-        ColumnBlock Extreme(ColumnBlock of) => aggregate.InputType is Decimal64Type ? DecimalBlocks.FromIntegers(of, scratch) : of;
     }
 
     /// <summary>A number of rows as a count.</summary>

@@ -29,7 +29,7 @@ internal sealed partial class ExpressionBinder
         {
             // How many rows have a value that all have is how many there are.
             if (aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
-            if (Aggregate(aggregation, scope, node, whole, where, steps) is not { } aggregate) return null;
+            if (Aggregate(aggregation, scope, node, whole, where, steps, mayBeNarrow: true) is not { } aggregate) return null;
             if (aggregate.Lists && aggregate.Steps.Length > 0) return Refused();
             WindowFunction ofFrame = new(WindowKind.Aggregate, aggregate with { Distinct = aggregate.Distinct || once }) { Frame = distances ?? DistancesOf(span, reversed) };
             // (A list's rows are told by where its frame begins and ends, in the window's own order; so is what goes by all the values of a frame, or by each once.)
@@ -68,7 +68,9 @@ internal sealed partial class ExpressionBinder
             if (args is not [var shifted, ScalarExpr.Literal count] || Whole(count) is not { } offset) return Refused();
             int from = Bind(shifted, scope, node);
             if (from == None) return null;
-            return Is(TypeOf(from)) && Aggregates(AggKind.First, TypeOf(from)) ? new(f.IsShift ? WindowKind.Shift : WindowKind.ShiftNonNull, Of(Picking(AggKind.First), from, TypeOf(from))) { Offset = offset } : Refused();
+            if (!Is(TypeOf(from)) || !Aggregates(AggKind.First, TypeOf(from))) return Refused();
+            from = KeyOf(from, shifted, scope, node, typed: true);
+            return new(f.IsShift ? WindowKind.Shift : WindowKind.ShiftNonNull, Of(Picking(AggKind.First), from, TypeOf(from))) { Offset = offset };
         }
         AggKind? kind = f.IsCumCount ? AggKind.Count : f.IsCumSum ? AggKind.Sum : f.IsCumMin ? AggKind.MinNanLargest : f.IsCumMax ? AggKind.Max : f.IsForwardFill ? AggKind.LastNonNull : null;
         if (kind is null || args.IsEmpty || Backwards() is not { } backwards) return Refused();

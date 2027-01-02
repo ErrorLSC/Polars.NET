@@ -844,6 +844,7 @@ internal sealed partial class PlanBinder
             int register = rows.Scope.Find(name);
             if (register != ExpressionBinder.None)
             {
+                register = rows.Expressions.Held(register);
                 if (rows.Expressions.CanBeKey(register, "Distinct")) keys.Add(new(register, rows.Expressions.TypeOf(register), rows.Expressions.StorageOf(register)));
             }
             else if (rows.Scope.WhyNot(name) is { } why) _unsupported.Add($"Distinct: {why}");
@@ -854,12 +855,12 @@ internal sealed partial class PlanBinder
         GroupKey[] groups = [.. keys.DistinctBy(static k => k.Register)];
         ExpressionBinder before = rows.Expressions;
         int[] same = [.. groups.Where(static k => k.Type is not (HalfFloatType or FloatType or DoubleType)).Select(static k => k.Register)];
-        int[] others = [.. Carried(rows).Where(r => !same.Contains(before.Named(r)))];
+        int[] others = [.. Carried(rows).Except(same)];
         Draft after = Follow(rows.Draft, new AggregateSink(groups, [.. others.Select(before.FirstOf)], inOrder));
         // The keys, then the values of the first rows: as the groups have them.
         int[] ofKeys = [.. groups.Select(k => after.Read(after.Expressions.Column(before, k.Register)))], ofFirst = [.. others.Select(r => after.Read(after.Expressions.Column(before, r)))];
         Dictionary<int, int> now = [];
-        foreach (var (key, register) in groups.Zip(ofKeys)) now[key.Register] = register;
+        foreach (var (key, register) in groups.Zip(ofKeys)) now[before.Named(key.Register)] = register;
         foreach (var (register, first) in others.Zip(ofFirst)) now[before.Named(register)] = first;
         return new(after, new([.. rows.Scope.Columns.Select(c => (c.Name, c.Register == ExpressionBinder.None ? c.Register : now[c.Register], c.WhyNot))]));
     }
@@ -876,6 +877,7 @@ internal sealed partial class PlanBinder
             // (A value that is null was refused already.)
             if (value is not null && rows.Expressions.BindKey(value, rows.Scope, "Sort") is var key and not ExpressionBinder.None)
             {
+                key = rows.Expressions.KeyOf(key, value, rows.Scope, "Sort", typed: false);
                 keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
                 if (!(order.Expr is ScalarExpr.Column { name: var ordered } && firstOf?.Contains(ordered) == true)) leading ??= (key, keys[^1].Item2);
             }
@@ -883,7 +885,7 @@ internal sealed partial class PlanBinder
         input = Without(rows, input.Scope.Columns.Count);
         if (firstOf is not null && firstOf.Select(input.Scope.Find).ToArray() is var equal && !equal.Contains(ExpressionBinder.None) && equal.All(k => input.Expressions.CanBeKey(k, "Distinct"))
             && (leading is not var (lead, _) || LeadingStep.Takes(input.Expressions.TypeOf(lead))))
-            input.Expressions.Steps.Add(new LeadingStep([.. equal.Select(k => ColumnOf(input, k))], leading, 1));
+            input.Expressions.Steps.Add(new LeadingStep([.. equal.Select(k => ColumnOf(input, input.Expressions.Held(k)))], leading, 1));
         return Behind(input, new SortSink(Columns(input), [.. keys]));
     }
 

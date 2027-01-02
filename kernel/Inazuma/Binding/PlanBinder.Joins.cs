@@ -208,7 +208,7 @@ internal sealed partial class PlanBinder
     {
         int register = side.Scope.FindOnly(column);
         if (register == ExpressionBinder.None || side.Expressions.TypeOf(register) is NullType) return false;
-        return key == register || side.Expressions.TypeOf(register) is IntegerType && side.Expressions.TypeOf(key) is IntegerType && Keeps(side.Expressions.TypeOf(register), side.Expressions.TypeOf(key));
+        return key == side.Expressions.Held(register) || key == register || side.Expressions.TypeOf(register) is IntegerType && side.Expressions.TypeOf(key) is IntegerType && Keeps(side.Expressions.TypeOf(register), side.Expressions.TypeOf(key));
     }
 
     /// <summary>
@@ -371,7 +371,7 @@ internal sealed partial class PlanBinder
         List<int> ofLeft = [], ofRight = [];
         foreach (var (l, r) in leftOn.Zip(rightOn))
         {
-            if (KeyPair(left, l, right, r, nullsEqual, node) is not var (one, other)) return null;
+            if (KeyPair(left, l, right, r, nullsEqual, node, mayBeNarrow: true) is not var (one, other)) return null;
             ofLeft.Add(one);
             ofRight.Add(other);
         }
@@ -382,12 +382,18 @@ internal sealed partial class PlanBinder
     /// The keys of a pair as registers of one type. A value that type does not hold equals none of the other side's, and is a null there, which matches nothing;
     /// where such a null would say more than that (<paramref name="nullsCount"/>) the pair is refused.
     /// </summary>
-    private (int, int)? KeyPair(Bound left, ScalarExpr l, Bound right, ScalarExpr r, bool nullsCount, string node, string where = " where nulls are equal")
+    private (int, int)? KeyPair(Bound left, ScalarExpr l, Bound right, ScalarExpr r, bool nullsCount, string node, string where = " where nulls are equal", bool mayBeNarrow = false)
     {
         int one = left.Expressions.BindKey(l, left.Scope, node), other = right.Expressions.BindKey(r, right.Scope, node);
         if (one == ExpressionBinder.None || other == ExpressionBinder.None) return null;
         IArrowType a = left.Expressions.TypeOf(one), b = right.Expressions.TypeOf(other);
-        if (a is NullType || b is NullType || ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b))) return (one, other);
+        if (a is NullType || b is NullType) return (one, other);
+        if (ValueTypes.Same(ValueTypes.AsViews(a), ValueTypes.AsViews(b)))
+        {
+            // (Decimals in 64 bits where both sides have them so.)
+            int held = left.Expressions.KeyOf(one, l, left.Scope, node, typed: false), otherHeld = right.Expressions.KeyOf(other, r, right.Scope, node, typed: false);
+            return mayBeNarrow && ValueTypes.Same(left.Expressions.TypeOf(held), right.Expressions.TypeOf(otherHeld)) ? (held, otherHeld) : (one, other);
+        }
         if (Common(a, b) is not { } common)
         {
             _unsupported.Add($"{node}: keys of {a.Name} and {b.Name}");

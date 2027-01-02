@@ -73,10 +73,11 @@ internal sealed partial class ExpressionBinder
         }
         int input = None;
         ScalarExpr? narrow = null; // what it is of, over registers, where the input has its values in 64 bits
-        if (mayBeNarrow && (e.kind.IsSum || e.kind.IsSumOrNull || e.kind.IsCount || PlanBinder.IsExtreme(e.kind)) && InRegisters(e.expr.Value, scope, node) is { } over64)
+        bool isOfValues = PlanBinder.IsExtreme(e.kind) || picks; // it is one of the values, and has their type
+        if (mayBeNarrow && (e.kind.IsSum || e.kind.IsSumOrNull || e.kind.IsCount || isOfValues) && InRegisters(e.expr.Value, scope, node) is { } over64)
         {
             int before = unsupported.Count;
-            input = Narrow(over64, node);
+            input = isOfValues ? NarrowTyped(over64, node) : Narrow(over64, node);
             if (unsupported.Count > before) return null;
             if (input != None) narrow = over64;
         }
@@ -97,6 +98,7 @@ internal sealed partial class ExpressionBinder
             else Note($"{node}: {ExactExpressions.Text(whole)}");
             return null;
         }
+        if (narrow is not null && isOfValues) type = TypeOf(input);
         return new(e.kind, input, narrow is null ? from : TypeOf(input), input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep, Steps = [.. program] };
 
         Aggregate? Refused()
@@ -118,12 +120,14 @@ internal sealed partial class ExpressionBinder
     {
         // (Every row's are looked up, not those of a branch alone.)
         if (of.Any(e => TypeOf(e, scope, node) is not { } type || !IsPlaced(type) || MayFail(e, scope, node))) return None;
+        int[] registers = [.. of.Select(e => KeyOf(Bind(e, scope, node), e, scope, node, typed: false))];
+        if (registers.Contains(None)) return None;
         var listed = new ValuePlaces[of.Length];
         var places = new int[tuples.Count];
         long all = 1;
         for (int e = 0; e < of.Length; e++)
         {
-            IArrowType type = TypeOf(of[e], scope, node)!;
+            IArrowType type = TypeOf(registers[e]);
             LiteralValue[] values = [.. tuples.Select(t => t[e]).Distinct()];
             byte[]?[] stored = [.. values.Select(v => Stored(v, type))];
             if (stored.Contains(null)) return None; // (a value the column cannot have, or no exact one)
@@ -132,8 +136,6 @@ internal sealed partial class ExpressionBinder
             if (all > MostPlaces) return None;
             for (int t = 0; t < places.Length; t++) places[t] = places[t] * (values.Length + 1) + values.IndexOf(tuples[t][e]);
         }
-        int[] registers = [.. of.Select(e => Bind(e, scope, node))];
-        if (registers.Contains(None)) return None;
         int[]? numbers = null;
         if (of.Length > 1)
         {

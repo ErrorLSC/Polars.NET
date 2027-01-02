@@ -36,7 +36,7 @@ internal sealed partial class PlanBinder
         keys = [.. keys.Zip(keyValues, static (k, value) => (k.Name, value))];
         results = [.. results.Zip(values, static (r, value) => (r.Name, value))];
         ExpressionBinder before = input.Expressions;
-        int[] keyRegisters = [.. keys.Select(k => before.BindKey(k.Value, input.Scope, node))];
+        int[] keyRegisters = [.. keys.Select(k => before.KeyOf(before.BindKey(k.Value, input.Scope, node), k.Value, input.Scope, node, typed: true))];
         List<Aggregate> aggregates = [];
         CellTests cells = new(input, node, _unsupported, [.. results.Select(static r => r.Value), .. having is null ? (ReadOnlySpan<ScalarExpr>)[] : [having]]);
         ScalarExpr?[] over = [.. results.Select(r => OverAggregates(r.Value, input, aggregates, node, cells))];
@@ -67,7 +67,7 @@ internal sealed partial class PlanBinder
             foreach (ColumnOrder column in order)
             {
                 // The columns the order speaks of, as they are, each a key. (A name two columns have says nothing of which one is in order.)
-                int register = input.Scope.FindOnly(column.Column);
+                int register = before.Held(input.Scope.FindOnly(column.Column));
                 if (register == ExpressionBinder.None || !keyRegisters.Contains(register)) return null;
                 if (before.TypeOf(register) is NullType || !ArrowOrder.CanOrder(before.TypeOf(register))) return null;
                 ordered.Add(register);
@@ -198,7 +198,7 @@ internal sealed partial class PlanBinder
                     {
                         SortOrder[] by = KeysWhere(rows.Condition, rows.Steps.SelectMany(static s => s.Of), ordering: true);
                         var read = (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(pick.kind, FSharpOption<ScalarExpr>.Some(WhereHolds(rows.Condition, rows.Value)), false);
-                        if (input.Expressions.Aggregate(read, input.Scope, node, e, rows.Condition, by.Length == 0 ? [] : [new(RowStepKind.Sort, by)]) is { } picked) return Known(picked);
+                        if (input.Expressions.Aggregate(read, input.Scope, node, e, rows.Condition, by.Length == 0 ? [] : [new(RowStepKind.Sort, by)], mayBeNarrow: true) is { } picked) return Known(picked);
                         return Failed(e);
                     }
                     // Behind other steps: the one item of the list they leave, of the rows with a value where those alone

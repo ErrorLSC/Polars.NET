@@ -1,6 +1,7 @@
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Expressions;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -135,7 +136,7 @@ internal sealed partial class PlanBinder
             ScalarExpr rows = bound(CountOf(WhereHolds(test, s_one))), all = bound(s_all);
             if (kind.IsCount) return ScalarExpr.NewBinary(BinaryOp.Add, own, ScalarExpr.NewBinary(BinaryOp.Subtract, all, rows));
             // Without other rows it is the cell's, null where that has no value.
-            ScalarExpr other = ScalarExpr.NewCast(constant, LogicalType.NewArrow(cell.Type), false), isNone = ScalarExpr.NewUnary(UnaryOp.IsNull, own);
+            ScalarExpr other = ScalarExpr.NewCast(constant, LogicalType.NewArrow(ArrowTypes.WithWideDecimals(cell.Type)), false), isNone = ScalarExpr.NewUnary(UnaryOp.IsNull, own);
             ScalarExpr isOther = kind.IsSumOrNull ? isNone : ScalarExpr.NewBinary(BinaryOp.Or, isNone, ScalarExpr.NewBinary(kind.IsMin || kind.IsMinNanLargest ? BinaryOp.Gt : BinaryOp.Lt, own, other));
             return ScalarExpr.NewConditional(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.Lt, rows, all), isOther), other, own);
         }

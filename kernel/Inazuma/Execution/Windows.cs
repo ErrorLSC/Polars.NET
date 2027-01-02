@@ -667,7 +667,8 @@ internal sealed partial class WindowSink(KeptColumn[] columns, WindowOrder[] ord
                 if (kind.IsSum || kind.IsSumOrNull)
                 {
                     bool orNull = kind.IsSumOrNull;
-                    if (typeof(T) == typeof(Int128)) return Folded<DecimalSum, WideTotal, Int128>(new((Int128*)input.Values, new(valid), orNull, () => AggregateTable.TooLarge(of.Shown)), orNull);
+                    if (typeof(T) == typeof(Int128)) return Folded<DecimalSum<Int128>, WideTotal, Int128>(new((Int128*)input.Values, new(valid), orNull, () => AggregateTable.TooLarge(of.Shown)), orNull);
+                    if (typeof(T) == typeof(long) && of.InputType is Decimal64Type) return Folded<DecimalSum<long>, WideTotal, Int128>(new((long*)input.Values, new(valid), orNull, () => AggregateTable.TooLarge(of.Shown)), orNull);
                     if (floating) return Folded<RealSum<T, T>, Total<double>, T>(new(values, new(valid), orNull, mean: false), orNull);
                     return StorageTypes.Of(of.Type) switch // the sum wraps in its type
                     {

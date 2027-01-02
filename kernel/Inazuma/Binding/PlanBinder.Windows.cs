@@ -169,7 +169,8 @@ internal sealed partial class PlanBinder
             ExpressionBinder binder = rows.Expressions;
             ScalarExpr shown = Shown();
             int[] partitionBy = PartitionBy();
-            var orderBy = around.OrderBy.Where(static o => o.Expr is not ScalarExpr.Literal).Select(o => (Register: binder.BindKey(o.Expr, rows.Scope, node), Order: new SortKey(o.Descending, !o.NullsLast))).ToArray();
+            bool byDistance = ByDistance(around.Frame);
+            var orderBy = around.OrderBy.Where(static o => o.Expr is not ScalarExpr.Literal).Select(o => (Register: byDistance ? binder.BindKey(o.Expr, rows.Scope, node) : Key(o.Expr), Order: new SortKey(o.Descending, !o.NullsLast))).ToArray();
             if (partitionBy.Contains(ExpressionBinder.None) || orderBy.Any(static o => o.Register == ExpressionBinder.None)
                 || binder.Window(of ?? e, around.OrderBy, [.. orderBy.Select(static o => o.Register)], around.Frame, shown, rows.Scope, node, some?.Condition,
                     some is null ? [] : [.. some.Steps.Select(s => s with { Of = KeysWhere(some.Condition, s.Of, ordering: s.Kind == RowStepKind.Sort) })], once) is not { } function)
@@ -187,7 +188,17 @@ internal sealed partial class PlanBinder
             return Named(function, new([.. partitionBy.Select(r => ColumnOf(rows, r))], [.. orderBy.Select(o => (ColumnOf(rows, o.Register), o.Order))]), shown);
         }
 
-        int[] PartitionBy() => [.. around.PartitionBy.Where(static p => p is not ScalarExpr.Literal).Select(p => rows.Expressions.BindKey(p, rows.Scope, node)).Distinct()];
+        int[] PartitionBy() => [.. around.PartitionBy.Where(static p => p is not ScalarExpr.Literal).Select(Key).Distinct()];
+
+        int Key(ScalarExpr key) => rows.Expressions.KeyOf(rows.Expressions.BindKey(key, rows.Scope, node), key, rows.Scope, node, typed: false);
+
+        // Whether a frame is told by how far its rows' key is from the row's (which is then computed with, in 128 bits where it is a decimal).
+        static bool ByDistance(WindowFrame frame) => frame switch
+        {
+            WindowFrame.Excluding e => ByDistance(e.frame),
+            WindowFrame.Between { unit.IsRange: true } b => b.start?.Value is not (null or 0) || b.finish?.Value is not (null or 0),
+            _ => false,
+        };
 
         // The aggregates it is made of are a grouping's of the partition's rows, each a column; what is around them reads those.
         ScalarExpr OfPartition()

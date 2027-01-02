@@ -256,11 +256,12 @@ internal readonly unsafe struct RealSum<TFrom, TValue>(TFrom* values, ValidRows 
 }
 
 /// <summary>Sums of decimals, exact: a total counts, not the sums on the way to it.</summary>
+/// <typeparam name="T">How they are held: in 64 bits or 128.</typeparam>
 /// <param name="values">Their unscaled values.</param>
 /// <param name="valid">The rows with one.</param>
 /// <param name="orNull">Whether a sum of no values is null.</param>
 /// <param name="tooLarge">Makes the error of a total of more than 38 digits.</param>
-internal readonly unsafe struct DecimalSum(Int128* values, ValidRows valid, bool orNull, Func<Exception> tooLarge) : IFold<WideTotal, Int128>
+internal readonly unsafe struct DecimalSum<T>(T* values, ValidRows valid, bool orNull, Func<Exception> tooLarge) : IFold<WideTotal, Int128> where T : unmanaged, INumber<T>
 {
     public WideTotal None => default;
 
@@ -268,7 +269,7 @@ internal readonly unsafe struct DecimalSum(Int128* values, ValidRows valid, bool
     public void Add(ref WideTotal state, int row)
     {
         if (!valid[row]) return;
-        AggregateKernels.AddCarrying(ref state.Sum, ref state.Carries, values[row]);
+        AggregateKernels.AddCarrying(ref state.Sum, ref state.Carries, Int128.CreateTruncating(values[row]));
         state.Values++;
     }
 

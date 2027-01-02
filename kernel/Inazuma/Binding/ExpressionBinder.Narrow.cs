@@ -61,6 +61,26 @@ internal sealed partial class ExpressionBinder
         return Narrowed(e, scale, node);
     }
 
+    /// <summary>
+    /// The register rows are ordered, grouped or matched by where a key's values are <paramref name="expression"/>'s, bound as <paramref name="register"/>: of decimals that are had in 64 bits
+    /// the one of those, of the digits the expression has where it is <paramref name="typed"/> (whoever reads the key behind it then has its type).
+    /// </summary>
+    public int KeyOf(int register, ScalarExpr expression, Scope scope, string node, bool typed) =>
+        register != None && TypeOf(register) is Decimal128Type && InRegisters(expression, scope, node) is { } e && (typed ? NarrowTyped(e, node) : Narrow(e, node)) is var narrow and not None ? narrow : register;
+
+    /// <summary>As <see cref="Narrow"/>, a register of the digits the expression has; <see cref="None"/> where those are more than 64 bits hold.</summary>
+    private int NarrowTyped(ScalarExpr e, string node)
+    {
+        if (TypeOf(e) is not Decimal128Type { Precision: <= MostDigits and var digits, Scale: var scale } || Narrow(e, node) is not (var narrow and not None)) return None;
+        if (TypeOf(narrow) is Decimal64Type own && own.Precision == digits) return narrow;
+        if (_typed.TryGetValue((narrow, digits), out int known)) return known;
+        int target = Add(new Decimal64Type(digits, scale), _registers[narrow].Meaning, _registers[narrow].Under, _registers[narrow].Digits);
+        Steps.Add(new SameStorageStep(target, narrow));
+        return _typed[(narrow, digits)] = target;
+    }
+
+    private readonly Dictionary<(int Register, int Digits), int> _typed = [];
+
     private bool ReadsHeld(ScalarExpr e) => e switch
     {
         ScalarExpr.Column c => _held.ContainsKey(Number(c.name)),
