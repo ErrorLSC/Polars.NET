@@ -22,7 +22,8 @@ open Kaminari.Samidare.IR
 ///    (ISourceStatistics) and fixed filter selectivities, treating the side of an edge with fewer keys as its unique side.
 ///    A table has at most a key per row, and at most one per value of an integer key's range: joining two tables on
 ///    their nation gives every pair of rows that share one of 25 nations. Keys of several columns count as independent, up
-///    to a key per row of the larger of the two tables (of the table joined, when no other one holds them all).
+///    to a key per row of the larger of the two tables (of the table joined, when no other one holds them all), unless they
+///    are only some of the keys one of the two is joined to a third table by.
 ///    With no statistics every source counts the same, leaving the filters to decide.
 /// 3. Places each residual predicate at the first join that has all its columns, and restores the original columns.
 ///
@@ -67,6 +68,8 @@ module internal JoinReordering =
             Observed: LogicalPlan -> float option
             /// What was estimated for a node, by reference: a shared subplan has any number of readers.
             Known: Dictionary<LogicalPlan, struct (float * float)>
+            /// The joins whose keys are shared by chance, by reference (`findByChance`).
+            ByChance: HashSet<LogicalPlan>
         }
 
     /// Nothing estimated yet.
@@ -303,6 +306,21 @@ module internal JoinReordering =
                 | _ -> None
             | _ -> None)
 
+    /// How many values keys of several columns have together that two tables share by chance: as many as the columns' own make, were each independent of the others; of all but the one of
+    /// most values the square root is taken, for they seldom are (who bought an item buys it again).
+    let private keysByChance (values: float seq) =
+        let most = Seq.max values
+        max 1.0 (most * sqrt (Seq.fold (*) 1.0 values / most))
+
+    /// The same of a column beneath inner joins: they add no value.
+    let rec private joinedDistinctCount (sources: SourceEstimates) (plan: LogicalPlan) (column: string) : float option =
+        match plan with
+        | LogicalPlan.Join(left, right, _, _, JoinKind.Inner, _, _, _, _) ->
+            let side = if (SchemaInference.inferPlanSchema left).ColumnNames |> List.contains column then left else right
+            joinedDistinctCount sources side column
+        | LogicalPlan.Filter(input, _) -> joinedDistinctCount sources input column
+        | _ -> distinctCount sources plan column
+
     /// (estimated rows, rows of the table beneath before its filters).
     let rec estimate (sources: SourceEstimates) (plan: LogicalPlan) : float * float =
         match sources.Known.TryGetValue plan with
@@ -373,6 +391,17 @@ module internal JoinReordering =
             | JoinKind.Left -> leftRows, leftTable
             | JoinKind.Cross -> leftRows * rightRows, leftTable
             | JoinKind.Inner ->
+                // Of a key shared by chance (see `findByChance`): as many values as the search for an order takes it to have.
+                let chance =
+                    if leftOn.Length > 1 && sources.ByChance.Contains plan then
+                        let values =
+                            List.zip leftOn rightOn
+                            |> List.map (fun (l, r) ->
+                                let count side key = columnOf key |> Option.bind (joinedDistinctCount sources side)
+                                Option.map2 min (count left l) (count right r))
+                        if values |> List.forall Option.isSome then Some(keysByChance (values |> List.map Option.get)) else None
+                    else
+                        None
                 // A dimension can span far more values than the fact table uses (200 years of dates for 5 years of sales): of the smaller
                 // table only the rows count whose key the other one can have, where the sources tell both ranges.
                 let share =
@@ -383,7 +412,10 @@ module internal JoinReordering =
                         | Some(low, high), Some(least, greatest) when high > low -> max 1e-6 (min 1.0 ((min high greatest - max low least) / (high - low)))
                         | _ -> 1.0
                     | _ -> 1.0
-                let keys = max 1.0 (min leftTable rightTable * share)
+                let keys =
+                    match chance with
+                    | Some values -> values
+                    | None -> max 1.0 (min leftTable rightTable * share)
                 let smaller, larger = if leftTable < rightTable then leftRows, rightRows else rightRows, leftRows
                 max 1.0 (larger * (if share < 1.0 then min smaller keys else smaller) / keys), max leftTable rightTable
             | _ -> max 1.0 (leftRows * rightRows / max 1.0 (min leftTable rightTable)), max leftTable rightTable
@@ -508,7 +540,29 @@ module internal JoinReordering =
                         knownColumns.[key] <- statistics
                         statistics
             Known = noneKnown ()
+            ByChance = HashSet<LogicalPlan>(HashIdentity.Reference)
         }
+
+    /// Finds the joins of a finished plan whose keys are only some of those that one of their sides is joined to another table by, in a join above them: `returns ⋈ catalog` by customer and
+    /// item, beneath `.. ⋈ sales` by customer, item and ticket. Which rows those are is for chance to say, where the other join's name one row each. To be asked before any estimate.
+    let findByChance (sources: SourceEstimates) (plan: LogicalPlan) : unit =
+        let names (on: ScalarExpr list) = on |> List.choose columnOf |> Set.ofList
+        let shared = HashSet<int>()
+        let rec find (above: Set<string> list) (plan: LogicalPlan) =
+            match plan with
+            | LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, _, _, _, _) ->
+                let own = [ names leftOn; names rightOn ]
+                if leftOn.Length > 1 && own |> List.exists (fun keys -> keys.Count = leftOn.Length && above |> List.exists (Set.isProperSubset keys)) then
+                    sources.ByChance.Add plan |> ignore
+                let above = own @ above
+                find above left
+                find above right
+            | LogicalPlan.Filter(input, _) -> find above input
+            | LogicalPlan.Project(input, projections) when projections |> List.forall (function (name, ScalarExpr.Column column) -> name = column | _ -> false) -> find above input
+            // (Once, however many read it: shared plans in shared plans would be walked twice as often a level.)
+            | LogicalPlan.Shared(id, input) -> if shared.Add id then find [] input
+            | other -> LogicalPlanOps.getInputs other |> List.iter (find [])
+        find [] plan
 
     /// Whether every table beneath `plan` says how many rows it has: else a guess is among what they are estimated by.
     let knowsRows (sources: SourceBinding array) : LogicalPlan -> bool =
@@ -760,16 +814,21 @@ module internal JoinReordering =
                         ends |> Array.iteri (fun i own -> for struct (other, rows, domain, key) in own do reached.[other].Add(struct (i, rows, domain, key)))
                         reached
 
-                    /// How many keys (by class) two relations are joined by.
-                    let keysBetween =
-                        let count = Array2D.zeroCreate<int> n n
-                        ends |> Array.iteri (fun i own ->
-                            for other, keys in own |> Seq.map (fun (struct (other, _, _, key)) -> other, key) |> Seq.distinct |> Seq.countBy fst do
-                                count.[i, other] <- keys)
-                        count
+                    /// The keys (by class) two relations are joined by.
+                    let keysOfPair =
+                        let keys = Array2D.init n n (fun _ _ -> HashSet<int>())
+                        ends |> Array.iteri (fun i own -> for struct (other, _, _, key) in own do keys.[i, other].Add key |> ignore)
+                        keys
+                    let keysBetween = Array2D.init n n (fun i other -> keysOfPair.[i, other].Count)
+
+                    /// Whether the keys two relations are joined by are only some of those one of them is joined to a third by. A return names its sale by customer, item and
+                    /// ticket: that one is there. A sale by catalog of the same item to the same customer is there by chance.
+                    let isPartOfMore =
+                        let more (a: int) (b: int) = keysBetween.[a, b] > 1 && Seq.exists (fun c -> keysBetween.[a, c] > keysBetween.[a, b] && keysOfPair.[a, b].IsSubsetOf keysOfPair.[a, c]) [ 0 .. n - 1 ]
+                        Array2D.init n n (fun a b -> more a b || more b a)
 
                     /// The greedy order from one starting relation with its cost, the sum of its intermediate
-                    /// results; None when some relation cannot be reached.
+                    /// results and of the sides built; None when some relation cannot be reached.
                     let greedyFrom (start: int) =
                         let joined = HashSet<int>([ start ])
                         // What is known of each relation's edges to the joined ones, kept as they are joined: read anew for every relation at every step it would be the work of n^4.
@@ -778,6 +837,8 @@ module internal JoinReordering =
                         let matching = Array.create n infinity
                         let domains = Array.init n (fun _ -> Dictionary<int, float>())
                         let holders = Array.create n infinity
+                        // How many keys it had with the joined ones when one that it has them all with was found to share them by chance alone.
+                        let byChance = Array.zeroCreate<int> n
                         let meet (relation: int) =
                             for struct (other, rows, values, key) in reached.[relation] do
                                 matching.[other] <- min matching.[other] rows
@@ -789,7 +850,10 @@ module internal JoinReordering =
                                     holders.[other] <- infinity // of one key fewer
                             for other in 0 .. n - 1 do
                                 if keysBetween.[other, relation] > 0 && keysBetween.[other, relation] = domains.[other].Count then
-                                    holders.[other] <- min holders.[other] (max (tableRows other) (tableRows relation))
+                                    if isPartOfMore.[other, relation] then
+                                        byChance.[other] <- domains.[other].Count
+                                    else
+                                        holders.[other] <- min holders.[other] (max (tableRows other) (tableRows relation))
                         meet start
                         /// The estimated rows of joining `current` rows with relation `i` through its edges to the joined ones, of which it has some.
                         let joinedRows (current: float) (i: int) =
@@ -801,7 +865,8 @@ module internal JoinReordering =
                             // Several have as many values together as the larger of two tables holds rows, at most, and as any
                             // one at least.
                             let mostKeys = if domains.[i].Count = 1 then infinity elif Double.IsInfinity holders.[i] then tableRows i else holders.[i]
-                            let denominator = max most (min mostKeys all)
+                            let denominator =
+                                if byChance.[i] = domains.[i].Count && Double.IsInfinity holders.[i] then keysByChance domains.[i].Values else max most (min mostKeys all)
                             // Only the rows whose key can match take part: an unfiltered wide dimension does not fan out.
                             max 1.0 (current * min (rows i) matching.[i] / max 1.0 denominator)
                         let order = ResizeArray [ start ]
@@ -824,8 +889,9 @@ module internal JoinReordering =
                                 order.Add next
                                 joined.Add next |> ignore
                                 meet next
+                                // (The side with fewer rows is built.)
+                                cost <- cost + fewest + min current (rows next)
                                 current <- fewest
-                                cost <- cost + fewest
                         if connected then Some(cost, start, List.ofSeq order) else None
 
                     let best = [ 0 .. n - 1 ] |> List.choose greedyFrom

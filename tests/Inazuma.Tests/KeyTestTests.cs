@@ -400,6 +400,14 @@ public sealed class KeyTestTests
             Assert.Equal(Enumerable.Range(0, 4_500).Count(static i => i % 500 != 0 && i * 3 % 7 == i % 2 - 1), Run(Join(Scan(0), Scan(1), JoinKind.Inner, ["S", "L"]), [by, many], Options()).Count);
             Assert.Contains("\"S\") IN", by.Asked.Single());
 
+            // Beside what another join has told of a column of its own (a fifth of the rows), the values of one are told all the same where they leave fewer.
+            Filtering besides = new(pairs);
+            MemoryBatchSource fifth = Table("fifth", Enumerable.Range(0, 4_000).Select(static i => Of(i, i)), made);
+            Assert.Equal(Enumerable.Range(0, 100).Count(static i => i != 9 && i * 100 < 4_000 && i * 100 % 7 == i % 2),
+                Run(Join(Join(Scan(0), Scan(2), JoinKind.Semi, ["I"]), Scan(1), JoinKind.Inner, ["S", "L"]), [besides, some, fifth], Options()).Count);
+            Assert.Contains("\"L\") IN", besides.Asked.Single());
+            Assert.Contains("\"I\"", besides.Asked.Single());
+
             // A second join on the way, whose keys are no numbers, is told of beside the list: its test is asked of the rows the list leaves.
             Filtering second = new(big);
             LogicalPlan two = Join(Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]);

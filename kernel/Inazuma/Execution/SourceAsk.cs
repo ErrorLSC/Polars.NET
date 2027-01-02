@@ -100,9 +100,10 @@ internal static class SourceAsk
                 if (!known.TryGetValue(keys[k], out SourceColumn? column)) continue;
                 if (isLarge && ValuesOf(column) is var (low, high) && table.MarksOf(k) is { } marks && marks.Distinct / (double)(high - low + 1) is var marked && marked < first.Share && Test(built, keys) is not null) first = (k, marked);
                 if (table.FewValues(k, MostKeys) is not { Length: > 0 } few) continue;
-                // (As beside one key: a column more is not worth decoding of every row where the filter leaves few.)
-                if (asked is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name)) continue;
                 double values = ValuesOf(column) is var (from, to) ? (double)(to - from + 1) : double.PositiveInfinity, share = few.Length / values;
+                // (A column more, decoded of every row: beside a filter of the plan, which may leave as few, never; beside the keys of other joins where it leaves fewer
+                // than those, which are then asked of its rows.)
+                if (asked is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && (pipeline.Filter is not null || share > told)) continue;
                 if (2 * share >= 1 || !Pays(few.Length) || best is { } other && share >= other.Share) continue;
                 if (few.Select(v => Literal(v, column.Type)?.value).ToArray() is var list && !list.Contains(null))
                     best = (ScalarExpr.NewInList(ScalarExpr.NewColumn(column.Name), InListSource.NewLiterals(ListModule.OfArray(list!)), false, false), share);

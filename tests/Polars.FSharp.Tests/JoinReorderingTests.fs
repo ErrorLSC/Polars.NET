@@ -272,6 +272,28 @@ module JoinReorderingTests =
             | other -> LogicalPlanOps.getInputs other |> List.collect joined
         Assert.Equal<int list>([ 1; 2; 3 ], joined result)
 
+    /// Sales of one day, their returns (by customer, item and ticket) in some months, and the catalog's sales of the same item to the same customer: TPC-DS Q17, Q25, Q29.
+    let private salesReturnsCatalog () =
+        let customers, items = (1.0, 500_000.0), (1.0, 100_000.0)
+        let tables =
+            [| keyed 28_000_000L [ "s_c"; "s_i"; "s_t"; "s_d"; "s_v" ] [ "s_c", customers; "s_i", items; "s_t", (1.0, 2_400_000.0) ]
+               keyed 2_800_000L [ "r_c"; "r_i"; "r_t"; "r_d" ] [ "r_c", customers; "r_i", items; "r_t", (1.0, 2_400_000.0) ]
+               keyed 14_000_000L [ "w_c"; "w_i" ] [ "w_c", customers; "w_i", items ]
+               keyed 70_000L [ "d_k"; "d_y" ] []
+               keyed 70_000L [ "e_k"; "e_y" ] [] |]
+        let on left right leftKeys rightKeys = LogicalPlan.Join(left, right, List.map col leftKeys, List.map col rightKeys, JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
+        let sold = on (read tables 0) (LogicalPlan.Filter(read tables 3, eq "d_y" 1)) [ "s_d" ] [ "d_k" ]
+        let returned = on sold (read tables 1) [ "s_c"; "s_i"; "s_t" ] [ "r_c"; "r_i"; "r_t" ]
+        let plan = on (on returned (LogicalPlan.Filter(read tables 4, eq "e_y" 1)) [ "r_d" ] [ "e_k" ]) (read tables 2) [ "r_c"; "r_i" ] [ "w_c"; "w_i" ]
+        slots (LogicalOptimizer.optimizeComplete false true tables (total "s_v" plan))
+
+    [<Fact>]
+    let ``Tables that share some of the keys by chance are joined before the one that is named by all`` () =
+        let order = salesReturnsCatalog ()
+        // The returns meet their days first (which keep a tenth of them, and are fewer to build), then the catalog, and the sales last.
+        Assert.True(List.findIndex ((=) 1) order < 2 && List.findIndex ((=) 4) order < 2, $"{order}")
+        Assert.True(List.findIndex ((=) 2) order < List.findIndex ((=) 0) order, $"{order}")
+
     [<Fact>]
     let ``Sparse keys of every table are no short lists`` () =
         // Keys drawn from 2^59 values: every table holds few of them, and a dimension still keeps all of the facts.

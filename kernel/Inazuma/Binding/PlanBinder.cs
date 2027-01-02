@@ -224,6 +224,7 @@ internal sealed partial class PlanBinder
         if (reads is not null) reads.Plan = plan = PlanText.distinctNodes(plan);
         PlanBinder binder = new(sources, build, inOrder, merge, group, threads) { _round = round, _reads = reads };
         binder.CountShared(plan);
+        binder._estimates.Read(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
         {

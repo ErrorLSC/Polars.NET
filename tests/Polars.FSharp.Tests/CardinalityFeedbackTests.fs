@@ -73,7 +73,7 @@ module CardinalityFeedbackTests =
                 Column = (fun _ _ -> None)
                 KeyRange = (fun _ _ -> None)
                 Observed = (fun plan -> if plan = filtered then Some 7.0 else None)
-                Known = JoinReordering.noneKnown ()
+                Known = JoinReordering.noneKnown (); ByChance = System.Collections.Generic.HashSet HashIdentity.Reference
             }
         let rows, tableRows = JoinReordering.estimate estimates filtered
         Assert.Equal(7.0, rows)
@@ -82,5 +82,5 @@ module CardinalityFeedbackTests =
     [<Fact>]
     let ``Without an observation the estimate is unchanged`` () =
         let estimates: JoinReordering.SourceEstimates =
-            { Rows = (fun _ -> 1000.0); Column = (fun _ _ -> None); KeyRange = (fun _ _ -> None); Observed = (fun _ -> None); Known = JoinReordering.noneKnown () }
+            { Rows = (fun _ -> 1000.0); Column = (fun _ _ -> None); KeyRange = (fun _ _ -> None); Observed = (fun _ -> None); Known = JoinReordering.noneKnown (); ByChance = System.Collections.Generic.HashSet HashIdentity.Reference }
         Assert.Equal(100.0, fst (JoinReordering.estimate estimates (LogicalPlan.Filter(scan 0 schema, ScalarExpr.Binary(BinaryOp.Eq, col "k", lit 1)))))

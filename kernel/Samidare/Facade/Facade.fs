@@ -711,6 +711,9 @@ type RowEstimates(sources: SourceBinding array) =
     /// The rows of `plan`, about.
     member _.Rows(plan: LogicalPlan) : float = fst (JoinReordering.estimate estimates plan)
 
+    /// Looks a whole plan through for what its joins tell of one another, before the rows of any part of it are asked for.
+    member _.Read(plan: LogicalPlan) : unit = JoinReordering.findByChance estimates plan
+
     /// Whether every table beneath `plan` says how many rows it has: else a guess is among what they are estimated by.
     member _.Knows(plan: LogicalPlan) : bool = JoinReordering.knowsRows sources plan
 
