@@ -138,6 +138,14 @@ module SharedReadsTests =
         // One reader wants them all.
         Assert.DoesNotContain(sharedOf costly (union (ofYear 2001L [ "v" ]) (select [ "w" ] sales)), fun body -> match body with LogicalPlan.Join _ -> true | _ -> false)
 
+    /// Of text, which is gone through again by each reader, more is kept than of a file whose columns lie apart.
+    [<Fact>]
+    let ``A large table is read once where each read costs`` () =
+        let ofCost rowCost = tables 1L |> Array.mapi (fun i other -> if i = 1 then SourceBinding.Table(File(Some 100_000_000L, facts, [], rowCost)) else other)
+        let plan = [ 2L .. 6L ] |> List.fold (fun plan n -> union plan (select [ "v" ] (filter (eq "day" n) sales))) (select [ "v" ] (filter (eq "day" 1L) sales))
+        Assert.Empty(sharedOf (ofCost 0.0) plan)
+        Assert.Single(sharedOf (ofCost 2.0) plan) |> ignore
+
     /// What a window gives a row is of rows the keys would leave out.
     [<Fact>]
     let ``Keys do not reach beneath what reads other rows`` () =

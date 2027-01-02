@@ -34,7 +34,9 @@ module internal SharedReads =
     let private comparing = 0.5
     /// The most keys a source is told one by one.
     let private fewKeys = 4096.0
-    /// The most memory the rows kept may take: a query is to hold no large table.
+    /// The most memory the rows kept may take of a table that is read again for little: a query is to hold no large one. One whose every read goes through all of it (RowCost) has no
+    /// such limit: the rows kept are fewer bytes than its text, also where they have no room and are written to a file and read from there (TPC-DS Q09 over CSV files of SF10: 3.1 s read
+    /// by each, 1.1 s kept, 1.9 s kept in 512 MB; over Parquet files 0.27, 0.23 and, in 1 GB, 0.62 s).
     let private mostBytes = 256.0 * 1024.0 * 1024.0
 
     /// The column of the keys that the rows kept have.
@@ -324,7 +326,7 @@ module internal SharedReads =
                 let together (keyed: Set<string>) (kept: float) =
                     let bytes = bytes * kept
                     let rowsKept = share * kept
-                    if bytes > mostBytes then infinity
+                    if bytes > mostBytes && rowCost slot = 0.0 then infinity
                     else
                         rowCost slot
                         + testingAll
