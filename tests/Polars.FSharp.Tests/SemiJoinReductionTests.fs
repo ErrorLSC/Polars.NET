@@ -336,6 +336,32 @@ module SemiJoinReductionTests =
         let plan = inner (LogicalPlan.Shared(4, totalsByKey facts)) dimRange "f_k" "d_k"
         Assert.Equal(plan, SemiJoinReduction.apply [| factsWithKeyRange 10.0; sources.[1]; dimsWithKeyRange |] plan)
 
+    /// The same range, of the next values.
+    let private nextRange =
+        let bound op (value: int) = ScalarExpr.Binary(op, col "d_a", ScalarExpr.Literal(LiteralValue.Int32 value))
+        LogicalPlan.Filter(LogicalPlan.Filter(dims, bound BinaryOp.GtEq 4), bound BinaryOp.LtEq 6)
+
+    [<Fact>]
+    let ``A shared plan that each consumer would copy for keys of its own stays shared, reduced by the keys of all`` () =
+        let shared = LogicalPlan.Shared(4, totalsByKey facts)
+        let plan = inner (inner shared dimRange "f_k" "d_k") (inner shared nextRange "f_k" "d_k") "t" "t"
+
+        let keys range = LogicalPlan.Project(range, [ "__shared_key", col "d_k" ])
+        let ofBoth = LogicalPlan.Union(keys dimRange, keys nextRange, true)
+        let reduced = LogicalPlan.Join(facts, ofBoth, [ col "f_k" ], [ col "__shared_key" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
+        let expected = LogicalPlan.Shared(4, totalsByKey reduced)
+        Assert.Equal(
+            inner (inner expected dimRange "f_k" "d_k") (inner expected nextRange "f_k" "d_k") "t" "t",
+            SemiJoinReduction.apply [| factsWithKeyRange 1000.0; sources.[1]; dimsWithKeyRange |] plan)
+
+    [<Fact>]
+    let ``A shared plan that one consumer reads whole is not reduced for the others`` () =
+        let shared = LogicalPlan.Shared(4, totalsByKey facts)
+        let plan = inner (inner (inner shared dimRange "f_k" "d_k") (inner shared nextRange "f_k" "d_k") "t" "t") shared "t" "t"
+
+        let keptWhole = function LogicalPlan.Join(_, right, _, _, _, _, _, _, _) -> right | other -> other
+        Assert.Equal(shared, keptWhole (SemiJoinReduction.apply [| factsWithKeyRange 1000.0; sources.[1]; dimsWithKeyRange |] plan))
+
     // A small left input against rows ranked, sorted or grouped by the join's keys (a correlated subquery's plan).
 
     let private join how nullsEqual left right leftKeys rightKeys =

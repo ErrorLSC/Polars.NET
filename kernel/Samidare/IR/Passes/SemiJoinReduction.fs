@@ -1,5 +1,6 @@
 namespace Kaminari.Samidare.IR.Passes
 
+open System.Collections.Generic
 open Kaminari.Samidare.IR
 
 /// Filters the tables beneath a join by the keys of a selective table the join reads last.
@@ -29,6 +30,10 @@ open Kaminari.Samidare.IR
 /// common table expression) that holds such a join is copied for this consumer and the copy reduced; the other
 /// consumers keep the shared plan. One that does not is filtered above the shared node.
 ///
+/// A shared plan that every one of its consumers would copy, each for the keys of a table of its own (TPC-DS Q59's weekly sales
+/// of one year and of the next), stays shared instead, reduced by the keys of all of these tables: the same rows are computed, and
+/// the tables beneath are read once. It saves most where a reader cannot leave rows out unread, as in a text file.
+///
 /// Column statistics can show a table to be selective when the fixed selectivities do not. Its share is then scaled by how
 /// much of its key range the other side uses, and the reduction must pass a large join: see `shareOfFacts` and
 /// `minLargeJoinRows`. They also order the work: the reduction that keeps fewest rows runs first, and none passes a join
@@ -40,6 +45,9 @@ open Kaminari.Samidare.IR
 /// whole keys, and only those no outer row has: the join may be an inner, left or semi join, on any number of keys, and
 /// match nulls.
 module internal SemiJoinReduction =
+
+    /// A copy of a shared plan that was made for one consumer: the plan's column and the table whose keys reduced it.
+    type private Copy = { Key: string; Selective: LogicalPlan; SelectiveKey: string }
 
     /// The largest estimated share of its table's rows that a selective table may keep. A single equality is estimated
     /// at 10% and says little (TPC-DS Q36's `s_state = 'TN'` keeps every store), so it takes more evidence than that.
@@ -65,6 +73,10 @@ module internal SemiJoinReduction =
     /// How many times more rows than the key set there must be beneath a sort or a window for filtering them by the
     /// keys to pay. Both cost far more per row than a hash grouping, which needs `minKeySetReduction`.
     let private minRankedReduction = 20.0
+
+    /// The column of the keys that reduce a shared plan for all its consumers.
+    [<Literal>]
+    let private sharedKey = "__shared_key"
 
     /// Whether the plan reads a table through row-local filters and plain renames, and if so whether it filters.
     let private tableRead (plan: LogicalPlan) =
@@ -251,6 +263,11 @@ module internal SemiJoinReduction =
                 | _ -> below
             LogicalPlanOps.sharedOnce maxId plan + 1
 
+        /// The copies made of each shared plan, by its id.
+        let copies = Dictionary<int, ResizeArray<Copy>>()
+        /// The shared plans that are reduced for all their consumers, by the keys given, and copied for none.
+        let mutable reducedForAll: Map<int, Copy> = Map.empty
+
         /// Whether statistics show `filter` to keep no more of the rows of `facts` than `selective` does. Without
         /// statistics the answer is no, which leaves the order and the number of reductions as they were found.
         let keepsNoMore (facts: LogicalPlan) (factKey: string) (filter: LogicalPlan) (filterKey: string) (key: string) (selective: LogicalPlan) (selectiveKey: string) =
@@ -314,14 +331,18 @@ module internal SemiJoinReduction =
             // when the reduction pays inside it and keeps at most `maxCopyShare` of the facts the plan reads, so that
             // the copies of two consumers cost no more than half the shared plan. A range of years that covers most
             // of the facts (four of five) would compute the plan again for little.
-            | LogicalPlan.Shared(_, input) when
-                (let keptRows, allRows = measured selective
-                 shareOfFacts key input selectiveKey selective (keptRows / allRows) <= maxCopyShare)
+            | LogicalPlan.Shared(id, input) when
+                not (reducedForAll.ContainsKey id)
+                && (let keptRows, allRows = measured selective
+                    shareOfFacts key input selectiveKey selective (keptRows / allRows) <= maxCopyShare)
                 ->
                 let copyWorthIt = ref false
                 match reduce fromLeft needsLargeJoin selective selectiveKey copyWorthIt key input with
                 | Some reduced when copyWorthIt.Value ->
                     worthIt.Value <- true
+                    match copies.TryGetValue id with
+                    | true, made -> made.Add { Key = key; Selective = selective; SelectiveKey = selectiveKey }
+                    | _ -> copies.[id] <- ResizeArray [ { Key = key; Selective = selective; SelectiveKey = selectiveKey } ]
                     Some reduced
                 | _ -> None
 
@@ -500,7 +521,42 @@ module internal SemiJoinReduction =
 
         let rewrite (rewrite: LogicalPlan -> LogicalPlan) (node: LogicalPlan) : LogicalPlan =
             let node = LogicalPlanOps.mapInputs rewrite node
-            let reduced = reduceSelective node
-            if obj.ReferenceEquals(reduced, node) then reduceCorrelated node else reduced
+            match node with
+            | LogicalPlan.Shared(id, body) ->
+                reducedForAll.TryFind id
+                |> Option.bind (fun keys -> reduce false false keys.Selective keys.SelectiveKey (ref false) keys.Key body)
+                |> Option.map (fun reduced -> LogicalPlan.Shared(id, reduced))
+                |> Option.defaultValue node
+            | _ ->
+                let reduced = reduceSelective node
+                if obj.ReferenceEquals(reduced, node) then reduceCorrelated node else reduced
 
-        LogicalPlanOps.sharedOnce rewrite plan
+        /// The keys of all the tables that `copies` were made for, or None where these do not follow one column, of one type.
+        let keysOfAll (copies: Copy seq) : Copy option =
+            let keyType (copy: Copy) = (SchemaInference.inferPlanSchema copy.Selective).TryFindField copy.SelectiveKey |> Option.map _.DataType
+            let first = Seq.head copies
+            if copies |> Seq.forall (fun copy -> copy.Key = first.Key && keyType copy = keyType first) then
+                let keys = copies |> Seq.map (fun copy -> LogicalPlan.Project(copy.Selective, [ (sharedKey, ScalarExpr.Column copy.SelectiveKey) ]))
+                Some { first with Selective = keys |> Seq.distinct |> Seq.reduce (fun a b -> LogicalPlan.Union(a, b, true)); SelectiveKey = sharedKey }
+            else
+                None
+
+        let copied = LogicalPlanOps.sharedOnce rewrite plan
+        // A shared plan that nobody reads any more was copied for every consumer, and each copy has the rows of its keys alone. So whatever reads the plan needs no rows
+        // but those of some copy's keys, and the plan is rewritten once more, with these left in it and no copies made.
+        // (One that a subquery left in an expression may read is not counted here, so then no plan is.)
+        if copies.Values |> Seq.exists (fun made -> made.Count > 1) && not (LogicalPlanOps.containsSubqueries copied) then
+            let stillRead = HashSet<int>()
+            LogicalPlanOps.sharedOnce
+                (fun visit node ->
+                    match node with
+                    | LogicalPlan.Shared(id, _) -> stillRead.Add id |> ignore
+                    | _ -> ()
+                    LogicalPlanOps.getInputs node |> List.iter visit)
+                copied
+            reducedForAll <-
+                copies
+                |> Seq.filter (fun made -> made.Value.Count > 1 && not (stillRead.Contains made.Key))
+                |> Seq.choose (fun made -> keysOfAll made.Value |> Option.map (fun keys -> made.Key, keys))
+                |> Map.ofSeq
+        if reducedForAll.IsEmpty then copied else LogicalPlanOps.sharedOnce rewrite plan
