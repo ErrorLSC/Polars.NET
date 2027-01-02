@@ -6,8 +6,6 @@
     <IsPackable>false</IsPackable>
     <InvariantGlobalization>true</InvariantGlobalization>
     <DisableImplicitFSharpCoreReference>false</DisableImplicitFSharpCoreReference>
-    <RustLibPath>$(RepoRoot)native_shim\target\debug</RustLibPath>
-    <RustLibName>libnative_shim.so</RustLibName>
   </PropertyGroup>
 
   <ItemGroup>
@@ -19,14 +17,6 @@
     <Compile Include="Program.fs" />
     <!-- A shape is named by the text of its line. -->
     <EmbeddedResource Include="Rows.fs;Records.fs;Items.fs;Joins.fs" LogicalName="%(Filename)%(Extension)" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Content Include="$(RustLibPath)\$(RustLibName)" Condition="Exists('$(RustLibPath)\$(RustLibName)')">
-      <Link>$(RustLibName)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Visible>false</Visible>
-    </Content>
   </ItemGroup>
 
   <ItemGroup>

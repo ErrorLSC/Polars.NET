@@ -8,10 +8,6 @@
     <DisableImplicitFSharpCoreReference>false</DisableImplicitFSharpCoreReference>
   </PropertyGroup>
 
-  <PropertyGroup>
-    <RustProjectDir>$(RepoRoot)native_shim</RustProjectDir>
-  </PropertyGroup>
-
   <ItemGroup>
     <Compile Include="LeakCheck.fs" />
     <Compile Include="TestUtils.fs" />
@@ -116,24 +112,6 @@
     <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.FSharp\Polars.FSharp.fsproj" />
     <ProjectReference Include="..\..\kernel\Seseragi\Lakehouse\Seseragi.Lakehouse.csproj" />
-  </ItemGroup>
-
-  <PropertyGroup>
-    <RustLibPath>$(RustProjectDir)\target\debug\libnative_shim.so</RustLibPath>
-    <RustLibName>libnative_shim.so</RustLibName>
-  </PropertyGroup>
-
-  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
-    <RustLibPath>$(RustProjectDir)\target\debug\native_shim.dll</RustLibPath>
-    <RustLibName>native_shim.dll</RustLibName>
-  </PropertyGroup>
-
-  <ItemGroup>
-    <Content Include="$(RustLibPath)">
-      <Link>$(RustLibName)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Visible>false</Visible>
-    </Content>
   </ItemGroup>
 
 </Project>
