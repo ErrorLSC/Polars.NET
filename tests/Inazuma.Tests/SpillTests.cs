@@ -223,9 +223,11 @@ public sealed class SpillTests
         return 0;
     });
 
-    /// <summary>Every buffer of a batch comes back: nulls, strings, lists of strings and structs, and columns read alone.</summary>
-    [Fact]
-    public void BatchesComeBackAsTheyWere()
+    /// <summary>Every buffer of a batch comes back: nulls, strings, lists of strings and structs, and columns read alone; the buffers stored as they are, and compressed.</summary>
+    [Theory]
+    [InlineData(long.MaxValue)]
+    [InlineData(0)]
+    public void BatchesComeBackAsTheyWere(long asTheyAre)
     {
         StringViewArray.Builder texts = new();
         ListArray.Builder lists = new(StringViewType.Default);
@@ -241,9 +243,10 @@ public sealed class SpillTests
         StructType both = new([new Field("n", Int64Type.Default, true)]);
         Schema schema = new([new("t", StringViewType.Default, true), new("l", new ListType(StringViewType.Default), true), new("s", both, true), new("n", Int64Type.Default, true)], null);
         using RecordBatch batch = new(schema, [texts.Build(), lists.Build(), new StructArray(both, 100, [numbers], ArrowBuffer.Empty), numbers], 100);
-        using SpillFile file = new(Path.GetTempPath());
+        using SpillFile file = new(Path.GetTempPath(), asTheyAre);
         SpilledBatch first = file.Write(batch), second = file.Write(batch);
-        Assert.Equal(first.Bytes, second.Start);
+        Assert.Equal(first.Stored, second.Start);
+        Assert.InRange(first.Stored, 1, asTheyAre > 0 ? first.Bytes : first.Bytes / 4 * 3);
         using RecordBatch whole = file.Read(second, schema);
         using RecordBatch some = file.Read(second, new([schema.FieldsList[3], schema.FieldsList[0]], null), [3, 0]);
         for (int i = 0; i < 100; i++)

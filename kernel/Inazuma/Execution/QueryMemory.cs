@@ -30,6 +30,8 @@ internal sealed class QueryMemory
     /// <summary>The part of it that rows held for one purpose are at least before they are written: a file of many small runs costs more than it saves.</summary>
     private const int RunShare = 64;
 
+    private readonly long _filesAsTheyAre; // half of what the process may use beyond its limit: the system keeps files there, and the rest of what it keeps
+
     private readonly long _from; // tests: the bytes from which on rows are written, whatever else is held; 0: as the limit says
 
     /// <summary>The limit of every run that names none, in bytes; 0: <see cref="DefaultShare"/> of what the process may use.</summary>
@@ -40,7 +42,7 @@ internal sealed class QueryMemory
 
     private long _leaving; // what the stage at hand reads and no later one does: gone once it has all its rows
 
-    private QueryMemory(QueryMemory of, long leaving) => (_from, _leaving, End, Most, Directory, Watch) = (of._from, leaving, of.End, of.Most, of.Directory, of.Watch);
+    private QueryMemory(QueryMemory of, long leaving) => (_from, _leaving, End, Most, _filesAsTheyAre, Directory, Watch) = (of._from, leaving, of.End, of.Most, of._filesAsTheyAre, of.Directory, of.Watch);
 
     /// <summary>The same for a stage at whose end, before anything is made of the rows it holds, <paramref name="bytes"/> at least are given back that are held until then.</summary>
     public QueryMemory Leaving(long bytes) => new(this, Math.Max(0, bytes));
@@ -61,6 +63,7 @@ internal sealed class QueryMemory
         End = Math.Max(most, Math.Max(all, held + all / 4));
         // (Where a good part of the room a run has is held by others, no more than half of it is kept free.)
         Most = Math.Min(most, End - Math.Min(End / SlackShare, (most - held) / 2));
+        _filesAsTheyAre = _from > 0 ? 4 * _from : Math.Max(0, all - Most) / 2;
     }
 
     /// <summary>The bytes of data in memory at which the run is ended with an error of ours, before the system ends the process: most of what that may use, whatever the limit. What cannot be written to a file is held up to there.</summary>
@@ -120,7 +123,7 @@ internal sealed class QueryMemory
     /// <summary>A new file.</summary>
     public SpillFile NewFile()
     {
-        SpillFile file = new(Directory);
+        SpillFile file = new(Directory, _filesAsTheyAre);
         if (Watch is { } watch) Interlocked.Increment(ref watch.Files);
         return file;
     }

@@ -387,7 +387,7 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
   join as well; but not of a join whose keys are every value it has (a range without a gap, around all of its own; nulls aside). The table is
   held by whoever asks it: a source may ask on threads of its own, after the stage that read it is done.
 * **What has no room in memory goes to temporary files** (`QueryMemory`: a limit on what the process holds, its data, the memory kept for more of them and the managed heap; a run has a part of it whatever others
-  hold). The files are raw buffers behind each other (`Sazanami/Arrow/Spilling`), without a name once they are open, so nothing is left behind a process that ends in any way. Rows are written where what is held for one purpose,
+  hold). The files are buffers behind each other (`Sazanami/Arrow/Spilling`), as they are in memory or, once they are more than the system has room to keep, compressed with LZ4, without a name once they are open, so nothing is left behind a process that ends in any way. Rows are written where what is held for one purpose,
   and what is made of it at its end, no longer fit together; until then everything runs as ever. What a stage gathered so is `SpilledRows`: the stage that reads it gets it some rows at a time (`StageInput`), as it
   gets those of a merged join.
   * **A sort** (`SortedRuns`): as many rows as have room are sorted and written, a run. The first row of every batch written stays in memory: these, sorted, cut all runs into ranges of the order that have room, also between
