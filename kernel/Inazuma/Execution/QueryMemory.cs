@@ -24,6 +24,9 @@ internal sealed class QueryMemory
     /// </summary>
     private const int SlackShare = 8;
 
+    /// <summary>The part of the memory of rows that writing them takes beside them, as they are parted and copied by all threads. (TPC-DS Q51 in 700 MB: 90 MB for 300 MB of them.)</summary>
+    private const int WritingShare = 3;
+
     /// <summary>The part of it that rows held for one purpose are at least before they are written: a file of many small runs costs more than it saves.</summary>
     private const int RunShare = 64;
 
@@ -92,7 +95,9 @@ internal sealed class QueryMemory
     {
         if (_from > 0) return own >= _from;
         if (own < Most / RunShare) return false;
-        long needed = Math.Max(0, (long)(own * more) - (last ? Volatile.Read(ref _leaving) : 0));
+        long needed = (long)(own * more);
+        // (Not all of it: if the rows are to be written after all, that takes room while what leaves is still there.)
+        if (last) needed = Math.Max(Math.Min(needed, own / WritingShare), needed - Volatile.Read(ref _leaving));
         if (Most - Held() >= needed) return false;
         if (NativeMemoryPool.RetainedBytes < Most / RunShare) return true;
         NativeMemoryPool.Trim();

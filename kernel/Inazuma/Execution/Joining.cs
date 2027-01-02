@@ -237,7 +237,7 @@ internal sealed unsafe class JoinRows : IRowBlocks
 
     public int Rows => _rows.Rows;
 
-    public long LeastBytes => _rows.LeastBytes;
+    public long LeastBytes => _rows.LeastBytes + (Table?.Bytes ?? 0) + NativeMemoryPool.HeldBy(_marks) + NativeMemoryPool.HeldBy(_part);
 
     private ColumnBlock Unheld(ColumnBlock block) => Unheld(block, _lasting);
 

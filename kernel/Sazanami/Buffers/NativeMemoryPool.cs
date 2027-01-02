@@ -171,6 +171,9 @@ internal static unsafe class NativeMemoryPool
     /// <summary>The bytes the block at <paramref name="pointer"/> can hold (at least what was asked for).</summary>
     public static long UsableSize(void* pointer) => *(long*)((byte*)pointer - Header + 8);
 
+    /// <summary>The same; 0 of no block.</summary>
+    public static long HeldBy(void* pointer) => pointer == null ? 0 : UsableSize(pointer);
+
     /// <summary>Frees a block from <see cref="Alloc"/>: kept for reuse, or given back to the system. Null is ignored.</summary>
     public static void Free(void* pointer)
     {

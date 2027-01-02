@@ -92,6 +92,9 @@ public sealed class SpillTests
         Assert.True(leaving.IsFull(Own, 5, last: true));
         leaving.Left();
         Assert.True(leaving.IsFull(Own, 3, last: true));
+        // However much goes: writing the rows takes room before it does.
+        Assert.False(memory.Leaving(100 * Own).IsFull(4 * Own, 1, last: true));
+        Assert.True(memory.Leaving(100 * Own).IsFull(6 * Own, 1, last: true));
     }
 
     /// <summary>Keys of two whole numbers are held as one in the tables of a run, but for those that meet a key without a place in it: some do here, and some of the groups are written.</summary>

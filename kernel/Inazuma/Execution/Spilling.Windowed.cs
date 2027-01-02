@@ -13,8 +13,23 @@ namespace Kaminari.Inazuma.Execution;
 // they came by their numbers. Partitions that have no room themselves, and windows over all rows, are gone through in their order (WindowSink.Walk).
 internal sealed partial class WindowSink
 {
-    /// <summary>How many times the memory of the rows the functions of some partitions take beside them: a copy, the orders, their values.</summary>
-    private const double More = 2.5;
+    /// <summary>
+    /// How many times the memory of the rows the functions take beside them: the rows put in order, by some bytes a row and some more for each column they are sorted by, and the functions' values. What goes to
+    /// make the rows one batch is given back as it is copied. (Measured over 5 to 29 million rows of 20 to 71 bytes, one to three functions: 0.56 to 1.41 times, and never more than this says.)
+    /// </summary>
+    private double More => field > 0 ? field : field = Math.Max(functions.Where((_, f) => IsRead(read, columns.Length + f)).All(IsPlain) ? 1 : MoreOfOthers,
+        (OrderBytes + KeyBytes * (double)orders.Max(static o => o.OrderBy.Length) + functions.Where((_, f) => IsRead(read, columns.Length + f)).Sum(static f => KeptColumns.WidthOf(ValueTypes.AsViews(f.Of.Type)) + 1))
+            / Math.Max(1, _inputs.Sum(static c => KeptColumns.WidthOf(c.Type))));
+
+    private const int OrderBytes = 24, KeyBytes = 12;
+
+    /// <summary>
+    /// The same at least of functions that keep more than a value a row: values by frame or by partition, lists, what a method makes. And of every function where rows are read back:
+    /// larger lots were no faster.
+    /// </summary>
+    private const double MoreOfOthers = 2.5;
+
+    private static bool IsPlain(WindowFunction function) => function is { Frame: null, Ends: null, Scan: null, Of.ByGrouping: false };
 
     /// <summary>
     /// The functions worked out over the rows partitioned one way: by keys that the partitions of all their windows have. (Rows of one partition of any of those are then in one of theirs.) Without keys: those over all rows.
@@ -79,7 +94,7 @@ internal sealed partial class WindowSink
         private readonly List<SpilledBatch> _kept = []; // in it
         private long _written;
 
-        public SpillingGathering(WindowSink sink, Round[] rounds, EngineOptions options) : base(sink._inputs, options.Memory!.PieceRows, memory: options.Memory, more: More)
+        public SpillingGathering(WindowSink sink, Round[] rounds, EngineOptions options) : base(sink._inputs, options.Memory!.PieceRows, memory: options.Memory, more: sink.More)
         {
             (_sink, _rounds, _options) = (sink, rounds, options);
             _number = sink.Inputs.Max() + 1;
@@ -159,7 +174,7 @@ internal sealed partial class WindowSink
                 if (_together) given = all.Kept;
                 using IGathering ordered = (_together ? (StageSink)all : SortSink.Of(made, given, given[0], null)).Start(_options);
                 KeptColumn[] rows = _read;
-                long lot = Memory!.Lot(1 + More);
+                long lot = Memory!.Lot(1 + MoreOfOthers);
                 for (int r = 0; r < _rounds.Length; r++)
                 {
                     bool last = r == _rounds.Length - 1;

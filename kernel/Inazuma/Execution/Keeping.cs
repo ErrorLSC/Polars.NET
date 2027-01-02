@@ -137,6 +137,11 @@ internal static class KeptColumns
     /// <summary>The register of each column.</summary>
     public static int[] Registers(KeptColumn[] columns) => [.. columns.Select(static c => c.Register)];
 
+    /// <summary>The bytes a row takes of a column's first buffer of values.</summary>
+    public static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not (Decimal64Type or Decimal128Type) ? f.ByteWidth
+        : StorageTypes.InBlocks(type) is var storage && StorageTypes.IsNested(storage) ? sizeof(long) // (a list's offsets; its items are counted where they are appended: BlockAppender says when a batch holds too many)
+        : StorageTypes.Size(storage);
+
     /// <summary>The columns as those of a batch: named by their numbers, each with nulls.</summary>
     public static Schema SchemaOf(KeptColumn[] columns) => new([.. columns.Select(static (c, i) => new Field($"{i}", c.Type, true))], null);
 
@@ -255,11 +260,7 @@ internal sealed class RowGatherer : IDisposable
         _pieceRows = pieceRows;
         _rows = new(KeptColumns.SchemaOf(columns));
         // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.
-        MostRows = inPieces ? int.MaxValue : (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
-
-        static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not (Decimal64Type or Decimal128Type) ? f.ByteWidth
-            : StorageTypes.InBlocks(type) is var storage && StorageTypes.IsNested(storage) ? sizeof(long) // (a list's offsets; its items are counted where they are appended: BlockAppender says when a batch holds too many)
-            : StorageTypes.Size(storage);
+        MostRows = inPieces ? int.MaxValue : (int.MaxValue - 63) / columns.Select(static c => KeptColumns.WidthOf(c.Type)).Append(1).Max();
     }
 
     public Schema Schema => _rows.Schema;

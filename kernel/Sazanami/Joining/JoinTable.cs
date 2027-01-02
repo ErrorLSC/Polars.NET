@@ -645,6 +645,9 @@ internal sealed unsafe class JoinTable : IDisposable
         }
     }
 
+    /// <summary>The bytes it holds, beside the rows it is of.</summary>
+    public long Bytes => (_places?.Bytes ?? 0) + NativeMemoryPool.HeldBy(_slots) + NativeMemoryPool.HeldBy(_filter) + NativeMemoryPool.HeldBy(_rows);
+
     public void Dispose()
     {
         _places?.Dispose();

@@ -329,6 +329,9 @@ internal sealed unsafe class JoinPlaces : IDisposable
         }
     }
 
+    /// <summary>The bytes it holds.</summary>
+    public long Bytes => NativeMemoryPool.HeldBy(_places) + NativeMemoryPool.HeldBy(_rows);
+
     public void Dispose()
     {
         NativeMemoryPool.Free(_places);
