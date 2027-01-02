@@ -19,6 +19,9 @@ internal abstract class LeafTest
     /// <summary>What a row costs, as <see cref="FilterProgram.Cost"/> counts it.</summary>
     public virtual double Cost => 0;
 
+    /// <summary>Whether each value is looked up in a table of the test's, rather than compared in vectors.</summary>
+    public virtual bool LooksUp => false;
+
     /// <summary>
     /// Sets bit <c>i</c> of <paramref name="mask"/> where the test holds on row <c>i</c> of <paramref name="block"/> (a
     /// flat one) and clears the bits past the last row; the bits of null rows are left to the caller to mask.
@@ -158,6 +161,8 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
         else if (Unsafe.SizeOf<T>() == 2) apart = (ushort)apart;
         return (uint)Math.Min(apart, most);
     }
+
+    public override bool LooksUp => _values.Length > ShortList;
 
     public override double Cost => _bits is not null ? 1 : _set is null ? _values.Length * NumericTests.CompareCost<T>() : 4;
 

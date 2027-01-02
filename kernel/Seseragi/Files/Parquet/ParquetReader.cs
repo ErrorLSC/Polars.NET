@@ -431,13 +431,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             for (int c = 0, r = 0; c < projected.Length; c++) RemainingIndex[c] = Reuse[c] < 0 && ReuseTested[c] < 0 ? r++ : -1;
             Nested = projected.Any(p => !p.IsFlat);
             Reuses = Reuse.Any(static r => r >= 0) || ReuseTested.Any(static r => r >= 0);
-            // A flat string, binary or decimal column the program only tests (no struct field below it, no expression): its
+            // A flat column the program only tests (no struct field below it, no expression) of strings, binaries, decimals, or whole numbers looked up: its
             // dictionary-encoded chunks are decoded as dictionaries, the program testing each entry once.
             DictionaryLeaves = new bool[Predicates.Leaves.Length];
             for (int r = 0; r < read.Count; r++)
             {
                 if (!read[r].IsFlat || Predicates.Leaves[Predicates.ColumnLeaves[r].First].LeafType is not { Dictionary: false } type
-                    || !(type.Kind is ValueKind.Utf8 or ValueKind.Binary && type.ArrowType is StringType or BinaryType or StringViewType or BinaryViewType || IsDecimal(type))) continue;
+                    || !(type.Kind is ValueKind.Utf8 or ValueKind.Binary && type.ArrowType is StringType or BinaryType or StringViewType or BinaryViewType || HasFixedEntries(type))) continue;
                 int column = r;
                 int[] uses = [.. Enumerable.Range(0, Arguments.Length).Where(a => Arguments[a].Column == column)];
                 DictionaryLeaves[Predicates.ColumnLeaves[r].First] = uses.Length > 0 && !TestArguments.Any(t => t.Contains(column))
@@ -532,13 +532,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
     private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _decodesFromEnd, _slicesDecoded, _slicesReadingAhead, _pagesCounted;
-    private int _dictionariesLoaded, _slicesTakingDictionary, _decimalDictionaries;
+    private int _dictionariesLoaded, _slicesTakingDictionary, _fixedDictionaries;
 
     /// <summary>The chunks of strings that stayed dictionaries (<see cref="ParquetReadOptions.KeepDictionaries"/>; for tests).</summary>
     internal int KeptDictionaries => Volatile.Read(ref _keptDictionaries);
 
-    /// <summary>The chunks of decimals decoded as dictionaries for the filter to test each entry once (for tests).</summary>
-    internal int DecimalDictionaries => Volatile.Read(ref _decimalDictionaries);
+    /// <summary>The chunks of decimals, whole numbers and dates decoded as dictionaries for the filter to test each entry once (for tests).</summary>
+    internal int FixedDictionaries => Volatile.Read(ref _fixedDictionaries);
 
     /// <summary>The dictionary pages loaded into entries: one per chunk, its slices' shared (for tests and measurements).</summary>
     internal int DictionariesLoaded => Volatile.Read(ref _dictionariesLoaded);
@@ -1483,8 +1483,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>Whether a leaf's values are decimals of 64 or 128 bits.</summary>
     private static bool IsDecimal(LeafType type) => type.Kind is ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 or ValueKind.DecimalFromBytes && type.ArrowType is Decimal64Type or Decimal128Type;
 
+    /// <summary>Whether a leaf's values are decimals of 64 or 128 bits, whole numbers of 32 or 64 or dates: a filter tests each entry of a small dictionary of them once.</summary>
+    private static bool HasFixedEntries(LeafType type) => IsDecimal(type) || type.Kind is ValueKind.Int32 or ValueKind.Int64 && type.ArrowType is Int32Type or Int64Type or Date32Type;
+
     /// <summary>
-    /// Whether a chunk of decimals has a dictionary page of few entries, as its bytes in the file tell: every batch takes them all. (Values of
+    /// Whether a chunk of decimals, whole numbers or dates has a dictionary page of few entries, as its bytes in the file tell: every batch takes them all. (Values of
     /// variable length are left as they are.)
     /// </summary>
     private static bool HasSmallDictionary(SchemaNode leaf, ColumnMetaData meta) => leaf.Element.Type != ParquetType.ByteArray
@@ -1492,10 +1495,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     private const int SmallDictionaryBytes = 32 << 10;
 
-    /// <summary>A string, binary or decimal leaf decoded as a dictionary: Int32 indices over its values, strings and binaries in plain offsets.</summary>
+    /// <summary>A leaf decoded as a dictionary: Int32 indices over its values, strings and binaries in plain offsets.</summary>
     private static LeafType AsDictionary(LeafType type) => type with
     {
-        ArrowType = new DictionaryType(Int32Type.Default, IsDecimal(type) ? type.ArrowType : type.Kind == ValueKind.Utf8 ? StringType.Default : BinaryType.Default, false),
+        ArrowType = new DictionaryType(Int32Type.Default, HasFixedEntries(type) ? type.ArrowType : type.Kind == ValueKind.Utf8 ? StringType.Default : BinaryType.Default, false),
         Dictionary = true,
     };
 
@@ -1512,7 +1515,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             // view per row for views, the long values' bytes shared.
             // (A wrapper over the array's own dictionary, never disposed here: the array owns its buffers.)
             IArrowArray dictionary = ArrowArrayFactory.BuildArray(array.Data.Dictionary);
-            using IArrowArray? converted = type is StringType or BinaryType or Decimal64Type or Decimal128Type ? null : new RelayoutConversion(type).Convert(dictionary);
+            using IArrowArray? converted = type is StringType or BinaryType or Decimal64Type or Decimal128Type or Int32Type or Int64Type or Date32Type ? null : new RelayoutConversion(type).Convert(dictionary);
             IArrowArray entries = converted ?? dictionary;
             using var rows = new NativeArray<int>(Math.Max(1, array.Length));
             ReadOnlySpan<int> indices = array.Data.Buffers[1].Span.CastTo<int>().Slice(array.Data.Offset, array.Length);
@@ -1917,10 +1920,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     readers[l] = new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false);
                     Interlocked.Increment(ref _keptDictionaries);
                 }
-                else readers[l] = dictionaries?[l] == true && (IsDecimal(leaf.LeafType!) ? HasSmallDictionary(leaf.Leaf, meta) : DictionaryEncoded(meta))
-                    ? IsDecimal(leaf.LeafType!) ? LeafReaders.Create(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues) : new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
+                else readers[l] = dictionaries?[l] == true && (HasFixedEntries(leaf.LeafType!) ? HasSmallDictionary(leaf.Leaf, meta) : DictionaryEncoded(meta))
+                    ? HasFixedEntries(leaf.LeafType!) ? LeafReaders.Create(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues) : new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
                     : LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);
-                if (dictionaries?[l] == true && readers[l].Builder is NativeDictionaryBuilder && IsDecimal(leaf.LeafType!)) Interlocked.Increment(ref _decimalDictionaries);
+                if (dictionaries?[l] == true && readers[l].Builder is NativeDictionaryBuilder && HasFixedEntries(leaf.LeafType!)) Interlocked.Increment(ref _fixedDictionaries);
                 readers[l].UncompressedBytes = meta.TotalUncompressedSize;
                 readers[l].LevelsAsBits = _options.LevelsAsBits;
                 readers[l].SharesPages = _options.SharePages && ranges is null && keeping is null && Compressed(meta);

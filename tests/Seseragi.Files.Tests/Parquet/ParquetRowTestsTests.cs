@@ -548,7 +548,7 @@ public sealed class ParquetRowTestsTests : IDisposable
                             }
                         }
                         Assert.True(Ids().Where(keeps).SequenceEqual(numbers), $"{where}: {numbers.Count} rows");
-                        Assert.True(reader.DecimalDictionaries > 0 && reader.TestedUnits == 0, where);
+                        Assert.True(reader.FixedDictionaries > 0 && reader.TestedUnits == 0, where);
                     }
                 }
             }
@@ -559,7 +559,7 @@ public sealed class ParquetRowTestsTests : IDisposable
         using (ParquetReader reader = file.OpenReader(new ParquetReadOptions { Filter = between, FilterRows = true, Columns = ["d", "s"], RowTests = [seen] }))
         {
             foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
-            Assert.Equal(0, reader.DecimalDictionaries);
+            Assert.Equal(0, reader.FixedDictionaries);
             Assert.True(seen.Asked);
         }
     }
@@ -900,6 +900,48 @@ public sealed class ParquetRowTestsTests : IDisposable
 
         static ScalarExpr And(ScalarExpr a, ScalarExpr b) => ScalarExpr.NewBinary(BinaryOp.And, a, b);
         static ScalarExpr Compare(BinaryOp op, string column, long value) => ScalarExpr.NewBinary(op, ScalarExpr.NewColumn(column), ScalarExpr.NewLiteral(LiteralValue.NewInt64(value)));
+    }
+
+    /// <summary>
+    /// Whole numbers looked up in a list are tested once an entry of their dictionary, and delivered as values all the same; compared with a range, or with few numbers,
+    /// they are read as values. With nulls, and a list that leaves them out or takes all others.
+    /// </summary>
+    [Fact]
+    public void WholeNumbersOfALongList_AreTestedOnceAnEntry()
+    {
+        static long? Key(long id) => id % 13 == 0 ? null : id * 7 % 50;
+        string path = Path.Combine(_directory, "lists.parquet");
+        using (ParquetWriter writer = ParquetWriter.Create(path, s_schema, new ParquetWriteOptions { RowGroupRows = 2000, DataPageRows = 300 }))
+        using (RecordBatch batch = Batch(0, Rows, Key))
+        {
+            writer.Write(batch);
+            writer.Complete();
+        }
+        long[] wanted = [.. Enumerable.Range(0, 50).Where(static k => k % 4 == 2).Select(static k => (long)k)];
+        foreach (string[] columns in (string[][])[["id", "k"], ["id"]])
+        {
+            foreach (var (values, negated, entries) in ((long[], bool, bool)[])[(wanted, false, true), (wanted, true, true), ([3, 5, 40], false, false)])
+            {
+                ScalarExpr filter = ScalarExpr.NewInList(ScalarExpr.NewColumn("k"), InListSource.NewLiterals(Microsoft.FSharp.Collections.ListModule.OfArray<LiteralValue>([.. values.Select(LiteralValue.NewInt64)])), negated, false);
+                using ParquetFile file = ParquetFile.Open(path);
+                using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true, Columns = columns, MaxDegreeOfParallelism = 1 });
+                List<long> ids = [];
+                foreach (RecordBatch batch in reader.ReadBatches())
+                {
+                    using (batch)
+                    {
+                        var id = (Int64Array)batch.Column("id");
+                        for (int i = 0; i < batch.Length; i++)
+                        {
+                            ids.Add(id.GetValue(i)!.Value);
+                            if (columns.Length > 1) Assert.Equal(Key(ids[^1]), ((Int64Array)batch.Column("k")).GetValue(i));
+                        }
+                    }
+                }
+                Assert.Equal(Ids().Where(id => Key(id) is { } key && values.Contains(key) != negated), ids);
+                Assert.Equal(entries, reader.FixedDictionaries > 0);
+            }
+        }
     }
 
     /// <summary>The share of a column's values from 1 to 100 that the tests of it leave: ranges meet, a list counts its values, what says nothing of either leaves all.</summary>

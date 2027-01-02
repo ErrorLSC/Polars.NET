@@ -33,14 +33,29 @@ internal sealed unsafe class FilterProgram
     public IReadOnlyList<FilterColumn> Columns { get; }
 
     /// <summary>
-    /// Whether column <paramref name="column"/> (strings, binaries or decimals) may come as a dictionary whose values are in
+    /// Whether column <paramref name="column"/> (strings, binaries, decimals, whole numbers or dates) may come as a dictionary whose values are in
     /// another layout of the same kind (plain offsets for views): only tests of its own values read it (each tested
-    /// once per entry), no expression and no predicate over several columns.
+    /// once per entry), no expression and no predicate over several columns. Of whole numbers and dates only where a list
+    /// of them is looked up: a comparison with one costs a row less than its entry does.
     /// </summary>
     public bool TakesDictionaries(int column)
     {
-        if ((uint)column >= (uint)Columns.Count || ValueType(Columns[column].Type) is not (Decimal64Type or Decimal128Type) and var type && !IsBytes(type)) return false;
-        return Plain(_root);
+        if ((uint)column >= (uint)Columns.Count) return false;
+        IArrowType type = ValueType(Columns[column].Type);
+        bool isWhole = type is Int32Type or Int64Type or Date32Type;
+        if (!isWhole && type is not (Decimal64Type or Decimal128Type) && !IsBytes(type)) return false;
+        return Plain(_root) && (!isWhole || LooksUp(_root));
+
+        bool LooksUp(Step step) => step switch
+        {
+            Leaf leaf => leaf.Column == column && leaf.Test.LooksUp,
+            All all => all.Operands.Any(LooksUp),
+            OfColumn tests => LooksUp(tests.All),
+            Any any => any.Operands.Any(LooksUp),
+            First first => first.Operands.Any(LooksUp),
+            Negate negate => LooksUp(negate.Operand),
+            _ => false,
+        };
 
         bool Plain(Step step) => step switch
         {

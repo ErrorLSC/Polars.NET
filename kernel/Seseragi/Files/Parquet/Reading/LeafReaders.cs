@@ -24,6 +24,8 @@ internal static class LeafReaders
     {
         ValueKind.Null => new NullLeafReader(pages, leaf, type, valueCount),
         ValueKind.Boolean => new BooleanLeafReader(pages, leaf, type, valueCount),
+        ValueKind.Int32 when type.Dictionary => new FixedDictionaryLeafReader<int, SameBits<int>>(pages, leaf, type, valueCount),
+        ValueKind.Int64 when type.Dictionary => new FixedDictionaryLeafReader<long, SameBits<long>>(pages, leaf, type, valueCount),
         ValueKind.Int32 when type.ArrowType is UInt32Type => new FixedLeafReader<uint, SameBits<uint>>(pages, leaf, type, valueCount),
         ValueKind.Int32 => new FixedLeafReader<int, SameBits<int>>(pages, leaf, type, valueCount),
         ValueKind.Int8 => new FixedLeafReader<sbyte, NarrowInt32<sbyte>>(pages, leaf, type, valueCount),
@@ -36,11 +38,11 @@ internal static class LeafReaders
         ValueKind.Double => new FixedLeafReader<double, SameBits<double>>(pages, leaf, type, valueCount),
         ValueKind.Float16 => new FixedLeafReader<Half, SameBits<Half>>(pages, leaf, type, valueCount),
         ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 when type.Dictionary => type.ArrowType is DictionaryType { ValueType: Decimal64Type }
-            ? new DecimalDictionaryLeafReader<long, IntegerDecimal64>(pages, leaf, type, valueCount)
-            : new DecimalDictionaryLeafReader<Int128, IntegerDecimal>(pages, leaf, type, valueCount),
+            ? new FixedDictionaryLeafReader<long, IntegerDecimal64>(pages, leaf, type, valueCount)
+            : new FixedDictionaryLeafReader<Int128, IntegerDecimal>(pages, leaf, type, valueCount),
         ValueKind.DecimalFromBytes when type.Dictionary => type.ArrowType is DictionaryType { ValueType: Decimal64Type }
-            ? new DecimalDictionaryLeafReader<long, FixedBytesDecimal64>(pages, leaf, type, valueCount)
-            : new DecimalDictionaryLeafReader<Int128, FixedBytesDecimal128>(pages, leaf, type, valueCount),
+            ? new FixedDictionaryLeafReader<long, FixedBytesDecimal64>(pages, leaf, type, valueCount)
+            : new FixedDictionaryLeafReader<Int128, FixedBytesDecimal128>(pages, leaf, type, valueCount),
         ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64 => type.ArrowType is Decimal64Type
             ? new FixedLeafReader<long, IntegerDecimal64>(pages, leaf, type, valueCount)
             : new FixedLeafReader<Int128, IntegerDecimal>(pages, leaf, type, valueCount),
@@ -728,10 +730,10 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
 }
 
 /// <summary>
-/// Decimals of a chunk with a small dictionary, output dictionary-encoded for a filter, which tests each entry once: a batch's dictionary is the
+/// Decimals, whole numbers or dates of a chunk with a small dictionary, output dictionary-encoded for a filter, which tests each entry once: a batch's dictionary is the
 /// chunk's whole, and behind it an entry per value of a page that is not dictionary-encoded.
 /// </summary>
-internal sealed class DecimalDictionaryLeafReader<T, TConvert>(PageReader pages, SchemaNode leaf, LeafType type, long valueCount)
+internal sealed class FixedDictionaryLeafReader<T, TConvert>(PageReader pages, SchemaNode leaf, LeafType type, long valueCount)
     : LeafReader(pages, leaf, type, valueCount) where T : unmanaged where TConvert : IValueConverter<T>
 {
     private readonly NativeDictionaryBuilder _builder = new((DictionaryType)type.ArrowType);
@@ -750,7 +752,7 @@ internal sealed class DecimalDictionaryLeafReader<T, TConvert>(PageReader pages,
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
     {
         int bytes = PlainBytes(valid, TConvert.Width(Type), values.Length - position);
-        TConvert.Convert(values.Slice(position, bytes), _builder.Decimals<T>().AppendSlots(valid), Type);
+        TConvert.Convert(values.Slice(position, bytes), _builder.Fixed<T>().AppendSlots(valid), Type);
         position += bytes;
         _own.Reserve(valid);
         Span<int> own = _own.AsSpan(0, valid);
@@ -768,7 +770,7 @@ internal sealed class DecimalDictionaryLeafReader<T, TConvert>(PageReader pages,
         if (_wholeAt < 0)
         {
             _wholeAt = _entries;
-            _dictionary!.Values.CopyTo(_builder.Decimals<T>().AppendSlots(DictionaryCount));
+            _dictionary!.Values.CopyTo(_builder.Fixed<T>().AppendSlots(DictionaryCount));
             _entries += DictionaryCount;
         }
         AppendIndices(mask, indices, _wholeAt);
@@ -783,6 +785,11 @@ internal sealed class DecimalDictionaryLeafReader<T, TConvert>(PageReader pages,
         }
         ReadOnlySpan<byte> present = MaskBytes(mask);
         Span<int> slots = _builder.AppendSlots(present);
+        if (at == 0)
+        {
+            MaskExpand.Scatter(indices, slots, mask);
+            return;
+        }
         for (int i = 0, j = 0; i < slots.Length; i++)
         {
             if (present[i] != 0) slots[i] = indices[j++] + at;
