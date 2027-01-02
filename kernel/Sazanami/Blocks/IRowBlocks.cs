@@ -6,6 +6,9 @@ internal interface IRowBlocks : IDisposable
     /// <summary>The rows.</summary>
     int Rows { get; }
 
+    /// <summary>The bytes that are given back once the rows are disposed, at least: of their numbers, as long strings may be held by others too. 0 where no one counted them.</summary>
+    long LeastBytes => 0;
+
     /// <summary>The first row behind <paramref name="start"/> that no block has together with it, where rows lie in several pieces; else any number behind them all.</summary>
     int EndOfPiece(int start) => int.MaxValue;
 

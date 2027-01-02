@@ -407,6 +407,8 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
     Where only a grouping reads the rows that does not go by their order, they are given as the last window has them (`WindowSink.OrderAsked`).
   * **Several ways to group the same rows** (`WaysSink`: GROUPING SETS, ROLLUP, CUBE; the distinct counts of all rows, each a grouping by the values counted): each way's rows are written by its own keys. Levels whose
     keys tell the partitions come with them, the others are put together until the end (`LevelsSpill`).
+  * **What a stage reads and no later one does** is given back once it has all its rows, before anything is made of them (`ResultStream.LeaveInputs`), and until then counts as room for that
+    (`QueryMemory.Leaving`): a build side does not lie beside the windows worked out behind its join.
   * **Rows kept as they are**, for several readers or to be numbered, are written and read as they lie (`KeptSpill`).
   * **Not written:** the values of one group that a median or a list keeps, the rows of one key of an as-of join, those of one partition that a frame without a start or an end holds (but for running totals), recursions. They are held, and past most of what the process may use the query fails and says which of these it was,
     before the system ends the process (`QueryMemory.End`). What writes rows to a file, or reads a lot of them back, may go a little beyond that: it is what makes room.

@@ -29,6 +29,17 @@ internal static class ArrowSizes
         return bytes;
     }
 
+    /// <summary>The bytes of the columns of a batch whose values are all of one width.</summary>
+    public static long NumberBytes(RecordBatch batch)
+    {
+        long bytes = 0;
+        for (int c = 0; c < batch.ColumnCount; c++)
+        {
+            if (batch.Column(c).Data is { DataType: FixedWidthType type, Length: var length }) bytes += (long)length * type.BitWidth / 8;
+        }
+        return bytes;
+    }
+
     /// <summary>
     /// The logical bytes of a batch's rows, about: as <see cref="LogicalBytes(RecordBatch)"/>, but the long values of a column of
     /// views are those of some rows spread over it (<see cref="SampledViews"/>, where it has more), times the rows between them (a

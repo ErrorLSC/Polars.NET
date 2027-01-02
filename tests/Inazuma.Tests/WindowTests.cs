@@ -710,4 +710,16 @@ public sealed class WindowTests
         // What a window reads is named alone.
         Assert.Contains("no_such_function", Assert.Single(Parts(Over(Agg(AggKind.Max, ScalarExpr.NewFunction(ScalarFunction.NewCustom("no_such_function"), ListModule.OfArray([Col("T")]), LogicalTypes.String)), []))));
     }
+
+    /// <summary>A column that a window goes by is kept as such, not with the columns it is made of.</summary>
+    [Fact]
+    public void AKeyThatIsAskedForToo_IsKeptOnce() => WithRows(new Random(1), [.. Enumerable.Range(0, 300).Select(static i => new Row(i % 7, i, null, null, null, null, null, null, null, null, null, null))], source =>
+    {
+        ScalarExpr key = Bin(BinaryOp.Add, Col("I"), Col("I"));
+        LogicalPlan plan = Project(Scan(), ("k", key), ("n", Over(AggregateTests.Agg(AggKind.Max, Col("L")), [key])), ("twice", Bin(BinaryOp.Add, key, Int(1))));
+        Assert.Equal(Enumerable.Range(0, 300).Select(static i => $"{i % 7 * 2} {299 - (299 - i % 7) % 7} {i % 7 * 2 + 1}"), Tables.Run(plan, source, new(Threads: 2, BlockRows: 64, MorselRows: 128)).Select(static r => $"{r[0]} {r[1]} {r[2]}"));
+        LogicalPlan alone = Project(Scan(), ("k", key), ("n", Over(AggregateTests.Agg(AggKind.Max, Col("L")), [key])));
+        Assert.Equal(2, GraphTests.StagesOf(alone).Select(static s => s.Sink).OfType<WindowSink>().Single().Inputs.Length);
+        return 0;
+    });
 }

@@ -237,6 +237,8 @@ internal sealed unsafe class JoinRows : IRowBlocks
 
     public int Rows => _rows.Rows;
 
+    public long LeastBytes => _rows.LeastBytes;
+
     private ColumnBlock Unheld(ColumnBlock block) => Unheld(block, _lasting);
 
     /// <summary>The same block with its long strings held by no one: who takes them copies them. Its table of buffers lies in <paramref name="lasting"/>.</summary>

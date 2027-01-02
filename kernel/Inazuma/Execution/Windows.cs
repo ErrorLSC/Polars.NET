@@ -756,6 +756,8 @@ internal sealed class WindowRows : IRowBlocks
 
     public int Rows => _kept.Rows;
 
+    public long LeastBytes => _kept.LeastBytes + _computed.Sum(static c => c?.LeastBytes ?? 0);
+
     /// <summary>Memory that lives as long as the rows.</summary>
     public BlockScratch Lasting { get; } = new();
 

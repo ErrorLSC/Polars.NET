@@ -14,6 +14,9 @@ internal abstract unsafe class WindowColumn : IDisposable
     /// <summary>The items of the lists of those rows, where that is known without making them; else 0.</summary>
     public virtual long Items(int start, int length) => 0;
 
+    /// <summary>The bytes of its own that it holds at least; 0 where no one counted them.</summary>
+    public virtual long LeastBytes => 0;
+
     public abstract void Dispose();
 }
 
@@ -30,6 +33,8 @@ internal sealed unsafe class ValuesColumn<T>(int rows, bool nullable, ulong* mas
     public bool AsBits { get; init; }
 
     public T* Values => _values.Pointer;
+
+    public override long LeastBytes => (long)rows * (sizeof(T) + (_valid is null ? 0 : 1));
 
     /// <summary>1 where a row has a value, else 0; null: every one has.</summary>
     public byte* Valid => _valid is null ? null : _valid.Pointer;

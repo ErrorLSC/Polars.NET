@@ -66,6 +66,21 @@ public sealed class SpillTests
         return 0;
     });
 
+    /// <summary>What a stage reads and no later one does is room for what is made of its rows at the end, but not for what is made before.</summary>
+    [Fact]
+    public void WhatGoesWithAStage_IsRoomForWhatIsMadeAtItsEnd()
+    {
+        const long Own = 1L << 49;
+        QueryMemory memory = QueryMemory.Of(new() { MemoryLimit = 2 * Own })!, leaving = memory.Leaving(2 * Own);
+        Assert.False(memory.IsFull(Own, 1, last: true));
+        Assert.True(memory.IsFull(Own, 3, last: true));
+        Assert.False(leaving.IsFull(Own, 3, last: true));
+        Assert.True(leaving.IsFull(Own, 3));
+        Assert.True(leaving.IsFull(Own, 5, last: true));
+        leaving.Left();
+        Assert.True(leaving.IsFull(Own, 3, last: true));
+    }
+
     /// <summary>Keys of two whole numbers are held as one in the tables of a run, but for those that meet a key without a place in it: some do here, and some of the groups are written.</summary>
     [Theory]
     [InlineData(0)]

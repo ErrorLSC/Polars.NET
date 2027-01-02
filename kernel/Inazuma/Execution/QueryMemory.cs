@@ -29,6 +29,16 @@ internal sealed class QueryMemory
     /// <summary>Where the files of every run go that names no place; null: <see cref="SpillFile.DefaultDirectory"/>.</summary>
     public static string? ProcessDirectory { get; set; }
 
+    private long _leaving; // what the stage at hand reads and no later one does: gone once it has all its rows
+
+    private QueryMemory(QueryMemory of, long leaving) => (_from, _leaving, End, Most, Directory, Watch) = (of._from, leaving, of.End, of.Most, of.Directory, of.Watch);
+
+    /// <summary>The same for a stage at whose end, before anything is made of the rows it holds, <paramref name="bytes"/> at least are given back that are held until then.</summary>
+    public QueryMemory Leaving(long bytes) => new(this, Math.Max(0, bytes));
+
+    /// <summary>They are given back: no more room is to come, for none of those that go on with this (what a stage makes of its rows at the end may be stages again).</summary>
+    public void Left() => Volatile.Write(ref _leaving, 0);
+
     private QueryMemory(EngineOptions options)
     {
         _from = options.SpillFrom;
@@ -68,13 +78,13 @@ internal sealed class QueryMemory
 
     /// <summary>
     /// Whether rows of <paramref name="own"/> bytes, held for one purpose, are to be written now: what is made of them at the end takes <paramref name="more"/> times as much beside them, and there is no
-    /// room for that. (Memory kept unused is given back first.)
+    /// room for that. (Memory kept unused is given back first.) Where that is <paramref name="last"/>, made once the stage has read all it reads, what is given back then (<see cref="Leaving"/>) is room for it.
     /// </summary>
-    public bool IsFull(long own, double more)
+    public bool IsFull(long own, double more, bool last = false)
     {
         if (_from > 0) return own >= _from;
         if (own < Most / RunShare) return false;
-        long needed = (long)(own * more);
+        long needed = Math.Max(0, (long)(own * more) - (last ? Volatile.Read(ref _leaving) : 0));
         if (Most - Held() >= needed) return false;
         if (NativeMemoryPool.RetainedBytes < Most / RunShare) return true;
         NativeMemoryPool.Trim();

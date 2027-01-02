@@ -56,6 +56,14 @@ internal sealed partial class PlanBinder
     private (Bound Rows, ScalarExpr?[] Expressions) Windowed(Bound rows, IReadOnlyList<ScalarExpr> expressions, string node)
     {
         ScalarExpr?[] left = [.. expressions];
+        // What is asked for and a window goes by as well is worked out before it, and kept once: not what it is made of beside it, to be worked out again behind.
+        foreach (ScalarExpr key in left.OfType<ScalarExpr>().SelectMany(KeysOf).Distinct().ToList())
+        {
+            if (key is ScalarExpr.Column or ScalarExpr.Literal || ReadsOtherRows(key) || !left.Any(key.Equals) || BindOrNone(rows, key, node) is not (>= 0 and var register)) continue;
+            string name = $"\0key {register}";
+            rows = rows with { Scope = new([.. rows.Scope.Columns, (name, register, (string?)null)]) };
+            for (int e = 0; e < left.Length; e++) left[e] = key.Equals(left[e]) ? ScalarExpr.NewColumn(name) : left[e];
+        }
         // The innermost ones first: those around them read their values in the next round.
         while (left.OfType<ScalarExpr>().Any(ReadsOtherRows))
         {
@@ -74,6 +82,11 @@ internal sealed partial class PlanBinder
         }
         return (rows, left);
     }
+
+    // What the windows of an expression are partitioned and ordered by.
+    private static IEnumerable<ScalarExpr> KeysOf(ScalarExpr e) => e is ScalarExpr.Window w
+        ? [.. w.partitionBy, .. w.orderBy.Select(static o => o.Expr), .. KeysOf(w.expr)]
+        : OfRow(e).SelectMany(KeysOf);
 
     // The expression with the functions that read no other such function's value as columns.
     private ScalarExpr Taken(ScalarExpr e, Around around, Bound rows, WindowRound round, string node)

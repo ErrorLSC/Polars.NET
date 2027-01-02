@@ -35,6 +35,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     private readonly ResultRows _result = new(schema, options, feeds);
     private int _stage;
     private StageRun? _run; // of the stage at hand
+    private QueryMemory? _memory; // its own
     private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
     private readonly int[] _readers = Counted(stages, static s => s.Reads); // to come, of each stage
     private readonly int[] _probers = Counted(stages, static s => s.Probes); // to come, of each stage's table
@@ -69,24 +70,23 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
                     _stage++; // as a run before left it
                     continue;
                 }
-                _run ??= new(SpilledJoin.Cut(_stages[_stage], _gathered), _gathered, _result, options, feeds && _stage == stages.Length - 1, _stage == stages.Length - 1 ? ahead : null);
+                if (_run is null) _memory = options.Memory?.Leaving(LeavingBytes());
+                _run ??= new(SpilledJoin.Cut(_stages[_stage], _gathered), _gathered, _result, options with { Memory = _memory }, feeds && _stage == stages.Length - 1, _stage == stages.Length - 1 ? ahead : null);
                 if (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false)) continue;
-                // The stage is at its end: what no later one reads goes, what it gathered is there for those that do.
-                if (_stage == stages.Length - 1) _finished = true;
+                // The stage has read all it reads: what no later one does goes, before what it gathered is put together, which may take as much memory again.
+                if (_stage == stages.Length - 1)
+                {
+                    _finished = true;
+                    CloseRun();
+                    LeaveInputs();
+                }
                 else
                 {
+                    LeaveInputs();
                     IRowBlocks rows = _run.Finish(cancellationToken);
                     _gathered[_stage] = new(rows, rows.Rows);
                     lasting?.Keep(_stage, _gathered[_stage]!);
-                }
-                CloseRun();
-                foreach (int probed in stages[_stage].Probes)
-                {
-                    if (--_probers[probed] == 0 && lasting?.IsKept(probed) != true) (_gathered[probed]?.Blocks as JoinRows)?.CloseTable();
-                }
-                foreach (int read in stages[_stage].Reads)
-                {
-                    if (--_readers[read] == 0) Release(read);
+                    CloseRun();
                 }
                 _stage++;
             }
@@ -118,6 +118,24 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
 
         // The rows before the one that failed, for an entry; null: none are left, nothing failed, or no one wants them.
         RecordBatch? Before() => feeds && _failure is { SourceException: not OperationCanceledException } ? _result.Take() : null;
+    }
+
+    // What goes with the stage at hand (LeaveInputs), where its rows are none of it.
+    private long LeavingBytes() => lasting is not null || stages[_stage].PassesKept ? 0
+        : stages[_stage].Reads.CountBy(static read => read).Where(read => _readers[read.Key] == read.Value).Sum(read => _gathered[read.Key]?.Blocks.LeastBytes ?? 0);
+
+    // What the stage at hand read or looked up, and no later one will.
+    private void LeaveInputs()
+    {
+        foreach (int probed in stages[_stage].Probes)
+        {
+            if (--_probers[probed] == 0 && lasting?.IsKept(probed) != true) (_gathered[probed]?.Blocks as JoinRows)?.CloseTable();
+        }
+        foreach (int read in stages[_stage].Reads)
+        {
+            if (--_readers[read] == 0) Release(read);
+        }
+        _memory?.Left();
     }
 
     private void CloseRun()

@@ -34,6 +34,8 @@ internal sealed unsafe class KeptPieces : IRowBlocks
 
     public int Rows { get; }
 
+    public long LeastBytes => _pieces.Sum(static p => p.LeastBytes);
+
     /// <summary>The rows of <paramref name="batches"/> (one at least; its own from now on, also where this fails), those of few rows put together by up to <paramref name="threads"/> threads.</summary>
     /// <param name="batches">The rows.</param>
     /// <param name="at">Where each column lies in them; -1: it is not read.</param>

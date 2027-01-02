@@ -116,7 +116,7 @@ internal abstract class RowGathering(KeptColumn[] inputs, long pieceRows = long.
     private void Look()
     {
         if (memory is null || Rows.Bytes < _look && !Asks(Rows) && Rows.Count < Rows.MostRows / 2) return;
-        if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || Asks(Rows) || memory.IsFull(Rows.Bytes, more)))
+        if (Rows.Bytes > 0 && (Rows.Bytes >= _mostBytes || Rows.Count >= Rows.MostRows / 2 || Asks(Rows) || memory.IsFull(Rows.Bytes, more, last: true)))
         {
             using (NativeMemoryLedger.Limit(memory.EndOfLots)) Write();
         }
@@ -174,6 +174,8 @@ internal sealed class KeptRows : IRowBlocks
     }
 
     public int Rows => _batch.Length;
+
+    public long LeastBytes => ArrowSizes.NumberBytes(_batch);
 
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _blocks.Block(_at[column], start, length, scratch);
 
