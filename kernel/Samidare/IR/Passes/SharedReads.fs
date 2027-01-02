@@ -367,3 +367,78 @@ module internal SharedReads =
                             read.[slot] <- LogicalPlan.Shared(id, kept)
                             read.[slot]
                     | _ -> LogicalPlanOps.mapInputs rewrite node)
+
+    /// The plan with joins read by each of their readers that were to be computed once and kept, where these only read a large table and join small ones and their rows
+    /// take more than a query is to hold of what is read again for little: each reader's rows then go on as they come, and its scan is told the keys of its own joins. (TPC-DS Q23
+    /// counts the sales of four years and adds them up by customer: 770 MB of them kept, over SF10.)
+    let apart (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
+        let bodies = Dictionary<int, LogicalPlan>()
+        plan
+        |> LogicalPlanOps.sharedOnce (fun visit node ->
+            match node with
+            | LogicalPlan.Shared(id, body) -> bodies.[id] <- body
+            | _ -> ()
+            LogicalPlanOps.getInputs node |> List.iter visit)
+        if bodies.Values |> Seq.forall (CommonSubplanSharing.isWorthSharing >> not) then
+            plan
+        else
+            let estimates = JoinReordering.sourceEstimates sources
+            let rows (plan: LogicalPlan) = fst (JoinReordering.estimate estimates plan)
+            /// The columns that all readers of a shared subplan want of it.
+            let wanted = Dictionary<int, Set<string>>()
+            let rec ask (asked: Asked) (node: LogicalPlan) =
+                Depth.check ()
+                match node with
+                | LogicalPlan.Shared(id, body) ->
+                    let known = match wanted.TryGetValue id with | true, known -> known | _ -> Set.empty
+                    let all = known + asked.Columns
+                    // (Again where a later reader wants more: a set of columns only grows.)
+                    if not (wanted.ContainsKey id) || all.Count > known.Count then
+                        wanted.[id] <- all
+                        ask (fromAll all) body
+                | _ -> for beneath, asked in ofInputs rows asked node do ask asked beneath
+            ask (fromAll (columnsOf plan)) plan
+
+            let bytes (columns: Set<string>) (plan: LogicalPlan) =
+                let width =
+                    (SchemaInference.inferPlanSchema plan).Fields
+                    |> List.sumBy (fun f ->
+                        if not (columns.Contains f.Name) then 0.0
+                        else match f.DataType with LogicalType.Arrow(:? Apache.Arrow.Types.FixedWidthType as fixed') when fixed'.BitWidth <= 64 -> 8.0 | _ -> 16.0)
+                rows plan * width
+            let isOfRowAlone (e: ScalarExpr) = RepeatedSubplans.isRepeatable e && not (ScalarExprOps.dependsOnOtherRows e || ScalarExprOps.aggregatesRows e || ScalarExprOps.containsCallback e)
+            /// Whether a plan costs each reader little: it goes through the rows of a table, and looks them up in small ones.
+            let rec isReadForLittle (asked: Asked) (node: LogicalPlan) =
+                match node with
+                | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
+                    match sources.[slot] with
+                    | SourceBinding.Table(:? ISourceDecoding as table) -> table.RowCost = 0.0
+                    | _ -> false
+                // (Small ones are held for all their readers, as they were.)
+                | LogicalPlan.Shared _ -> bytes asked.Columns node <= heldFreely
+                | LogicalPlan.Filter _
+                | LogicalPlan.Project _ when LogicalPlanOps.expressionsOf node |> List.forall isOfRowAlone ->
+                    ofInputs rows asked node |> List.forall (fun (input, asked) -> isReadForLittle asked input)
+                | LogicalPlan.Join(_, _, _, _, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) when LogicalPlanOps.expressionsOf node |> List.forall isOfRowAlone ->
+                    let sides = ofInputs rows asked node
+                    sides |> List.forall (fun (side, asked) -> isReadForLittle asked side)
+                    && (sides |> List.filter (fun (side, asked) -> bytes asked.Columns side > heldFreely)).Length <= 1
+                | _ -> false
+            let isReadByEach =
+                bodies
+                |> Seq.filter (fun (KeyValue(id, body)) ->
+                    let columns = wanted.[id]
+                    CommonSubplanSharing.isWorthSharing body
+                    && JoinReordering.knowsRows sources body
+                    && bytes columns body > mostBytes
+                    && isReadForLittle (fromAll columns) body)
+                |> Seq.map _.Key
+                |> Set.ofSeq
+            if isReadByEach.IsEmpty then
+                plan
+            else
+                plan
+                |> LogicalPlanOps.sharedOnce (fun rewrite node ->
+                    match node with
+                    | LogicalPlan.Shared(id, body) when isReadByEach.Contains id -> rewrite body
+                    | _ -> LogicalPlanOps.mapInputs rewrite node)

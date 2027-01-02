@@ -52,6 +52,7 @@ its plan (`Explain()`), for people to read: what binding found of its tables (`B
 * **A subplan read more than once** (`Shared`) is computed once: by the aggregation or sort it ends in, or by a stage that
   keeps its rows (`KeepSink`). Its readers then see the same rows in the same order, which numbers given to them rely on.
   What a query's text repeats is found once the plan is optimized (Samidare's `RepeatedSubplans`): subplans that are the same but for their columns' names. Groupings of the same rows by the same keys, and aggregates of all of the same rows, are made one that computes what each of them asks for.
+  Not kept are the rows of a large table joined with small ones, where they would take more than 256 MB: each reader reads and joins them itself (`SharedReads.apart`).
 * **A table a query names several times** is read once, its rows kept for all, where the optimizer reckons that to cost less than
   reading it for each (`SharedReads` in Samidare): dimensions mostly, and facts
   that every reader joins with a filtered dimension by the same column, of which the rows with a key of one of these are kept. What a read costs by itself, as of a text file that is gone

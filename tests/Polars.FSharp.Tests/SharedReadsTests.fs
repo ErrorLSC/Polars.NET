@@ -154,3 +154,26 @@ module SharedReadsTests =
         let totals = LogicalPlan.Project(sales, [ "day", col "day"; "t", total ])
         let plan = union (select [ "t" ] (join totals (filter (eq "year" 2001L) calendar) "day" "d")) (ofYear 2001L [ "w" ])
         Assert.DoesNotContain(sharedOf costly plan, fun body -> match body with LogicalPlan.Join _ -> true | _ -> false)
+
+    /// Joins computed once for two readers, which want columns of theirs: whether each then computes them itself.
+    [<Fact>]
+    let ``A large table joined with small ones is not kept for its readers`` () =
+        let isApart rows rowCost body a b =
+            let sources = tables 1L |> Array.mapi (fun i other -> if i = 1 then SourceBinding.Table(File(Some rows, facts, [], rowCost)) else other)
+            let once = LogicalPlan.Shared(1, body)
+            let plan = union (select [ a ] once) (select [ b ] once)
+            let apart = SharedReads.apart sources plan
+            if apart = union (select [ a ] body) (select [ b ] body) then true
+            else
+                Assert.Same(plan, apart)
+                false
+        let ofDays = join sales calendar "day" "d"
+        Assert.True(isApart 100_000_000L 0.0 ofDays "v" "v")
+        Assert.False(isApart 10_000_000L 0.0 ofDays "v" "v")
+        // What counts are the columns that any of them wants.
+        Assert.False(isApart 20_000_000L 0.0 ofDays "v" "v")
+        Assert.True(isApart 20_000_000L 0.0 ofDays "v" "w")
+        // Each read costs, the other side is large too, the rows are grouped.
+        Assert.False(isApart 100_000_000L 2.0 ofDays "v" "v")
+        Assert.False(isApart 100_000_000L 0.0 (join sales (LogicalPlan.Rename(sales, [ "who"; "day"; "v"; "w" ], [ "who2"; "day2"; "v2"; "w2" ])) "who" "who2") "v" "v")
+        Assert.False(isApart 100_000_000L 0.0 (LogicalPlan.GroupBy(ofDays, [ col "who"; col "v" ], [], None, false)) "v" "v")

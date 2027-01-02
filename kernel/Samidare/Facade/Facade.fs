@@ -126,7 +126,8 @@ module internal QueryPlans =
                 let once = optimized |> sharedReads false |> repeated
                 // Plans that are the same joins and all come before the table they read: of what these leave there are fewer rows to keep than of what the keys of one join leave.
                 let byKeys = sharedReads true once
-                if obj.ReferenceEquals(byKeys, once) then once else repeated byKeys
+                let once = if obj.ReferenceEquals(byKeys, once) then once else repeated byKeys
+                OptimizerProbe.watched "SharedApart" (SharedReads.apart sources) once
         struct (OptimizerProbe.tellCompleted sources optimized, Array.ofList inOrder)
 
     /// `optimizeWith`, the plan's rows in their order.
