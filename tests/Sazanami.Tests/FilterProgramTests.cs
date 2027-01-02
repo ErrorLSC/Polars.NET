@@ -11,7 +11,7 @@ namespace Sazanami.Tests;
 /// <summary><see cref="FilterProgram"/> against a model: the IR's semantics evaluated row by row on model values.</summary>
 public class FilterProgramTests
 {
-    private static readonly int[] Lengths = [0, 1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 1000, 4099, 65536];
+    private static readonly int[] Lengths = [0, 1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 1000, 8200, 65536];
 
     // ---------------------------------------------------------------------------------------------------------------
     // The model

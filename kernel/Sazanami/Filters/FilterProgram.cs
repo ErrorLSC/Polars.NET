@@ -119,9 +119,28 @@ internal sealed unsafe class FilterProgram
         if (selected.Length < words) throw new ArgumentException($"The mask holds fewer than {length} bits.", nameof(selected));
         using var arrow = new ArrowBlocks();
         using var scratch = new BlockScratch();
-        Outcomes(arrow.OpenAll(columns, length, scratch), length, scratch, selected[..words], scratch.RentMask(length));
+        if (length <= RowsAtOnce)
+        {
+            Outcomes(arrow.OpenAll(columns, length, scratch), length, scratch, selected[..words], scratch.RentMask(length));
+            return Masks.Count(selected[..words]);
+        }
+        arrow.Open(columns);
+        using State state = new();
+        Span<ColumnBlock> blocks = stackalloc ColumnBlock[columns.Length];
+        for (int start = 0; start < length; start += RowsAtOnce)
+        {
+            int some = Math.Min(RowsAtOnce, length - start);
+            scratch.Reset();
+            for (int c = 0; c < blocks.Length; c++) blocks[c] = arrow.Block(c, start, some, scratch);
+            Outcomes(blocks, some, scratch, selected.Slice(start >> 6, Masks.Words(some)), scratch.RentMask(some), state);
+        }
         return Masks.Count(selected[..words]);
     }
+
+    /// <summary>
+    /// The rows of a batch tested at a time (whole mask words): a batch's values are more than a core's caches hold, and each test of a column would read them from memory anew.
+    /// </summary>
+    private const int RowsAtOnce = 8192;
 
     /// <summary>
     /// Evaluates the program on <paramref name="length"/> rows given as blocks (one per column, whose storage must be the
