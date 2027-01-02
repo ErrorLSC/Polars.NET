@@ -209,13 +209,16 @@ if (args[1] is "tpch" or "sql")
     IBatchSource Opened(string f)
     {
         string name = Path.GetFileNameWithoutExtension(f);
+        // Text has no types: those of the Parquet file it was written from, so that every query means the same over it.
+        Schema typed = null;
+        if (format is "csv" or "json") { using ParquetFile from = ParquetFile.Open(Path.ChangeExtension(f, "parquet")); typed = from.Schema; }
         return format switch
         {
             "orc" => Kaminari.Inazuma.Files.ReaderBatchSource.Of(name, Kaminari.Seseragi.Files.Orc.OrcDataset.Open(f)),
             "ipc" => Kaminari.Inazuma.Files.ReaderBatchSource.Of(name, Kaminari.Seseragi.Files.Ipc.IpcDataset.Open(f)),
             "avro" => Kaminari.Inazuma.Files.ReaderBatchSource.Of(name, Kaminari.Seseragi.Files.Avro.AvroDataset.Open(f)),
-            "csv" => Kaminari.Inazuma.Files.ReaderBatchSource.Of(name, Kaminari.Seseragi.Files.Csv.CsvDataset.Open(f)),
-            "json" => Kaminari.Inazuma.Files.ReaderBatchSource.Of(name, Kaminari.Seseragi.Files.Json.JsonDataset.Open(f)),
+            "csv" => Kaminari.Inazuma.Files.ReaderBatchSource.Of(name, Kaminari.Seseragi.Files.Csv.CsvDataset.Open(f, new() { Schema = typed })),
+            "json" => Kaminari.Inazuma.Files.ReaderBatchSource.Of(name, Kaminari.Seseragi.Files.Json.JsonDataset.Open(f, new() { Schema = typed })),
             "parquet" => Kaminari.Inazuma.Files.ParquetBatchSource.Open(f),
             _ => throw new ArgumentException($"FORMAT={format}: orc, ipc, avro, csv, json or parquet."),
         };

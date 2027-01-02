@@ -51,7 +51,7 @@
 #                                  ANEW=1 (with FILES=1; time sql too): not run, but planned over files opened anew, the footers and samples of the
 #                                  optimizer with it; with plan: the plans, to compare
 #                                  FORMAT=orc|ipc|avro|csv|json (time sql too; ORC=1: orc): the folder's files of that format instead, always from the
-#                                  files; all but ORC's are written beside the Parquet files on the first run
+#                                  files; all but ORC's are written beside the Parquet files on the first run (csv, json: read in the types of those)
 #   run.sh time sql [text]         the queries of the file QUERIES, one a line (those that contain [text]), over the Parquet files of the folder TABLES, each a
 #                                  table of its name, held in memory (FILES=1: from the files), in the order its file says (ORDER=<columns>: in that of those it has); NONULL=1: its columns without a null declared so; MERGE=0: no join merges its sides; AHEAD, ABYTES: EngineOptions.MergeAhead and AheadBytes; T, SECS and plan as for tpch; ALLOC=1 (tpch too):
 #                                  what a run allocates on the managed heap; MEMLIMIT=<MiB>, SPILLDIR: what the process may hold before rows go to files, and where
