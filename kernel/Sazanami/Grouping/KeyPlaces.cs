@@ -20,14 +20,14 @@ internal sealed unsafe class KeyPlaces : IDisposable
     /// <param name="keys">The number of each group, as the bits of its type.</param>
     /// <param name="isNull">Which of them is null (not 0): it has no place.</param>
     /// <param name="most">As many places as there may be.</param>
-    public void Lay(ReadOnlySpan<UInt128> keys, ReadOnlySpan<byte> isNull, int most)
+    public void Lay<T>(ReadOnlySpan<T> keys, ReadOnlySpan<byte> isNull, int most) where T : unmanaged, IBinaryInteger<T>
     {
         ulong least = ulong.MaxValue, greatest = 0;
         for (int g = 0; g < keys.Length; g++)
         {
             if (isNull[g] != 0) continue;
-            least = Math.Min(least, (ulong)keys[g]);
-            greatest = Math.Max(greatest, (ulong)keys[g]);
+            ulong key = ulong.CreateTruncating(keys[g]);
+            (least, greatest) = (Math.Min(least, key), Math.Max(greatest, key));
         }
         _range = 0;
         if (least > greatest || greatest - least >= (ulong)most) return;
@@ -36,7 +36,7 @@ internal sealed unsafe class KeyPlaces : IDisposable
         _places.AsSpan(0, (int)_range + 1).Clear();
         for (int g = 0; g < keys.Length; g++)
         {
-            if (isNull[g] == 0) Add((ulong)keys[g], g);
+            if (isNull[g] == 0) Add(ulong.CreateTruncating(keys[g]), g);
         }
     }
 

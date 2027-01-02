@@ -43,7 +43,8 @@ internal sealed partial class KeyGroups : IDisposable
     private readonly NativeArray<ulong> _slots = new(); // in each the upper half of a key's hash above its group + 1; 0 when empty
     private int _slotCount;
     private readonly NativeArray<ulong> _groupHashes = new();
-    private readonly NativeArray<int> _localOf = new(); // per global group: its batch group + 1 in the batch being grouped, else 0
+    private readonly NativeArray<int> _localOf = new(); // of keys given as arrays, per global group: its batch group + 1 in the batch being grouped, else 0
+    private int _locals; // for so many groups
     private readonly NativeArray<ulong> _hashes = new();
     private readonly NativeArray<ulong> _leads = new(); // of each row, where some columns tell the partition (Lead): its bits
     private bool _led; // whether they are there
@@ -107,6 +108,7 @@ internal sealed partial class KeyGroups : IDisposable
             // The table and the groups' batch groups held in locals: the loop runs per row, and these
             // only change when a key is added (then read again).
             Span<ulong> slots = _slots.AsSpan(0, _slotCount);
+            Locals();
             Span<int> localOf = _localOf.Span;
             for (int row = 0; row < rows; row++)
             {
@@ -119,6 +121,7 @@ internal sealed partial class KeyGroups : IDisposable
                     {
                         group = Add(hash, row, slot);
                         slots = _slots.AsSpan(0, _slotCount);
+                        Locals();
                         localOf = _localOf.Span;
                         break;
                     }
@@ -146,6 +149,15 @@ internal sealed partial class KeyGroups : IDisposable
             _pins.Clear();
             System.Array.Clear(_batch);
         }
+    }
+
+    // A place for each group there is by now.
+    private void Locals()
+    {
+        if (Count <= _locals) return;
+        _localOf.Grow(Count, _locals);
+        _localOf.AsSpan(_locals, Count - _locals).Clear();
+        _locals = Count;
     }
 
     /// <summary>
@@ -382,8 +394,6 @@ internal sealed partial class KeyGroups : IDisposable
         int group = Count;
         _groupHashes.Grow(group + 1, group);
         _groupHashes.At(group) = hash;
-        _localOf.Grow(group + 1, group);
-        _localOf.At(group) = 0;
         if (_places is { } places) _stored[0].Place(places, group);
         _slots.At(slot) = Slot(hash, group);
         Count++;

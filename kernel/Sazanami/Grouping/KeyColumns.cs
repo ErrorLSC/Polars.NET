@@ -280,12 +280,18 @@ internal unsafe struct BatchKey
 
 /// <summary>
 /// The keys of one column of every group seen, in native memory, by group id: each as its image (see
-/// <see cref="KeyImage"/>), byte strings also by their bytes.
+/// <see cref="KeyImage"/>), byte strings also by their bytes. An image takes 4 bytes of a value of 32 bits or fewer, 8 of one of 64, and 16 else: a grouping of millions of groups
+/// holds one for each, and its lookups touch them.
 /// </summary>
 internal sealed class StoredKeys : IDisposable
 {
     private readonly NativeArray<byte> _nulls = new();
-    private readonly NativeArray<UInt128> _images = new();
+    // The images, in the one of these that is as wide as the kind's values (_width).
+    private readonly NativeArray<uint> _images4 = new();
+    private readonly NativeArray<ulong> _images8 = new();
+    private readonly NativeArray<UInt128> _images16 = new();
+    private int _width;
+    private int _room; // for as many keys, asked for before it is known how wide they are
     private readonly NativeArray<int> _offsets = new(); // _offsets[g].._offsets[g + 1]: group g's bytes
     private readonly NativeArray<byte> _arena = new();
     private int _arenaLength;
@@ -300,6 +306,13 @@ internal sealed class StoredKeys : IDisposable
     {
         Kind = kind;
         Family = family;
+        _width = kind switch
+        {
+            KeyKind.Fixed64 or KeyKind.Float64 => 8,
+            KeyKind.Fixed128 or KeyKind.Bytes or KeyKind.Nested => 16,
+            _ => 4,
+        };
+        if (_room > 0) Reserve(_room);
         _arenaLength = 0;
         _offsets.Reserve(1);
         _offsets[0] = 0;
@@ -329,19 +342,51 @@ internal sealed class StoredKeys : IDisposable
     }
 
     /// <summary>Lays out <paramref name="places"/>, <paramref name="most"/> at most, for the keys of the first <paramref name="groups"/> groups, whole numbers.</summary>
-    public void Place(KeyPlaces places, int groups, int most) => places.Lay(_images.AsSpan(0, groups), _nulls.AsSpan(0, groups), most);
+    public void Place(KeyPlaces places, int groups, int most)
+    {
+        if (_width == 4) places.Lay<uint>(_images4.AsSpan(0, groups), _nulls.AsSpan(0, groups), most);
+        else places.Lay<ulong>(_images8.AsSpan(0, groups), _nulls.AsSpan(0, groups), most);
+    }
 
     /// <summary>The key of a new group to its place.</summary>
     public void Place(KeyPlaces places, int group)
     {
-        if (_nulls.At(group) == 0) places.Add((ulong)_images.At(group), group);
+        if (_nulls.At(group) == 0) places.Add((ulong)Image(group), group);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private UInt128 Image(int group) => _width switch
+    {
+        4 => _images4.At(group),
+        8 => _images8.At(group),
+        _ => _images16.At(group),
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AppendImage(int group, UInt128 image)
+    {
+        switch (_width)
+        {
+            case 4:
+                _images4.Grow(group + 1, group);
+                _images4.At(group) = (uint)image;
+                break;
+            case 8:
+                _images8.Grow(group + 1, group);
+                _images8.At(group) = (ulong)image;
+                break;
+            default:
+                _images16.Grow(group + 1, group);
+                _images16.At(group) = image;
+                break;
+        }
     }
 
     /// <summary>Whether the keys are held by their bytes: strings, binaries, and what lists, maps and structs are written as.</summary>
     private bool HasBytes => Kind is KeyKind.Bytes or KeyKind.Nested;
 
     /// <summary>Stores group <paramref name="group"/>'s key: that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
-    public void Append(int group, StoredKeys other, int from) => Append(group, other._nulls.At(from) != 0, other._images.At(from), other.BytesOf(from));
+    public void Append(int group, StoredKeys other, int from) => Append(group, other._nulls.At(from) != 0, other.Image(from), other.BytesOf(from));
 
     // The bytes of a group's key; none but for byte strings.
     private ReadOnlySpan<byte> BytesOf(int group) => !HasBytes ? default : _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group));
@@ -352,8 +397,7 @@ internal sealed class StoredKeys : IDisposable
         _nulls.Grow(group + 1, group);
         _nulls.At(group) = isNull ? (byte)1 : (byte)0;
         _anyNull |= isNull;
-        _images.Grow(group + 1, group);
-        _images.At(group) = image;
+        AppendImage(group, image);
         if (HasBytes) Keep(group, bytes);
     }
 
@@ -383,18 +427,28 @@ internal sealed class StoredKeys : IDisposable
     /// </summary>
     public void Append<TReader>(int group, in BatchKey key, ReadOnlySpan<int> rows) where TReader : struct, IKeyReader
     {
+        switch (_width)
+        {
+            case 4: Append<TReader, uint>(_images4, group, in key, rows); break;
+            case 8: Append<TReader, ulong>(_images8, group, in key, rows); break;
+            default: Append<TReader, UInt128>(_images16, group, in key, rows); break;
+        }
+    }
+
+    private void Append<TReader, T>(NativeArray<T> stored, int group, in BatchKey key, ReadOnlySpan<int> rows) where TReader : struct, IKeyReader where T : unmanaged, IBinaryInteger<T>
+    {
         int end = group + rows.Length;
         _nulls.Grow(end, group);
-        _images.Grow(end, group);
+        stored.Grow(end, group);
         Span<byte> nulls = _nulls.AsSpan(group, rows.Length);
-        Span<UInt128> images = _images.AsSpan(group, rows.Length);
+        Span<T> images = stored.AsSpan(group, rows.Length);
         if (Kind == KeyKind.Nested)
         {
             for (int i = 0; i < rows.Length; i++)
             {
                 int at = key.Resolve(rows[i]);
                 nulls[i] = at < 0 ? (byte)1 : (byte)0;
-                images[i] = at < 0 ? default : NestedReader.Read(in key, at, out _);
+                images[i] = at < 0 ? default : T.CreateTruncating(NestedReader.Read(in key, at, out _));
                 Keep(group + i, default);
                 if (at >= 0) Kept(group + i, NestedKeys.Encode(key.Block, at, _arena, _arenaLength));
             }
@@ -407,7 +461,7 @@ internal sealed class StoredKeys : IDisposable
                 int at = key.Resolve(rows[i]);
                 ReadOnlySpan<byte> bytes = at < 0 ? default : key.Bytes(at);
                 nulls[i] = at < 0 ? (byte)1 : (byte)0;
-                images[i] = at < 0 ? default : KeyImage.Of(bytes);
+                images[i] = at < 0 ? default : T.CreateTruncating(KeyImage.Of(bytes));
                 Keep(group + i, bytes);
             }
             return;
@@ -421,14 +475,14 @@ internal sealed class StoredKeys : IDisposable
         if (key.Plain)
         {
             nulls.Clear();
-            for (int i = 0; i < rows.Length; i++) images[i] = TReader.Read(in key, rows[i], out _);
+            for (int i = 0; i < rows.Length; i++) images[i] = T.CreateTruncating(TReader.Read(in key, rows[i], out _));
             return;
         }
         for (int i = 0; i < rows.Length; i++)
         {
             int at = key.Resolve(rows[i]);
             nulls[i] = at < 0 ? (byte)1 : (byte)0;
-            images[i] = at < 0 ? default : TReader.Read(in key, at, out _);
+            images[i] = at < 0 ? default : T.CreateTruncating(TReader.Read(in key, at, out _));
         }
     }
 
@@ -441,7 +495,7 @@ internal sealed class StoredKeys : IDisposable
     {
         bool isNull = _anyNull && _nulls.At(group) != 0;
         if (at < 0 || isNull) return at < 0 && isNull;
-        if (_images.At(group) != image) return false;
+        if (Image(group) != image) return false;
         if (Kind == KeyKind.Nested) return NestedKeys.Matches(BytesOf(group), key.Block, at);
         if (Kind != KeyKind.Bytes || KeyImage.Whole(image)) return true;
         return BytesOf(group).SequenceEqual(key.Bytes(at));
@@ -453,8 +507,12 @@ internal sealed class StoredKeys : IDisposable
     /// </summary>
     public unsafe void Match(int* groups, in BatchKey key, int* at, UInt128* images, byte* same, int rows)
     {
-        UInt128* stored = _images.Pointer;
-        for (int row = 0; row < rows; row++) same[row] &= Unsafe.BitCast<bool, byte>(stored[groups[row]] == images[row]);
+        switch (_width)
+        {
+            case 4: Same(_images4.Pointer, groups, images, same, rows); break;
+            case 8: Same(_images8.Pointer, groups, images, same, rows); break;
+            default: Same(_images16.Pointer, groups, images, same, rows); break;
+        }
         if (_anyNull || !key.Plain || key.Kind == KeyKind.Null)
         {
             byte* nulls = _nulls.Pointer;
@@ -467,13 +525,19 @@ internal sealed class StoredKeys : IDisposable
         }
     }
 
+    // (The image of a value of fewer bits than it has is that value.)
+    private static unsafe void Same<T>(T* stored, int* groups, UInt128* images, byte* same, int rows) where T : unmanaged, IBinaryInteger<T>
+    {
+        for (int row = 0; row < rows; row++) same[row] &= Unsafe.BitCast<bool, byte>(stored[groups[row]] == *(T*)(images + row));
+    }
+
     /// <summary>Whether group <paramref name="group"/>'s key is that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
     public bool Matches(int group, StoredKeys other, int from)
     {
         bool isNull = _nulls.At(group) != 0;
         if (isNull || other._nulls.At(from) != 0) return isNull && other._nulls.At(from) != 0;
-        UInt128 image = _images.At(group);
-        return image == other._images.At(from) && (!HasBytes || KeyImage.Whole(image) || BytesOf(group).SequenceEqual(other.BytesOf(from)));
+        UInt128 image = Image(group);
+        return image == other.Image(from) && (!HasBytes || KeyImage.Whole(image) || BytesOf(group).SequenceEqual(other.BytesOf(from)));
     }
 
     /// <summary>
@@ -484,7 +548,17 @@ internal sealed class StoredKeys : IDisposable
     public unsafe ColumnBlock Read(int first, int count, StorageType storage, BlockScratch scratch)
     {
         if (storage == StorageType.Null) return ColumnBlock.Nulls(count);
-        ReadOnlySpan<UInt128> images = _images.AsSpan(first, count);
+        return _width switch
+        {
+            4 => Read(_images4.Pointer + first, first, count, storage, scratch),
+            8 => Read(_images8.Pointer + first, first, count, storage, scratch),
+            _ => Read(_images16.Pointer + first, first, count, storage, scratch),
+        };
+    }
+
+    private unsafe ColumnBlock Read<TImage>(TImage* stored, int first, int count, StorageType storage, BlockScratch scratch) where TImage : unmanaged, IBinaryInteger<TImage>
+    {
+        ReadOnlySpan<TImage> images = new(stored, count);
         ReadOnlySpan<byte> nulls = _nulls.AsSpan(first, count);
         if (Kind == KeyKind.Nested) return NestedKeys.Decode(_arena.AsSpan(0, _arenaLength), _offsets.AsSpan(first, count + 1), nulls, Family!, scratch);
         ColumnBlock keys = ColumnBlock.Flat(storage, null, null, count);
@@ -497,7 +571,7 @@ internal sealed class StoredKeys : IDisposable
         {
             case StorageType.Bit:
                 keys.Values = scratch.RentPointer<ulong>(Masks.Words(count));
-                Fill(new(keys.Values, Masks.Words(count)), images, static image => image != 0);
+                Fill(new(keys.Values, Masks.Words(count)), images, static image => image != TImage.Zero);
                 break;
             case StorageType.Views:
             {
@@ -505,7 +579,8 @@ internal sealed class StoredKeys : IDisposable
                 for (int i = 0; i < count; i++)
                 {
                     // An image is an inline view; a longer string's first 8 bytes are those of its view.
-                    views[i] = KeyImage.Whole(images[i]) ? images[i] : new UInt128((ulong)(uint)_offsets.At(first + i) << 32, (ulong)images[i]);
+                    UInt128 image = _images16.At(first + i);
+                    views[i] = KeyImage.Whole(image) ? image : new UInt128((ulong)(uint)_offsets.At(first + i) << 32, (ulong)image);
                 }
                 keys.Values = views;
                 keys.Buffers = scratch.RentPointer<BytesBuffer>(1);
@@ -526,10 +601,11 @@ internal sealed class StoredKeys : IDisposable
         }
         return keys;
 
-        static T* Narrow<T>(ReadOnlySpan<UInt128> images, BlockScratch scratch) where T : unmanaged, INumberBase<T>
+        static T* Narrow<T>(ReadOnlySpan<TImage> images, BlockScratch scratch) where T : unmanaged, INumberBase<T>
         {
             T* values = scratch.RentPointer<T>(images.Length);
-            for (int i = 0; i < images.Length; i++) values[i] = T.CreateTruncating(images[i]);
+            if (typeof(T) == typeof(TImage)) MemoryMarshal.Cast<TImage, T>(images).CopyTo(new(values, images.Length));
+            else for (int i = 0; i < images.Length; i++) values[i] = T.CreateTruncating(images[i]);
             return values;
         }
 
@@ -560,7 +636,12 @@ internal sealed class StoredKeys : IDisposable
             starts.AsSpan(0, order.Length + 1).CopyTo(_offsets.Span);
         }
         _nulls.Reorder(order);
-        _images.Reorder(order);
+        switch (_width)
+        {
+            case 4: _images4.Reorder(order); break;
+            case 8: _images8.Reorder(order); break;
+            default: _images16.Reorder(order); break;
+        }
     }
 
     /// <summary>Makes room for <paramref name="groups"/> keys of the kind of <paramref name="like"/>, <paramref name="bytes"/> bytes in all, to be put there (<see cref="Put"/>).</summary>
@@ -568,8 +649,7 @@ internal sealed class StoredKeys : IDisposable
     {
         if (bytes > System.Array.MaxLength) throw new NotSupportedException($"The distinct {like.Family!.Name} keys to group by take more than 2 GB together.");
         Start(like.Kind, like.Family!);
-        _nulls.Reserve(Math.Max(1, groups));
-        _images.Reserve(Math.Max(1, groups));
+        Reserve(groups);
         _offsets.Reserve(groups + 1);
         _arena.Reserve(Math.Max(1, (int)bytes));
         _arenaLength = (int)bytes;
@@ -580,7 +660,14 @@ internal sealed class StoredKeys : IDisposable
     public void Reserve(int groups)
     {
         _nulls.Reserve(Math.Max(1, groups));
-        _images.Reserve(Math.Max(1, groups));
+        _room = Family is null ? groups : 0;
+        if (_room > 0) return;
+        switch (_width)
+        {
+            case 4: _images4.Reserve(Math.Max(1, groups)); break;
+            case 8: _images8.Reserve(Math.Max(1, groups)); break;
+            default: _images16.Reserve(Math.Max(1, groups)); break;
+        }
     }
 
     /// <summary>The bytes of all its byte strings.</summary>
@@ -590,18 +677,25 @@ internal sealed class StoredKeys : IDisposable
     public void Put(StoredKeys part, int count, int group, int at)
     {
         part._nulls.AsSpan(0, count).CopyTo(_nulls.AsSpan(group));
-        part._images.AsSpan(0, count).CopyTo(_images.AsSpan(group));
+        switch (_width)
+        {
+            case 4: part._images4.AsSpan(0, count).CopyTo(_images4.AsSpan(group)); break;
+            case 8: part._images8.AsSpan(0, count).CopyTo(_images8.AsSpan(group)); break;
+            default: part._images16.AsSpan(0, count).CopyTo(_images16.AsSpan(group)); break;
+        }
         if (!HasBytes) return;
         part._arena.AsSpan(0, part._arenaLength).CopyTo(_arena.AsSpan(at));
         for (int g = 1; g <= count; g++) _offsets.At(group + g) = at + part._offsets.At(g);
     }
 
-    public long ScratchBytes => _nulls.Capacity + 16L * _images.Capacity + 4L * _offsets.Capacity + _arena.Capacity;
+    public long ScratchBytes => _nulls.Capacity + 4L * _images4.Capacity + 8L * _images8.Capacity + 16L * _images16.Capacity + 4L * _offsets.Capacity + _arena.Capacity;
 
     public void Dispose()
     {
         _nulls.Dispose();
-        _images.Dispose();
+        _images4.Dispose();
+        _images8.Dispose();
+        _images16.Dispose();
         _offsets.Dispose();
         _arena.Dispose();
     }

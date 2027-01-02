@@ -242,6 +242,7 @@ internal sealed partial class KeyGroups
         _places = null;
         _slots.Dispose();
         _localOf.Dispose();
+        _locals = 0;
         _hashes.Dispose();
         _leads.Dispose();
         foreach (NativeArray<int> at in _at) at.Dispose();
